@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## 1.4.3 — 2026-10-25
+
+修复审核反馈的一个非安全问题。
+
+- **修复 `_detail_file` 的 `NameError`**：该方法被标了 `@staticmethod` 却引用 `self._detail_dir`，
+  在没有内置 db / 同步 db 时（走 `index.json + details/` 回退路径）会抛异常。已改为实例方法。
+- 回退路径已实测通过：无 db 时能正常从 `plugin_data/details/` 读取词条
+
 ## 1.4.2 — 2026-10-25
 
 内容与 1.4.1 相同（插件市场版本号 1.4.1 已被占用，无法复用，故递增）。
