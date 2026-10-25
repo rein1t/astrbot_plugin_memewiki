@@ -1,17 +1,18 @@
 name: astrbot_plugin_memewiki
 display_name: 梗百科
-short_desc: 本地 6600+ 梗词条优先，未知词回落 cnmeme.wiki
+short_desc: 内置 6600+ 梗词条，开箱即用；未知词回落 cnmeme.wiki
 desc: |-
-  让 Bot 认得群里的梗和黑话。
+  让 Bot 认得群里的梗和黑话，装完即用。
 
-  · 本地全量字典优先（内存索引 ~2ms），未命中回落 cnmeme.wiki 公开接口
+  · 内置 6660 条词条数据库（SQLite，约 16MB），开箱即查，不联网也快
+  · 查词约 1–3ms：完整梗名精确匹配，未收录才回落 cnmeme.wiki 公开接口
   · 消息像梗查询时自动预查并注入上下文，不依赖模型自觉
   · 注入内容以「怎么用 / 怎么接」为先，让模型先接梗、后解释
   · /梗 指令支持图片卡片（可切换纯文字）
   · /黑话 自建群内词条，独立于 wiki 词库
   · WebUI 扩展页面可视化编辑黑话
-  · 可选每周自动同步词库
-version: 1.3.0
+  · 可选每周自动更新词库（只补新增，不重抓全量）
+version: 1.4.0
 author: in1t1a1
 repo: https://github.com/in1t1a1/astrbot_plugin_memewiki
 logo: https://raw.githubusercontent.com/in1t1a1/astrbot_plugin_memewiki/main/logo.png

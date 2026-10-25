@@ -11,6 +11,7 @@ import asyncio
 import html as htmllib
 import json
 import re
+import sqlite3
 import sys
 import tempfile
 import time
@@ -71,7 +72,7 @@ def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     "astrbot_plugin_memewiki",
     "local",
     "遇到不懂的网络梗时查本地梗字典与 cnmeme.wiki",
-    "1.3.0",
+    "1.4.0",
 )
 class MemeWiki(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -81,6 +82,8 @@ class MemeWiki(Star):
         self._data_dir = Path(raw_dir).expanduser() if raw_dir else DEFAULT_DATA_DIR
         self._index_path = self._data_dir / "index.json"
         self._detail_dir = self._data_dir / "details"
+        self._db_path = self._data_dir / "memes.db"
+        self._db_conn = None
         self._session: aiohttp.ClientSession | None = None
         self._cache: dict[str, tuple[float, str]] = {}
         self._slang = self._load_slang()
@@ -321,6 +324,12 @@ class MemeWiki(Star):
     async def terminate(self):
         if self._sync_task:
             self._sync_task.cancel()
+        if self._db_conn is not None:
+            try:
+                self._db_conn.close()
+            except Exception:
+                pass
+            self._db_conn = None
         if self._session and not self._session.closed:
             await self._session.close()
 
@@ -383,9 +392,30 @@ class MemeWiki(Star):
                     await __import__("asyncio").sleep(1)
         return None
 
-    # ---------------- 本地全量字典（先查这里，毫秒级） ----------------
+    # ---------------- 本地全量词库（SQLite，随插件分发） ----------------
+
+    def _db(self):
+        """按需打开 memes.db；没有就返回 None（回退索引文件 / 在线 API）。"""
+        if self._db_conn is not None:
+            return self._db_conn
+        if not self._db_path.exists():
+            return None
+        try:
+            conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
+            count = conn.execute("SELECT value FROM meta WHERE key='count'").fetchone()
+            built = conn.execute("SELECT value FROM meta WHERE key='built_at'").fetchone()
+            self._db_conn = conn
+            logger.info(f"[memewiki] 内置词库 {count[0] if count else '?'} 条"
+                        f"（生成于 {built[0] if built else '?'}）")
+            return conn
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 打开词库失败: {exc}")
+            return None
 
     def _load_local_index(self):
+        # 优先用 SQLite；没有 db 才退回 index.json + details/
+        if self._db() is not None:
+            return
         try:
             data = json.loads(self._index_path.read_text(encoding="utf-8"))
             self._titles = data.get("titles") or {}
@@ -402,7 +432,26 @@ class MemeWiki(Star):
         例：「你是什么」不能命中「你是什么冠军」；「你说你是什么冠军」可以。
         """
         q = (query or "").strip()
-        if not q or not self._titles:
+        if not q:
+            return None
+
+        conn = self._db()
+        if conn is not None:
+            try:
+                row = conn.execute("SELECT title FROM memes WHERE title = ?", (q,)).fetchone()
+                if row:
+                    return row[0]
+                row = conn.execute(
+                    "SELECT title FROM memes WHERE instr(?, title) > 0 "
+                    "ORDER BY length(title) DESC LIMIT 1",
+                    (q,),
+                ).fetchone()
+                return row[0] if row else None
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[memewiki] 查词库失败: {exc}")
+                return None
+
+        if not self._titles:
             return None
         if q in self._titles:
             return q
@@ -412,6 +461,23 @@ class MemeWiki(Star):
                 if best is None or len(title) > len(best):
                     best = title
         return best
+
+    def _db_row_data(self, row) -> dict[str, Any]:
+        title, slug, tags, usage, origin, other, summary = row
+        usage = usage or ""
+        origin = origin or ""
+        if not usage and not origin:
+            other = other or summary or ""
+        return {
+            "title": title,
+            "tags": [t for t in (tags or "").split("、") if t],
+            "usage": usage,
+            "origin": origin,
+            "other": other or "",
+            "note": "",
+            "extra": [],
+            "slug": slug or "",
+        }
 
     @staticmethod
     def _detail_file(slug: str) -> Path:
@@ -535,10 +601,29 @@ class MemeWiki(Star):
         return self._entry_data(item, q, note, extra)
 
     async def _local_lookup(self, query: str, strict: bool = False) -> dict | None:
-        """本地字典命中则秒回；字典里有但详情没抓下来的，才补一次 API。"""
+        """本地词库命中则秒回；命中但库里没正文时才补一次 API。"""
         title = self._local_match(query)
         if not title:
             return None
+
+        conn = self._db()
+        if conn is not None:
+            try:
+                row = conn.execute(
+                    "SELECT title, slug, tags, usage, origin, other, summary "
+                    "FROM memes WHERE title = ?",
+                    (title,),
+                ).fetchone()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[memewiki] 读词库失败: {exc}")
+                row = None
+            if row:
+                data = self._db_row_data(row)
+                if title.strip() != query.strip():
+                    data["note"] = f"（没有同名条目，这条标题是「{title}」）\n"
+                return data
+            return None
+
         slug = self._titles.get(title)
         if not slug:
             return None

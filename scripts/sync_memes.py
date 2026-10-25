@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 import time
 import urllib.error
@@ -162,6 +163,17 @@ def main() -> int:
 
     fetch_details(data_dir, titles, args.sleep, args.limit)
     write_index(data_dir, items)
+
+    # 重建 SQLite（插件优先读它）
+    pack = Path(__file__).with_name("pack_data.py")
+    if pack.exists():
+        log("重建 SQLite 词库…")
+        rc = subprocess.run(
+            [sys.executable, str(pack), "--source", str(data_dir), "--out", str(data_dir / "memes.db")],
+        ).returncode
+        if rc != 0:
+            log(f"警告：pack_data 退出码 {rc}，memes.db 可能未更新")
+
     log("同步完成")
     return 0
 
