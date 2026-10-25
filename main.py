@@ -72,7 +72,7 @@ def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     "astrbot_plugin_memewiki",
     "local",
     "遇到不懂的网络梗时查本地梗字典与 cnmeme.wiki",
-    "1.4.5",
+    "1.4.6",
 )
 class MemeWiki(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -172,7 +172,8 @@ class MemeWiki(Star):
     # ---------------- 每周自动同步 ----------------
 
     async def initialize(self):
-        if not self.config.get("auto_sync_enable", True):
+        # 与 _maybe_sync() 及 schema 默认值保持一致：默认关闭
+        if not self.config.get("auto_sync_enable", False):
             logger.info("[memewiki] 自动同步已关闭（auto_sync_enable=false）")
             return
         wd = int(self.config.get("auto_sync_weekday", 6)) % 7
