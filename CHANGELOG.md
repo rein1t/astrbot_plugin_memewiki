@@ -1,8 +1,18 @@
 # CHANGELOG
 
+## 1.4.4 — 2026-10-25
+
+**修复 `/梗` 指令报 `name 'self' is not defined`。**
+
+- 根因：`_detail_file` 修成实例方法后，打包用的副本没有同步，v1.4.3 的包与部署仍是 `@staticmethod` 版本
+- 现已确保源码与打包副本一致，并加了发布前静态检查（扫描「用了 `self` 却没有 `self` 参数」的方法）
+- `/梗`、预查、`search_meme_wiki` 三条路径均恢复正常
+
 ## 1.4.3 — 2026-10-25
 
-修复审核反馈的一个非安全问题。
+（此版本包内仍带静态方法 bug，已由 1.4.4 取代）
+
+修复审核反馈的非安全问题。
 
 - **修复 `_detail_file` 的 `NameError`**：该方法被标了 `@staticmethod` 却引用 `self._detail_dir`，
   在没有内置 db / 同步 db 时（走 `index.json + details/` 回退路径）会抛异常。已改为实例方法。

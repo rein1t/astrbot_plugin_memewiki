@@ -72,7 +72,7 @@ def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     "astrbot_plugin_memewiki",
     "local",
     "遇到不懂的网络梗时查本地梗字典与 cnmeme.wiki",
-    "1.4.3",
+    "1.4.4",
 )
 class MemeWiki(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -534,8 +534,7 @@ class MemeWiki(Star):
             "slug": slug or "",
         }
 
-    @staticmethod
-    def _detail_file(slug: str) -> Path:
+    def _detail_file(self, slug: str) -> Path:
         return self._detail_dir / (urllib.parse.quote(slug, safe="") + ".json")
 
     def _local_detail(self, slug: str) -> dict | None:
