@@ -29,8 +29,8 @@ from astrbot.api.star import Context, Star, register
 
 API_BASE = "https://cnmeme.wiki/api/v1/public/memes"
 PLUGIN_DIR = Path(__file__).parent
-USER_TERMS_PATH = PLUGIN_DIR / "user_terms.json"
-DEFAULT_DATA_DIR = PLUGIN_DIR / "data"
+BUNDLED_DB_PATH = PLUGIN_DIR / "data" / "memes.db"   # 随插件分发的只读快照
+DEFAULT_DATA_DIR = PLUGIN_DIR / "data"               # 兜底（拿不到 plugin_data 时）
 SYNC_SCRIPT = PLUGIN_DIR / "scripts" / "sync_memes.py"
 CACHE_TTL = 6 * 3600
 CACHE_MAX = 300
@@ -72,18 +72,22 @@ def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     "astrbot_plugin_memewiki",
     "local",
     "遇到不懂的网络梗时查本地梗字典与 cnmeme.wiki",
-    "1.4.0",
+    "1.4.1",
 )
 class MemeWiki(Star):
     def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)
         self.config = dict(config or {})
-        raw_dir = str(self.config.get("data_dir") or "").strip()
-        self._data_dir = Path(raw_dir).expanduser() if raw_dir else DEFAULT_DATA_DIR
+        # 用户数据与运行时缓存统一放 data/plugin_data/<插件名>/（AstrBot 规范位置），
+        # 不写在插件目录里，避免升级/重装丢数据。
+        self._data_dir = self._resolve_data_dir()
         self._index_path = self._data_dir / "index.json"
         self._detail_dir = self._data_dir / "details"
         self._db_path = self._data_dir / "memes.db"
+        self._bundled_db_path = BUNDLED_DB_PATH
+        self._terms_path = self._data_dir / "user_terms.json"
         self._db_conn = None
+        self._migrate_legacy_data()
         self._session: aiohttp.ClientSession | None = None
         self._cache: dict[str, tuple[float, str]] = {}
         self._slang = self._load_slang()
@@ -234,11 +238,55 @@ class MemeWiki(Star):
 
     # ---------------- 自定义黑话字典（与 wiki 字典分开） ----------------
 
+    def _resolve_data_dir(self) -> Path:
+        """用户数据目录：data/plugin_data/astrbot_plugin_memewiki/（AstrBot 规范位置）。"""
+        try:
+            from astrbot.core.star.star_tools import StarTools
+
+            return Path(StarTools.get_data_dir("astrbot_plugin_memewiki"))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 取 plugin_data 目录失败（{exc}），回退到插件目录 data/")
+            return DEFAULT_DATA_DIR
+
+    def _migrate_legacy_data(self) -> None:
+        """把旧版本写在插件目录里的数据搬到 plugin_data，避免用户升级后丢黑话。"""
+        try:
+            self._data_dir.mkdir(parents=True, exist_ok=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 创建数据目录失败: {exc}")
+            return
+
+        # 1) 黑话
+        legacy_terms = PLUGIN_DIR / "user_terms.json"
+        if legacy_terms.exists() and not self._terms_path.exists():
+            try:
+                self._terms_path.write_text(legacy_terms.read_text(encoding="utf-8"), encoding="utf-8")
+                legacy_terms.rename(legacy_terms.with_name("user_terms.json.migrated"))
+                logger.info(f"[memewiki] 已把黑话迁移到 {self._terms_path}")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[memewiki] 迁移黑话失败: {exc}")
+
+        # 2) 旧的抓取缓存（index.json / details/）同样搬过去
+        for name in ("index.json", "details"):
+            legacy = PLUGIN_DIR / "data" / name
+            target = self._data_dir / name
+            if legacy.exists() and not target.exists():
+                try:
+                    if legacy.is_dir():
+                        import shutil
+
+                        shutil.copytree(legacy, target)
+                    else:
+                        target.write_bytes(legacy.read_bytes())
+                    logger.info(f"[memewiki] 已迁移旧缓存 {name} → {target}")
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[memewiki] 迁移 {name} 失败: {exc}")
+
     def _load_user_terms(self) -> dict[str, dict]:
         try:
-            data = json.loads(USER_TERMS_PATH.read_text(encoding="utf-8"))
+            data = json.loads(self._terms_path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                logger.info(f"[memewiki] 载入自定义黑话 {len(data)} 条")
+                logger.info(f"[memewiki] 载入自定义黑话 {len(data)} 条（{self._terms_path}）")
                 return {str(k): v for k, v in data.items() if isinstance(v, dict)}
         except FileNotFoundError:
             pass
@@ -249,14 +297,14 @@ class MemeWiki(Star):
     def _save_user_terms(self) -> None:
         # 留一份上一版备份，误删/覆盖时能捞回来
         try:
-            if USER_TERMS_PATH.exists():
-                backup = USER_TERMS_PATH.with_name(USER_TERMS_PATH.name + ".bak")
-                backup.write_text(USER_TERMS_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+            if self._terms_path.exists():
+                backup = self._terms_path.with_name(self._terms_path.name + ".bak")
+                backup.write_text(self._terms_path.read_text(encoding="utf-8"), encoding="utf-8")
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 备份黑话文件失败: {exc}")
-        tmp = USER_TERMS_PATH.with_suffix(".tmp")
+        tmp = self._terms_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self._user_terms, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(USER_TERMS_PATH)
+        tmp.replace(self._terms_path)
 
     def _find_user_term(self, query: str) -> tuple[str, dict] | None:
         """自定义黑话只认精确词，或"完整词出现在句子里"。"""
@@ -395,18 +443,25 @@ class MemeWiki(Star):
     # ---------------- 本地全量词库（SQLite，随插件分发） ----------------
 
     def _db(self):
-        """按需打开 memes.db；没有就返回 None（回退索引文件 / 在线 API）。"""
+        """按需打开 memes.db：优先 plugin_data 里用户同步过的，其次插件自带的只读快照。"""
         if self._db_conn is not None:
             return self._db_conn
-        if not self._db_path.exists():
+
+        db_path = None
+        if self._db_path.exists():
+            db_path = self._db_path
+        elif self._bundled_db_path.exists():
+            db_path = self._bundled_db_path
+        if db_path is None:
             return None
+
         try:
-            conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, check_same_thread=False)
             count = conn.execute("SELECT value FROM meta WHERE key='count'").fetchone()
             built = conn.execute("SELECT value FROM meta WHERE key='built_at'").fetchone()
             self._db_conn = conn
-            logger.info(f"[memewiki] 内置词库 {count[0] if count else '?'} 条"
-                        f"（生成于 {built[0] if built else '?'}）")
+            logger.info(f"[memewiki] 词库 {count[0] if count else '?'} 条"
+                        f"（生成于 {built[0] if built else '?'}，来自 {db_path}）")
             return conn
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 打开词库失败: {exc}")

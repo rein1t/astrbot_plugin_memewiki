@@ -1,10 +1,4 @@
 {
-  "data_dir": {
-    "description": "本地词库目录",
-    "type": "string",
-    "hint": "存放 index.json 和 details/ 的目录。留空 = 插件目录下的 data/。想复用已有抓取数据就填绝对路径。",
-    "default": ""
-  },
   "reply_mode": {
     "description": "/梗 指令的回复形式",
     "type": "string",
@@ -14,7 +8,7 @@
   "auto_sync_enable": {
     "description": "每周自动同步词库",
     "type": "bool",
-    "hint": "开启后，每周指定时间运行 scripts/sync_memes.py 抓取新词条并重建索引。首次同步会抓全量（约 6600 条，2 小时左右），之后只补新增。",
+    "hint": "开启后，每周指定时间运行 scripts/sync_memes.py 抓取新词条并重建词库。只补新增，通常几分钟；数据写到 data/plugin_data/astrbot_plugin_memewiki/。",
     "default": false
   },
   "auto_sync_weekday": {

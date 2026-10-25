@@ -56,18 +56,32 @@ python scripts/sync_memes.py
 
 - **只补新增**：已收录的跳过，通常几分钟搞定
 - 中途 Ctrl-C 不会损坏数据，重跑继续
-- 产物：`data/memes.db`（SQLite 词库）+ `data/index.json` + `data/details/`
+- 产物写到 `data/plugin_data/astrbot_plugin_memewiki/`：`memes.db` + `index.json` + `details/`
 - 从零全量抓约 6600 条、限速 0.35 秒/次，需要 2 小时左右（一般用不到，内置库已包含）
 
 ## 配置
 
 | 配置项 | 默认 | 说明 |
 |---|---|---|
-| `data_dir` | 空 | 词库目录；留空 = 插件目录下 `data/`（内置 db 所在） |
 | `reply_mode` | `image` | `/梗` 的回复形式：`image` 图片卡片 / `text` 纯文字 |
 | `auto_sync_enable` | `false` | 每周自动同步词库 |
 | `auto_sync_weekday` | `6` | 同步日，0=周一 … 6=周日 |
 | `auto_sync_hour` | `4` | 同步时刻（0–23 点） |
+
+## 数据存放位置
+
+所有**用户数据与运行时缓存**都写在 AstrBot 规范位置，不写插件目录：
+
+```
+data/plugin_data/astrbot_plugin_memewiki/
+├── user_terms.json      你加的自定义黑话（含 .bak 备份）
+├── memes.db             同步后的词库（可选，同步过才有）
+├── index.json           抓取产生的标题索引
+└── details/             抓取产生的词条详情缓存
+```
+
+插件包内自带的 `data/memes.db` 是**只读快照**，运行时以只读方式打开，不会被改写。
+升级插件不会影响上面这些数据；**卸载插件**才会连同 `plugin_data` 目录一起删除，重装前备份 `user_terms.json` 即可。
 
 ## 效果示例
 
@@ -94,11 +108,11 @@ python scripts/sync_memes.py
 A：内置词库没有、wiki 也没收录。群内自造词用 `/黑话` 加；想补 wiki 新词就跑一次 `scripts/sync_memes.py`。
 
 **Q：升级插件会丢我的黑话吗？**
-A：不会。黑话存在 `user_terms.json`（插件目录根下），不在 `data/` 里，插件更新不会覆盖。
-但**建议升级前备份 `user_terms.json`**——重装插件（卸载后重装）会连同目录一起删掉。
+A：不会。黑话在 `data/plugin_data/astrbot_plugin_memewiki/user_terms.json`，升级不碰这个目录。
+但**卸载插件会删掉 `plugin_data` 下对应目录**，重装前备份 `user_terms.json` 即可。
 
-**Q：`data/memes.db` 会被我的同步覆盖吗？**
-A：会，同步完成后会用新抓到的数据重建该文件，这是预期行为。
+**Q：`memes.db` 会被同步覆盖吗？**
+A：同步只写 `plugin_data` 里的副本，插件包内的只读快照不会被改动。
 
 **Q：卡片中文显示成方框？**
 A：系统缺中文字体。插件会依次找 Noto CJK / 文泉驿 / 微软雅黑 / 苹方，都没有就退回 PIL 默认字体（中文变方框）。装任一中文字体即可。
