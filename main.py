@@ -72,7 +72,7 @@ def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     "astrbot_plugin_memewiki",
     "local",
     "遇到不懂的网络梗时查本地梗字典与 cnmeme.wiki",
-    "1.4.4",
+    "1.4.5",
 )
 class MemeWiki(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -153,7 +153,7 @@ class MemeWiki(Star):
                 "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
             }
             self._save_user_terms()
-        self._cache.pop(name, None)
+        self._invalidate_term_cache(name)
         logger.info(f"[memewiki] WebUI {'更新' if existed else '新增'}黑话: {name}")
         return jsonify({"status": "ok", "existed": existed, "count": len(self._user_terms)})
 
@@ -165,7 +165,7 @@ class MemeWiki(Star):
                 return jsonify({"status": "error", "message": f"没有「{name}」这条黑话"}), 404
             self._user_terms.pop(name, None)
             self._save_user_terms()
-        self._cache.pop(name, None)
+        self._invalidate_term_cache(name)
         logger.info(f"[memewiki] WebUI 删除黑话: {name}")
         return jsonify({"status": "ok", "count": len(self._user_terms)})
 
@@ -305,6 +305,22 @@ class MemeWiki(Star):
         tmp = self._terms_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self._user_terms, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(self._terms_path)
+
+    def _invalidate_term_cache(self, name: str = "") -> None:
+        """黑话增删改后清掉相关缓存。
+
+        _miss_cache 是"未命中"缓存（10 分钟），如果不清，刚加的黑话
+        在最长 10 分钟内仍然查不到——用户会以为没生效。
+        """
+        try:
+            if name:
+                self._cache.pop(name, None)
+                self._miss_cache.pop(name, None)
+            else:
+                self._cache.clear()
+                self._miss_cache.clear()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _find_user_term(self, query: str) -> tuple[str, dict] | None:
         """自定义黑话只认精确词，或"完整词出现在句子里"。"""
@@ -875,7 +891,7 @@ class MemeWiki(Star):
                 "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
             }
             self._save_user_terms()
-        self._cache.pop(name, None)
+        self._invalidate_term_cache(name)
 
         logger.info(f"[memewiki] {'更新' if existed else '新增'}黑话: {name} = {meaning[:40]} by {uid}({nick})")
         yield event.plain_result(
