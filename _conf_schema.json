@@ -1,0 +1,32 @@
+{
+  "data_dir": {
+    "description": "本地词库目录",
+    "type": "string",
+    "hint": "存放 index.json 和 details/ 的目录。留空 = 插件目录下的 data/。想复用已有抓取数据就填绝对路径。",
+    "default": ""
+  },
+  "reply_mode": {
+    "description": "/梗 指令的回复形式",
+    "type": "string",
+    "hint": "填 image 用图片卡片回复，填 text 用纯文字回复。默认 image。",
+    "default": "image"
+  },
+  "auto_sync_enable": {
+    "description": "每周自动同步词库",
+    "type": "bool",
+    "hint": "开启后，每周指定时间运行 scripts/sync_memes.py 抓取新词条并重建索引。首次同步会抓全量（约 6600 条，2 小时左右），之后只补新增。",
+    "default": false
+  },
+  "auto_sync_weekday": {
+    "description": "同步日",
+    "type": "int",
+    "hint": "0=周一，6=周日。默认 6（周日）。",
+    "default": 6
+  },
+  "auto_sync_hour": {
+    "description": "同步时刻（0-23 点）",
+    "type": "int",
+    "hint": "默认 4，即凌晨 4 点开始。",
+    "default": 4
+  }
+}
