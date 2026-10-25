@@ -1,5 +1,7 @@
 # 梗百科 · astrbot_plugin_memewiki
 
+<p align="center"><img src="logo.png" width="180" alt="梗百科"></p>
+
 > 让 Bot 认得群里的梗和黑话：先查本地全量字典（毫秒级），查不到再回落 [cnmeme.wiki](https://cnmeme.wiki) 公开接口；
 > 支持 `/梗` 图片卡片、`/黑话` 自建词条，以及面板里的可视化编辑页。
 

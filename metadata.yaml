@@ -14,6 +14,7 @@ desc: |-
 version: 1.3.0
 author: in1t1a1
 repo: https://github.com/in1t1a1/astrbot_plugin_memewiki
+logo: https://raw.githubusercontent.com/in1t1a1/astrbot_plugin_memewiki/main/logo.png
 astrbot_version: ">=4.11.0"
 support_platforms:
   - aiocqhttp
