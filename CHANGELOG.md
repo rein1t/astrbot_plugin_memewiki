@@ -1,8 +1,19 @@
 # CHANGELOG
 
+## 1.4.2 — 2026-10-25
+
+内容与 1.4.1 相同（插件市场版本号 1.4.1 已被占用，无法复用，故递增）。
+
+- **用户数据改存 `data/plugin_data/astrbot_plugin_memewiki/`**（AstrBot 规范位置）：
+  自定义黑话 `user_terms.json`（含 `.bak` 备份）、同步产物 `memes.db` / `index.json` / `details/`
+- 升级/重装插件不再影响这些数据；首次启动会自动把旧版写在插件目录里的数据迁移过去
+- 移除 `data_dir` 配置项（原来允许任意绝对路径，会把数据写到 `plugin_data` 之外）
+- 插件包内的 `data/memes.db` 改为**只读快照**：运行时用 `mode=ro` 打开；用户同步后的库优先从 `plugin_data` 读取
+- README 补充「数据存放位置」一节
+
 ## 1.4.1 — 2026-10-25
 
-按插件市场审核意见修复数据持久化位置。
+按插件市场审核意见修复数据持久化位置（版本号被占用，实际以 1.4.2 发布）。
 
 - **用户数据改存 `data/plugin_data/astrbot_plugin_memewiki/`**（AstrBot 规范位置）：
   自定义黑话 `user_terms.json`（含 `.bak` 备份）、同步产物 `memes.db` / `index.json` / `details/`
