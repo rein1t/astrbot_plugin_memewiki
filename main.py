@@ -73,7 +73,7 @@ def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     "astrbot_plugin_memewiki",
     "local",
     "遇到不懂的网络梗时查本地梗字典与 cnmeme.wiki",
-    "1.5.1",
+    "1.5.2",
 )
 class MemeWiki(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -90,7 +90,6 @@ class MemeWiki(Star):
         self._state_path = self._data_dir / "settings.json"
         self._state: dict = {}
         self._load_state()
-        self._db_conn = None
         self._migrate_legacy_data()
         self._session: aiohttp.ClientSession | None = None
         self._cache: dict[str, tuple[float, str]] = {}
@@ -227,7 +226,8 @@ class MemeWiki(Star):
     # ---------------- 基础设施 ----------------
 
     def _load_slang(self) -> dict[str, str]:
-        path = Path(__file__).parent / "group_slang.json"
+        """可选的群内词表：放在插件数据目录里（不放插件包），没有就是空字典。"""
+        path = self._data_dir / "group_slang.json"
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
@@ -391,12 +391,7 @@ class MemeWiki(Star):
     async def terminate(self):
         if self._sync_task:
             self._sync_task.cancel()
-        if self._db_conn is not None:
-            try:
-                self._db_conn.close()
-            except Exception:
-                pass
-            self._db_conn = None
+        # 词库连接不缓存（见 _db），这里没有需要收尾的句柄
         if self._session and not self._session.closed:
             await self._session.close()
 
@@ -461,45 +456,50 @@ class MemeWiki(Star):
 
     # ---------------- 本地全量词库（SQLite，随插件分发） ----------------
 
-    def _db(self):
-        """按需打开 memes.db：优先 plugin_data 里用户同步过的，其次插件自带的只读快照。"""
-        if self._db_conn is not None:
-            return self._db_conn
-
-        db_path = None
+    def _readable_db_path(self):
+        """优先 plugin_data 里用户同步过的 db，其次插件自带的只读快照。"""
         if self._db_path.exists():
-            db_path = self._db_path
-        elif self._bundled_db_path.exists():
-            db_path = self._bundled_db_path
+            return self._db_path
+        if self._bundled_db_path.exists():
+            return self._bundled_db_path
+        return None
+
+    def _db(self):
+        """开一个只读连接，**调用方用完必须 close()**。
+
+        故意不缓存连接：Windows 上常驻句柄会锁住 memes.db，而 AstrBot 更新插件是
+        「先删旧目录、再解压覆盖」，此时插件还活着——句柄没放就会 WinError 32。
+        """
+        db_path = self._readable_db_path()
         if db_path is None:
             return None
-
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, check_same_thread=False)
-            count = conn.execute("SELECT value FROM meta WHERE key='count'").fetchone()
-            built = conn.execute("SELECT value FROM meta WHERE key='built_at'").fetchone()
-            self._db_conn = conn
-            logger.info(f"[memewiki] 词库 {count[0] if count else '?'} 条"
-                        f"（生成于 {built[0] if built else '?'}，来自 {db_path}）")
-            return conn
+            return sqlite3.connect(
+                f"file:{db_path}?mode=ro", uri=True, check_same_thread=False
+            )
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 打开词库失败: {exc}")
             return None
 
     def _reload_db(self) -> None:
-        """同步完换库：关掉旧连接，下次查询重新打开新文件（否则进程内一直是旧快照）。"""
-        conn = self._db_conn
-        self._db_conn = None
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:  # noqa: BLE001
-                pass
+        """同步完换库：连接不缓存，重新指向新文件即可（下次查询会重开）。"""
         self._load_local_index()
 
     def _load_local_index(self):
         # 优先用 SQLite；没有 db 才退回 index.json + details/
-        if self._db() is not None:
+        db_path = self._readable_db_path()
+        if db_path is not None:
+            conn = self._db()
+            if conn is not None:
+                try:
+                    count = conn.execute("SELECT value FROM meta WHERE key='count'").fetchone()
+                    built = conn.execute("SELECT value FROM meta WHERE key='built_at'").fetchone()
+                    logger.info(f"[memewiki] 词库 {count[0] if count else '?'} 条"
+                                f"（生成于 {built[0] if built else '?'}，来自 {db_path}）")
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[memewiki] 读取词库信息失败: {exc}")
+                finally:
+                    conn.close()
             return
         try:
             data = json.loads(self._index_path.read_text(encoding="utf-8"))
@@ -535,6 +535,8 @@ class MemeWiki(Star):
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[memewiki] 查词库失败: {exc}")
                 return None
+            finally:
+                conn.close()
 
         if not self._titles:
             return None
@@ -701,6 +703,8 @@ class MemeWiki(Star):
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[memewiki] 读词库失败: {exc}")
                 row = None
+            finally:
+                conn.close()
             if row:
                 data = self._db_row_data(row)
                 if title.strip() != query.strip():

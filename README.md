@@ -161,11 +161,14 @@ python scripts/sync_memes.py
 ```
 data/plugin_data/astrbot_plugin_memewiki/
 ├── user_terms.json      你加的自定义黑话（含 .bak 备份）
+├── group_slang.json     可选：自带一份「词 → 含义」的 JSON 词表（不随插件分发）
 ├── memes.db             同步后的词库（可选，同步过才有）
 ├── index.json           抓取产生的标题索引
 ├── items.json           列表快照（重建 SQLite 时用，约 6MB）
 └── details/             抓取产生的词条详情缓存
 ```
+
+`group_slang.json` 是可选的私货入口：想批量导入一批群内黑话，放一个 `{"词": "含义"}` 的 JSON 到上面这个目录即可（不用重启，重载插件后生效）；日常加词用 `/黑话` 或面板编辑页就够了。
 
 插件包内自带的 `data/memes.db` 是**只读快照**，运行时以只读方式打开，不会被改写。
 升级插件不会影响上面这些数据；**卸载插件**才会连同 `plugin_data` 目录一起删除，重装前备份 `user_terms.json` 即可。
