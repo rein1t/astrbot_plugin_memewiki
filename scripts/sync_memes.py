@@ -9,7 +9,9 @@
 
 产物：
     <data-dir>/index.json      标题 → slug 字典（插件启动时加载）
+    <data-dir>/items.json      列表快照（pack_data.py 重建 SQLite 时用）
     <data-dir>/details/*.json  词条详情（命中时才读）
+    <data-dir>/memes.db        重建后的 SQLite（pack_data.py 产出）
 
 增量：已存在的详情文件会跳过，只补新的；中途 Ctrl-C 可直接重跑。
 """
@@ -92,8 +94,9 @@ def write_index(data_dir: Path, items: list[dict]) -> dict[str, str]:
 
     detail_dir = data_dir / "details"
     cached = len(list(detail_dir.glob("*.json"))) if detail_dir.is_dir() else 0
+    built_at = time.strftime("%Y-%m-%d %H:%M:%S")
     payload = {
-        "built_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "built_at": built_at,
         "count": len(titles),
         "details_cached": cached,
         "source": API_BASE,
@@ -103,8 +106,32 @@ def write_index(data_dir: Path, items: list[dict]) -> dict[str, str]:
     tmp = out.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     tmp.replace(out)
-    log(f"索引已写入 {out}（{len(titles)} 条，详情缓存 {cached} 条，{out.stat().st_size // 1024} KB）")
+
+    # pack_data.py 读 items.json（列表快照），必须一起落盘，否则重建 SQLite 会失败
+    items_out = data_dir / "items.json"
+    items_tmp = items_out.with_suffix(".tmp")
+    items_tmp.write_text(
+        json.dumps({"built_at": built_at, "count": len(items), "items": items}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    items_tmp.replace(items_out)
+
+    log(
+        f"索引已写入 {out}（{len(titles)} 条，详情缓存 {cached} 条，{out.stat().st_size // 1024} KB）"
+        f" + items.json（{items_out.stat().st_size // 1024} KB）"
+    )
     return titles
+
+
+MAX_NAME_BYTES = 240   # ext4/xfs 单个文件名上限 255 字节，留点余量
+
+
+def _detail_name(slug: str) -> str | None:
+    """slug → 详情文件名；整句当 slug 的极端词条会超过文件名上限，直接跳过缓存。"""
+    name = urllib.parse.quote(slug, safe="") + ".json"
+    if len(name.encode("utf-8")) > MAX_NAME_BYTES:
+        return None
+    return name
 
 
 def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: int = 0) -> None:
@@ -112,14 +139,20 @@ def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: i
     detail_dir.mkdir(parents=True, exist_ok=True)
 
     pending: list[tuple[str, str]] = []
+    too_long = 0
     for title, slug in titles.items():
-        path = detail_dir / (urllib.parse.quote(slug, safe="") + ".json")
-        if not path.exists():
+        name = _detail_name(slug)
+        if name is None:
+            too_long += 1
+            continue
+        if not (detail_dir / name).exists():
             pending.append((title, slug))
     if limit:
         pending = pending[:limit]
 
     total = len(pending)
+    if too_long:
+        log(f"跳过 {too_long} 条 slug 过长（文件名超限）的词条")
     if not total:
         log("详情已是最新，无需抓取")
         return
@@ -128,13 +161,19 @@ def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: i
     ok = fail = 0
     for idx, (title, slug) in enumerate(pending, 1):
         url = API_BASE + "/" + urllib.parse.quote(slug, safe="")
-        data = api_get_retry(url, slug)
+        data = api_get_retry(url, slug[:40])
         if not data or not data.get("item"):
             fail += 1
         else:
-            path = detail_dir / (urllib.parse.quote(slug, safe="") + ".json")
-            path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-            ok += 1
+            name = _detail_name(slug)
+            try:
+                if name is None:
+                    raise OSError("文件名超限")
+                (detail_dir / name).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                ok += 1
+            except OSError as exc:
+                fail += 1
+                log(f"  写盘失败（{type(exc).__name__}）：{slug[:30]}")
         if idx % 100 == 0 or idx == total:
             log(f"详情进度 {idx}/{total}  成功 {ok} 失败 {fail}")
         time.sleep(sleep)
@@ -146,13 +185,21 @@ def main() -> int:
     parser.add_argument("--sleep", type=float, default=DEFAULT_SLEEP)
     parser.add_argument("--list-only", action="store_true", help="只更新索引，不抓详情")
     parser.add_argument("--limit", type=int, default=0, help="本次最多抓多少条详情（0 = 全部）")
+    parser.add_argument("--reuse-items", action="store_true", help="复用 data-dir 里已有的 items.json，不重新拉列表")
     args = parser.parse_args()
 
     data_dir = Path(args.data_dir).expanduser()
     data_dir.mkdir(parents=True, exist_ok=True)
     log(f"数据目录：{data_dir}")
 
-    items = fetch_list(args.sleep)
+    items: list[dict] = []
+    if args.reuse_items:
+        cached = data_dir / "items.json"
+        if cached.exists():
+            items = json.loads(cached.read_text(encoding="utf-8")).get("items") or []
+            log(f"复用已有列表：{len(items)} 条（{cached}）")
+    if not items:
+        items = fetch_list(args.sleep)
     if not items:
         log("没取到列表，退出")
         return 1

@@ -73,7 +73,7 @@ def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     "astrbot_plugin_memewiki",
     "local",
     "遇到不懂的网络梗时查本地梗字典与 cnmeme.wiki",
-    "1.4.6",
+    "1.5.1",
 )
 class MemeWiki(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -173,16 +173,15 @@ class MemeWiki(Star):
         logger.info(f"[memewiki] WebUI 删除黑话: {name}")
         return jsonify({"status": "ok", "count": len(self._user_terms)})
 
-    # ---------------- 每周自动同步 ----------------
+    # ---------------- 每天自动同步 ----------------
 
     async def initialize(self):
         # 与 _maybe_sync() 及 schema 默认值保持一致：默认关闭
         if not self.config.get("auto_sync_enable", False):
             logger.info("[memewiki] 自动同步已关闭（auto_sync_enable=false）")
             return
-        wd = int(self.config.get("auto_sync_weekday", 6)) % 7
         hour = int(self.config.get("auto_sync_hour", 4)) % 24
-        logger.info(f"[memewiki] 自动同步已启用：每周{'一二三四五六日'[wd]} {hour:02d}:00")
+        logger.info(f"[memewiki] 自动同步已启用：每天 {hour:02d}:00")
         self._sync_task = asyncio.create_task(self._auto_sync_loop())
 
     async def _auto_sync_loop(self):
@@ -198,10 +197,9 @@ class MemeWiki(Star):
     async def _maybe_sync(self):
         if not self.config.get("auto_sync_enable", False):
             return
-        wd = int(self.config.get("auto_sync_weekday", 6)) % 7
         hour = int(self.config.get("auto_sync_hour", 4)) % 24
         now = time.localtime()
-        if now.tm_wday != wd or now.tm_hour != hour:
+        if now.tm_hour != hour:
             return
         today = time.strftime("%Y-%m-%d")
         if self._last_sync_day == today:
@@ -222,7 +220,7 @@ class MemeWiki(Star):
             out, _ = await proc.communicate()
             tail = (out or b"").decode("utf-8", "ignore").strip().splitlines()[-3:]
             logger.info(f"[memewiki] 同步结束 rc={proc.returncode} 用时 {int(time.time()-started)}s | " + " / ".join(tail))
-            self._load_local_index()
+            self._reload_db()
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 同步失败: {exc}")
 
@@ -487,6 +485,17 @@ class MemeWiki(Star):
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 打开词库失败: {exc}")
             return None
+
+    def _reload_db(self) -> None:
+        """同步完换库：关掉旧连接，下次查询重新打开新文件（否则进程内一直是旧快照）。"""
+        conn = self._db_conn
+        self._db_conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._load_local_index()
 
     def _load_local_index(self):
         # 优先用 SQLite；没有 db 才退回 index.json + details/
@@ -1178,7 +1187,7 @@ class MemeWiki(Star):
 
     async def _search_fallback(self, event: AstrMessageEvent, query: str) -> str:
         """只用 AstrBot 已配置的搜索；插件自己不再维护 key。"""
-        if self._search_mode() != "plugin":
+        if not self._allow_plugin_search(self._search_mode()):
             return ""
         text = await self._astrbot_search(event, query)
         if text:
@@ -1202,23 +1211,44 @@ class MemeWiki(Star):
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 保存开关状态失败: {exc}")
 
+    #: 联网模式取值（配置项 / 网搜 命令 / 状态文件共用）
+    #: auto   = 插件代搜，搜不到再提示模型自己搜（默认，最省心）
+    #: plugin = 只插件代搜，搜不到就按「没查到」处理，不提示模型
+    #: model  = 插件不代搜，只提示模型自己搜
+    #: off    = 完全关闭，既不代搜也不提示
+    _SEARCH_MODES = ("auto", "plugin", "model", "off")
+
     def _search_mode(self) -> str:
-        """联网模式：plugin=插件搜 / model=让模型自己搜 / off=不联网。"""
-        mode = self._state.get("search_mode")
-        if mode not in ("plugin", "model", "off"):
-            legacy = self._state.get("search_enabled")
-            if isinstance(legacy, bool):
-                mode = "plugin" if legacy else "off"
-            else:
-                raw = str(self.config.get("search_mode") or "").strip().lower()
-                if raw in ("plugin", "model", "off"):
-                    mode = raw
-                else:
-                    # auto/留空：兼容旧配置——fallback 开 → 插件代搜；只剩 hint → 模型自己搜
-                    fallback = bool(self.config.get("search_fallback_enabled", True))
-                    hint = bool(self.config.get("miss_hint_enabled", True))
-                    mode = "plugin" if fallback else ("model" if hint else "off")
-        return mode
+        """当前联网模式（聊天里 /网搜 设置的优先，其次配置项）。"""
+        mode = str(self._state.get("search_mode") or "").strip().lower()
+        if mode in self._SEARCH_MODES:
+            return mode
+        legacy = self._state.get("search_enabled")
+        if isinstance(legacy, bool):
+            return "plugin" if legacy else "off"
+        raw = str(self.config.get("search_mode") or "").strip().lower()
+        if raw in self._SEARCH_MODES:
+            return raw
+        # 1.5.1 之前没有 search_mode 的老配置：用两个布尔推
+        if "search_fallback_enabled" in self.config or "miss_hint_enabled" in self.config:
+            fallback = bool(self.config.get("search_fallback_enabled", True))
+            hint = bool(self.config.get("miss_hint_enabled", True))
+            if fallback and hint:
+                return "auto"
+            if fallback:
+                return "plugin"
+            return "model" if hint else "off"
+        return "auto"
+
+    @staticmethod
+    def _allow_plugin_search(mode: str) -> bool:
+        """插件自己调 AstrBot 搜索。"""
+        return mode in ("auto", "plugin")
+
+    @staticmethod
+    def _allow_model_hint(mode: str) -> bool:
+        """注入「让模型自己搜」的提示。"""
+        return mode in ("auto", "model")
 
     def _set_search_mode(self, mode: str) -> None:
         self._state["search_mode"] = mode
@@ -1231,23 +1261,38 @@ class MemeWiki(Star):
         parts = (getattr(event, "message_str", "") or "").strip().split()
         arg = parts[1].lower() if len(parts) > 1 else "状态"
         try:
-            max_chars = int(self.config.get("search_max_chars", 8) or 8)
+            max_chars = int(self.config.get("search_max_chars", 10) or 10)
         except (TypeError, ValueError):
-            max_chars = 8
-        if arg in ("on", "开", "开启", "1", "plugin"):
+            max_chars = 10
+        if arg in ("auto", "on", "开", "开启", "1", "自动"):
+            self._set_search_mode("auto")
+            logger.info("[memewiki] 联网模式 → auto")
+            ready, reason = self._astrbot_search_ready()
+            if ready:
+                yield event.plain_result(
+                    "联网模式：自动（插件先代搜，搜不到再提示模型自己搜）\n"
+                    f"AstrBot 搜索服务商：{reason}\n"
+                    f"只在消息 ≤{max_chars} 字、或明确问「什么梗」时才查。"
+                )
+            else:
+                yield event.plain_result(
+                    "联网模式：自动，但 AstrBot 那边还没配好搜索，实际只能提示模型自己搜。\n"
+                    f"原因：{reason}\n"
+                    "要插件代搜：AstrBot 控制台 → 配置 → 网页搜索：开启 + 选服务商 + 填 API Key。"
+                )
+        elif arg in ("plugin", "插件", "代搜"):
             self._set_search_mode("plugin")
             logger.info("[memewiki] 联网模式 → plugin")
             ready, reason = self._astrbot_search_ready()
             if ready:
                 yield event.plain_result(
-                    f"联网模式：插件代搜（AstrBot 搜索服务商 {reason}）\n"
-                    f"只在消息 ≤{max_chars} 字、或明确问「什么梗」时才查。"
+                    f"联网模式：只插件代搜（{reason}）\n"
+                    "插件搜不到就按「没查到」处理，不提示模型自己搜。"
                 )
             else:
                 yield event.plain_result(
-                    "已设为插件代搜，但 AstrBot 那边还没配好搜索，实际查不了。\n"
-                    f"原因：{reason}\n"
-                    "请到 AstrBot 控制台 → 配置 → 网页搜索：开启 + 选服务商 + 填 API Key。"
+                    "已设为只插件代搜，但 AstrBot 那边还没配好搜索，等于完全不联网。\n"
+                    f"原因：{reason}"
                 )
         elif arg in ("model", "模型", "hint"):
             self._set_search_mode("model")
@@ -1262,14 +1307,20 @@ class MemeWiki(Star):
             yield event.plain_result("联网模式：关闭。词库查不到就只说不知道，不联网。")
         else:
             mode = self._search_mode()
-            label = {"plugin": "插件代搜", "model": "模型自己搜", "off": "关闭"}.get(mode, mode)
+            label = {
+                "auto": "自动（插件先搜 → 再提示模型）",
+                "plugin": "只插件代搜",
+                "model": "只提示模型自己搜",
+                "off": "关闭",
+            }.get(mode, mode)
             ready, reason = self._astrbot_search_ready()
             detail = f"可用（{reason}）" if ready else f"不可用：{reason}"
             yield event.plain_result(
                 f"当前联网模式：{label}\n"
                 f"AstrBot 搜索：{detail}\n"
                 f"触发条件：消息 ≤{max_chars} 字，或明确问「什么梗/啥意思」\n"
-                f"用法：/网搜 on（插件代搜）、/网搜 model（模型自己搜）、/网搜 off"
+                "用法：/网搜 auto（推荐）、/网搜 plugin（只代搜）、"
+                "/网搜 model（只提醒模型）、/网搜 off"
             )
 
     def _search_hint(self, query: str, ref: str) -> str:
@@ -1320,9 +1371,9 @@ class MemeWiki(Star):
             return True
         q = (query or "").strip()
         try:
-            max_n = int(self.config.get("search_max_chars", 8) or 8)
+            max_n = int(self.config.get("search_max_chars", 10) or 10)
         except (TypeError, ValueError):
-            max_n = 8
+            max_n = 10
         max_n = max(2, min(max_n, 20))
         if not q or len(q) > max_n:
             return False
@@ -1405,7 +1456,7 @@ class MemeWiki(Star):
 
             # ③ 10 分钟内的重复查询：搜到过就复用结果，没搜到就别再联网。
             #    群里连着刷「杂鱼」「杂鱼杂鱼」「666」时，这一段能省掉大半搜索。
-            if mode == "plugin":
+            if self._allow_plugin_search(mode):
                 hit = self._hit_cache.get(query)
                 if hit and hit[0] > now:
                     self._append_temp(req, self._search_hint(query, hit[1]))
@@ -1416,12 +1467,11 @@ class MemeWiki(Star):
             if self._miss_cache.get(query, 0) > now:
                 if mode == "off":
                     self._append_temp(req, self._no_search_hint(query))
-                    return
-                if mode == "model":
+                elif self._allow_model_hint(mode):
                     self._append_temp(req, self._miss_hint(query))
-                    return
-                logger.info(f"[memewiki] 10 分钟内查过没结果，跳过重复联网: {query}")
-                self._append_temp(req, self._miss_hint(query))
+                logger.info(
+                    f"[memewiki] 10 分钟内查过没结果，跳过重复联网: {query}（模式={mode}）"
+                )
                 return
             t0 = time.time()
             try:
@@ -1448,9 +1498,15 @@ class MemeWiki(Star):
                     self._remember_hit(query, ref, now)
                     logger.info(f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)，搜索兜底命中")
                     self._append_temp(req, self._search_hint(query, ref))
-                else:
-                    logger.info(f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)，搜索也没结果")
+                elif mode == "auto":
+                    logger.info(
+                        f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)，搜索也没结果，提示模型自己搜"
+                    )
                     self._append_temp(req, self._miss_hint(query))
+                else:
+                    logger.info(
+                        f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)，搜索没结果（模式={mode}，不提示）"
+                    )
                 return
             self._append_temp(req, self._dict_hint(query, text))
             logger.info(f"[memewiki] 预查命中并注入: {query} ({len(text)} 字, {cost_ms:.0f}ms)")
