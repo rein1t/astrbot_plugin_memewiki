@@ -44,20 +44,26 @@
   "search_fallback_enabled": {
     "description": "词库没收录时自动联网搜索",
     "type": "bool",
-    "hint": "先试 AstrBot 已配置的搜索（provider_settings.websearch_provider），失败再用下面的自建搜索。默认开启。",
+    "hint": "插件不存 API Key：这里开启后，会用你在 AstrBot「配置 → 网页搜索」里配好的服务商去搜。AstrBot 那边没配就自动跳过。默认开启。",
     "default": true
   },
-  "search_provider": {
-    "description": "自建搜索源（AstrBot 没配搜索时用）",
+  "search_mode": {
+    "description": "联网方式",
     "type": "string",
-    "hint": "可选 none / tavily / serpapi / baidu。留 none 表示不启用自建搜索。",
-    "default": "none"
+    "options": {
+      "跟随上面的开关（推荐）": "auto",
+      "插件代搜": "plugin",
+      "只提示模型自己搜": "model",
+      "完全关闭": "off"
+    },
+    "hint": "auto = 按 search_fallback_enabled / miss_hint_enabled 推算。聊天里用 /网搜 设置过的话，以 /网搜 为准。",
+    "default": "auto"
   },
-  "search_api_key": {
-    "description": "自建搜索的 API Key",
-    "type": "string",
-    "hint": "和上面的 search_provider 对应：tavily 用 tvly-xxx，serpapi 用 serpapi key，baidu 用百度千帆 AppBuilder key。",
-    "default": ""
+  "search_max_chars": {
+    "description": "触发联网的最大字数",
+    "type": "int",
+    "hint": "不是明确在问梗时，只有不超过这个字数的短词才会联网；整句闲聊不搜。默认 8。",
+    "default": 8
   },
   "search_timeout": {
     "description": "搜索超时（秒）",

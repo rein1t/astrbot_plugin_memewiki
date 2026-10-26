@@ -1214,7 +1214,7 @@ class MemeWiki(Star):
                 if raw in ("plugin", "model", "off"):
                     mode = raw
                 else:
-                    # 兼容旧配置：fallback 开 → 插件代搜；只剩 hint → 模型自己搜
+                    # auto/留空：兼容旧配置——fallback 开 → 插件代搜；只剩 hint → 模型自己搜
                     fallback = bool(self.config.get("search_fallback_enabled", True))
                     hint = bool(self.config.get("miss_hint_enabled", True))
                     mode = "plugin" if fallback else ("model" if hint else "off")
@@ -1230,7 +1230,10 @@ class MemeWiki(Star):
         """联网模式：/网搜 on|off|model|状态"""
         parts = (getattr(event, "message_str", "") or "").strip().split()
         arg = parts[1].lower() if len(parts) > 1 else "状态"
-        max_chars = self.config.get("search_max_chars", 10)
+        try:
+            max_chars = int(self.config.get("search_max_chars", 8) or 8)
+        except (TypeError, ValueError):
+            max_chars = 8
         if arg in ("on", "开", "开启", "1", "plugin"):
             self._set_search_mode("plugin")
             logger.info("[memewiki] 联网模式 → plugin")
@@ -1316,7 +1319,12 @@ class MemeWiki(Star):
         if any(k in text for k in self._INTENT_WORDS):
             return True
         q = (query or "").strip()
-        if not q or len(q) > 8:
+        try:
+            max_n = int(self.config.get("search_max_chars", 8) or 8)
+        except (TypeError, ValueError):
+            max_n = 8
+        max_n = max(2, min(max_n, 20))
+        if not q or len(q) > max_n:
             return False
         if q in self._CHAT_PHRASES:
             return False

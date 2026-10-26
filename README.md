@@ -61,27 +61,25 @@ AstrBot WebUI → 插件市场 → 搜索「梗百科」→ 安装。
 
 > 只想要「/梗 词条查询」功能的，把 `inject_guidance` 关掉即可，指令照常可用。
 
-## 🔍 词库没收录时：自动联网兜底
+## 🔍 词库没收录时：借用 AstrBot 的搜索
 
 内置词库是快照，新梗总会漏。查不到时不再装懂，按下面顺序兜底：
 
-1. **先用 AstrBot 已配置的搜索**（`provider_settings.websearch_provider`，deepseek / baidu / tavily / serpapi / brave / exa / bocha / firecrawl / anysearch 都支持）
-2. AstrBot 没配或调用失败 → **用插件自己的搜索源**（可选 tavily / serpapi / baidu，填 key 即可）
-3. 两条都失败 → 让模型说「不知道」或反问「这什么梗」，**绝不硬解释**
+1. **用 AstrBot 已配好的网页搜索**（控制台 → 配置 → 网页搜索：总开关 + 服务商 + Key；deepseek / baidu / tavily / serpapi / brave / bocha / exa / firecrawl / anysearch 都支持）
+2. 搜不到、超时或调用失败 → 让模型说「不知道」或反问「这什么梗」，**绝不硬解释**
+
+> 插件**不存任何 API Key，也没有自己的搜索源**。没在 AstrBot 里配搜索，就只是不联网查，本地词库照常工作。
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
-| `search_fallback_enabled` | `true` | 词库没收录时自动联网 |
-| `search_provider` | `none` | 自建搜索源：`none` / `tavily` / `serpapi` / `baidu` |
-| `search_api_key` | 空 | 对应平台的 API Key |
-| `search_timeout` | `6.0` | 搜索超时（秒），超时按"没查到"处理 |
-| `miss_hint_enabled` | `true` | 搜索也失败时，提示模型别装懂 |
+| `search_fallback_enabled` | `true` | 词库没收录时自动联网（用 AstrBot 的搜索） |
+| `miss_hint_enabled` | `true` | 搜不到时提示模型别装懂，可以说不知道 |
+| `search_mode` | `auto` | `auto` 跟随上面两个开关；`plugin` 强制插件代搜；`model` 只提示模型自己搜；`off` 完全关闭 |
+| `search_max_chars` | `8` | 不是明确问梗时，只有 ≤ 这个字数的短词才联网（挡掉闲聊整句） |
+| `search_timeout` | `6.0` | 搜索超时（秒），超时按「没查到」处理 |
 
-> 如果你已经在 AstrBot 里配好了搜索，**不用填 `search_api_key`**，插件会直接复用。
-
-**聊天内开关**：`/网搜 on` 开启、`/网搜 off` 关闭、`/网搜 状态` 查看。
-状态存在 `data/plugin_data/astrbot_plugin_memewiki/settings.json`，重启不丢；
-没手动设置过时按 `search_fallback_enabled` 走。
+**聊天内开关**：`/网搜 on`（插件代搜）、`/网搜 model`（模型自己搜）、`/网搜 off`、`/网搜 状态`。
+状态存在 `data/plugin_data/astrbot_plugin_memewiki/settings.json`，重启不丢；聊天里设置过就优先于上面的配置项。
 
 ## ⚡ 什么时候才联网：预查闸门
 
@@ -90,7 +88,7 @@ AstrBot WebUI → 插件市场 → 搜索「梗百科」→ 安装。
 所以预查分三步：
 
 1. **先查本地**：群内梗 → 自定义黑话 → 内置词典，实测 **0.1–0.9ms**。命中就直接注入，不联网、不花钱
-2. **本地没有，再判断值不值得搜**：只有明确在问梗（什么梗 / 啥意思 / 出处 / 谐音 / 缩写…）或像词条的短词（≤8 字、不含疑问成分、不是你 / 我开头的整句）才联网
+2. **本地没有，再判断值不值得搜**：只有明确在问梗（什么梗 / 啥意思 / 出处 / 谐音 / 缩写…）或像词条的短词（≤ `search_max_chars` 字、不含疑问成分、不是你 / 我开头的整句）才联网
 3. **同一个词 10 分钟内只搜一次**：搜到过的结果直接复用；重复词折叠后共用缓存（`杂鱼杂鱼` → `杂鱼`、`666666` → `666`、`已取餐已取餐` → `已取餐`）
 
 实测同一串 8 条消息（杂鱼 / 杂鱼杂鱼 / 杂鱼杂鱼杂鱼 / 666 / 666666 / 不是你自己发的 / 这杂鱼是你说的 / 已取餐）：
