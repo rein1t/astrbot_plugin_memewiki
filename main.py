@@ -35,6 +35,7 @@ SYNC_SCRIPT = PLUGIN_DIR / "scripts" / "sync_memes.py"
 CACHE_TTL = 6 * 3600
 CACHE_MAX = 300
 MAX_CHARS = 1200
+SEARCH_CLIP = 900           # 联网搜索结果注入上限（字符）
 TIMEOUT = 12
 FAST_TIMEOUT = 1.5          # 预查时的总超时，避免拖慢回复
 UA = "AstrBot-memewiki/1.0"
@@ -86,6 +87,9 @@ class MemeWiki(Star):
         self._db_path = self._data_dir / "memes.db"
         self._bundled_db_path = BUNDLED_DB_PATH
         self._terms_path = self._data_dir / "user_terms.json"
+        self._state_path = self._data_dir / "settings.json"
+        self._state: dict = {}
+        self._load_state()
         self._db_conn = None
         self._migrate_legacy_data()
         self._session: aiohttp.ClientSession | None = None
@@ -514,7 +518,7 @@ class MemeWiki(Star):
                 if row:
                     return row[0]
                 row = conn.execute(
-                    "SELECT title FROM memes WHERE instr(?, title) > 0 "
+                    "SELECT title FROM memes WHERE length(title) >= 2 AND instr(?, title) > 0 "
                     "ORDER BY length(title) DESC LIMIT 1",
                     (q,),
                 ).fetchone()
@@ -999,13 +1003,33 @@ class MemeWiki(Star):
         r"(?:啊|呀|呢|的|啊这是)?[？?。！!~～]*$"
     )
     _BARE_PATTERN = re.compile(r"^[\u4e00-\u9fa5A-Za-z0-9·]{2,10}$")
+    # 明确在问梗：命中这些词才无条件联网
+    _INTENT_WORDS = (
+        "什么梗", "啥梗", "梗是啥", "什么来头", "什么来历", "什么出处", "啥意思",
+        "什么意思", "黑话", "谐音", "缩写", "怎么来的", "谁说的", "怎么用", "怎么接",
+    )
+    # 明显是闲聊/问状态的整句，别当梗去查（线上高频误报词）
+    _CHAT_PHRASES = {
+        "我是谁", "错了", "情绪", "接下一句", "你也学一个", "今天看什么", "到底多少了",
+        "搜出来了吗", "来点贴吧评价", "都是同龄人", "你同事", "道德这么高",
+        "这是谁的手臂", "比我能串", "宝宝你醒了", "中国人能不能飞", "你现在什么人格",
+    }
+    # 带这些成分的多半是整句想问句，不是词条
+    _SENTENCE_WORDS = re.compile(
+        r"怎么样|怎么|多少|为什么|能不能|是不是|什么|了吗|了没|一下|你说|要不要|有没有"
+    )
     _STOP_WORDS = {
         "在吗", "在不在", "哈哈", "哈哈哈", "笑死", "好的", "好吧", "晚安", "早安",
         "睡觉", "吃饭", "干嘛", "没事", "收到", "谢谢", "好耶", "草", "典", "乐",
     }
     _WAKE_WORDS = ("小鲸鱼", "大鲸鱼", "大肥鲸", "小肥鲸", "大肥鱼", "奶鱼", "鲸鱼", "deepseek", "ds")
+    # 带这些成分的多半是「你/我」开头的整句，不是词条
+    _PRONOUN_WORDS = ("自己", "你们", "我们", "他们", "她们", "咱们", "大家", "别人")
     _MISS_TTL = 600
+    _HIT_TTL = 600
     _miss_cache: dict[str, float] = {}
+    # 搜到过的结果缓存：query -> (过期时间, 搜索结果原文)
+    _hit_cache: dict[str, tuple[float, str]] = {}
 
     def _clean_text(self, text: str) -> str:
         t = (text or "").strip()
@@ -1109,8 +1133,11 @@ class MemeWiki(Star):
             if not text or text.startswith("Error"):
                 logger.info(f"[memewiki] AstrBot 搜索无结果({provider}): {text[:80]}")
                 return ""
-            logger.info(f"[memewiki] AstrBot 搜索命中({provider}): {query} → {len(text)} 字")
-            return self._clip(text, 1000)
+            clipped = self._clip(text, SEARCH_CLIP)
+            logger.info(
+                f"[memewiki] AstrBot 搜索命中({provider}): {query} → 原始 {len(text)} 字，注入 {len(clipped)} 字"
+            )
+            return clipped
         except asyncio.TimeoutError:
             logger.info(f"[memewiki] AstrBot 搜索超时: {query}")
             return ""
@@ -1118,65 +1145,129 @@ class MemeWiki(Star):
             logger.warning(f"[memewiki] AstrBot 搜索失败({type(exc).__name__}): {exc}")
             return ""
 
-    async def _own_search(self, query: str) -> str:
-        """AstrBot 没配搜索时，用插件自己配置的搜索源。"""
-        provider = str(self.config.get("search_provider") or "none").strip().lower()
-        api_key = str(self.config.get("search_api_key") or "").strip()
-        if provider in ("", "none") or not api_key:
-            return ""
-        timeout = float(self.config.get("search_timeout", 6) or 6)
+    def _astrbot_search_ready(self) -> tuple[bool, str]:
+        """检查 AstrBot 那边有没有配好搜索，返回 (是否可用, 原因)。"""
         try:
-            async with aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=timeout)
-            ) as session:
-                if provider == "tavily":
-                    async with session.post(
-                        "https://api.tavily.com/search",
-                        json={"api_key": api_key, "query": query, "max_results": 5,
-                              "search_depth": "basic", "include_answer": True},
-                    ) as resp:
-                        data = await resp.json()
-                    answer = (data.get("answer") or "").strip()
-                    items = [
-                        f"{r.get('title', '')}: {(r.get('content') or '')[:180]}"
-                        for r in (data.get("results") or [])[:5]
-                    ]
-                    return self._clip("\n".join([answer] + items), 1000)
-                if provider == "serpapi":
-                    params = {"q": query, "api_key": api_key, "num": "5", "hl": "zh-cn"}
-                    async with session.get("https://serpapi.com/search", params=params) as resp:
-                        data = await resp.json()
-                    items = [
-                        f"{r.get('title', '')}: {(r.get('snippet') or '')[:180]}"
-                        for r in (data.get("organic_results") or [])[:5]
-                    ]
-                    return self._clip("\n".join(items), 1000)
-                if provider == "baidu":
-                    headers = {"Authorization": f"Bearer {api_key}",
-                               "Content-Type": "application/json"}
-                    async with session.post(
-                        "https://qianfan.baidubce.com/v2/ai_search/web_search",
-                        headers=headers,
-                        json={"messages": [{"role": "user", "content": query[:72]}],
-                              "search_source": "baidu_search_v2",
-                              "resource_type_filter": [{"type": "web", "top_k": 5}]},
-                    ) as resp:
-                        data = await resp.json()
-                    return self._clip(json.dumps(data, ensure_ascii=False), 1000)
-                logger.warning(f"[memewiki] 不支持的 search_provider: {provider}")
-                return ""
+            cfg = self.context.get_config()
+            ps = cfg.get("provider_settings", {}) if cfg else {}
+            if not ps.get("web_search"):
+                return False, "AstrBot 的「网页搜索」总开关是关的"
+            provider = str(ps.get("websearch_provider") or "").strip()
+            if not provider:
+                return False, "AstrBot 没选搜索服务商"
+            key_field = {
+                "deepseek": "websearch_deepseek_key",
+                "baidu_ai_search": "websearch_baidu_app_builder_key",
+                "baidu": "websearch_baidu_app_builder_key",
+                "tavily": "websearch_tavily_key",
+                "serpapi": "websearch_serpapi_key",
+                "brave": "websearch_brave_key",
+                "bocha": "websearch_bocha_key",
+                "exa": "websearch_exa_key",
+                "firecrawl": "websearch_firecrawl_key",
+                "anysearch": "websearch_anysearch_key",
+            }.get(provider)
+            if key_field:
+                value = ps.get(key_field)
+                has_key = bool(value) if isinstance(value, (list, tuple)) else bool(str(value or "").strip())
+                if not has_key:
+                    return False, f"AstrBot 选的是 {provider}，但没填对应的 API Key"
+            return True, provider
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[memewiki] 自建搜索失败({provider}): {exc}")
-            return ""
+            return False, f"读取 AstrBot 配置失败: {exc}"
 
     async def _search_fallback(self, event: AstrMessageEvent, query: str) -> str:
-        """先 AstrBot 自带搜索，再用插件自己的 key；都失败返回空。"""
-        if not self.config.get("search_fallback_enabled", True):
+        """只用 AstrBot 已配置的搜索；插件自己不再维护 key。"""
+        if self._search_mode() != "plugin":
             return ""
         text = await self._astrbot_search(event, query)
         if text:
             return text
-        return await self._own_search(query)
+        return ""
+
+    # ---------------- 联网开关 ----------------
+    def _load_state(self) -> None:
+        try:
+            if self._state_path.exists():
+                self._state = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 读取开关状态失败: {exc}")
+            self._state = {}
+
+    def _save_state(self) -> None:
+        try:
+            self._state_path.write_text(
+                json.dumps(self._state, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 保存开关状态失败: {exc}")
+
+    def _search_mode(self) -> str:
+        """联网模式：plugin=插件搜 / model=让模型自己搜 / off=不联网。"""
+        mode = self._state.get("search_mode")
+        if mode not in ("plugin", "model", "off"):
+            legacy = self._state.get("search_enabled")
+            if isinstance(legacy, bool):
+                mode = "plugin" if legacy else "off"
+            else:
+                raw = str(self.config.get("search_mode") or "").strip().lower()
+                if raw in ("plugin", "model", "off"):
+                    mode = raw
+                else:
+                    # 兼容旧配置：fallback 开 → 插件代搜；只剩 hint → 模型自己搜
+                    fallback = bool(self.config.get("search_fallback_enabled", True))
+                    hint = bool(self.config.get("miss_hint_enabled", True))
+                    mode = "plugin" if fallback else ("model" if hint else "off")
+        return mode
+
+    def _set_search_mode(self, mode: str) -> None:
+        self._state["search_mode"] = mode
+        self._state.pop("search_enabled", None)
+        self._save_state()
+
+    @filter.command("网搜")
+    async def cmd_web_search(self, event: AstrMessageEvent):
+        """联网模式：/网搜 on|off|model|状态"""
+        parts = (getattr(event, "message_str", "") or "").strip().split()
+        arg = parts[1].lower() if len(parts) > 1 else "状态"
+        max_chars = self.config.get("search_max_chars", 10)
+        if arg in ("on", "开", "开启", "1", "plugin"):
+            self._set_search_mode("plugin")
+            logger.info("[memewiki] 联网模式 → plugin")
+            ready, reason = self._astrbot_search_ready()
+            if ready:
+                yield event.plain_result(
+                    f"联网模式：插件代搜（AstrBot 搜索服务商 {reason}）\n"
+                    f"只在消息 ≤{max_chars} 字、或明确问「什么梗」时才查。"
+                )
+            else:
+                yield event.plain_result(
+                    "已设为插件代搜，但 AstrBot 那边还没配好搜索，实际查不了。\n"
+                    f"原因：{reason}\n"
+                    "请到 AstrBot 控制台 → 配置 → 网页搜索：开启 + 选服务商 + 填 API Key。"
+                )
+        elif arg in ("model", "模型", "hint"):
+            self._set_search_mode("model")
+            logger.info("[memewiki] 联网模式 → model")
+            yield event.plain_result(
+                "联网模式：让模型自己搜\n"
+                "插件不代搜，只在查不到时提示模型用它自己的搜索工具；模型没配搜索就等于不联网。"
+            )
+        elif arg in ("off", "关", "关闭", "0"):
+            self._set_search_mode("off")
+            logger.info("[memewiki] 联网模式 → off")
+            yield event.plain_result("联网模式：关闭。词库查不到就只说不知道，不联网。")
+        else:
+            mode = self._search_mode()
+            label = {"plugin": "插件代搜", "model": "模型自己搜", "off": "关闭"}.get(mode, mode)
+            ready, reason = self._astrbot_search_ready()
+            detail = f"可用（{reason}）" if ready else f"不可用：{reason}"
+            yield event.plain_result(
+                f"当前联网模式：{label}\n"
+                f"AstrBot 搜索：{detail}\n"
+                f"触发条件：消息 ≤{max_chars} 字，或明确问「什么梗/啥意思」\n"
+                f"用法：/网搜 on（插件代搜）、/网搜 model（模型自己搜）、/网搜 off"
+            )
 
     def _search_hint(self, query: str, ref: str) -> str:
         return (
@@ -1186,6 +1277,86 @@ class MemeWiki(Star):
             "1. 用和这个词相关的信息回答，但**不要整段照抄**，用你自己的话说；\n"
             "2. 搜索结果不一定准，如果几种说法互相矛盾、或者明显和梗无关，就说「没查到靠谱的说法」；\n"
             "3. 不要编、不要把两个不相干的梗拼在一起。"
+        )
+
+    def _no_search_hint(self, query: str) -> str:
+        """消息太长、不触发联网时的轻提示：别硬解释就行。"""
+        return (
+            f"[梗百科] 词库里没有「{query}」。这条消息太长，没有联网查。\n"
+            "如果不确定它是什么意思：别硬解释、别编，最多反问一句「这什么梗」，或者顺着上下文别接这个点。"
+        )
+
+    def _remember_hit(self, query: str, ref: str, now: float) -> None:
+        """记住这次的搜索结果：10 分钟内同一个词直接复用，不再联网。"""
+        if len(self._hit_cache) > 400:
+            for k, (exp, _) in list(self._hit_cache.items()):
+                if exp <= now:
+                    self._hit_cache.pop(k, None)
+        self._hit_cache[query] = (now + self._HIT_TTL, ref)
+
+    def _normalize_query(self, query: str) -> str:
+        """把「杂鱼杂鱼」「666666」「已取餐已取餐」这类重复折叠成基词，便于命中缓存。"""
+        q = (query or "").strip(" ，,。.！!？?、~～")
+        n = len(q)
+        if n >= 4:
+            # 从长到短找重复块：「已取餐已取餐」取 3 字、「666666」取 3 字、「杂鱼杂鱼」取 2 字
+            for size in range(min(4, n // 2), 1, -1):
+                if n % size == 0 and q == q[:size] * (n // size):
+                    return q[:size]
+        return q
+
+    def _worth_search(self, raw: str, query: str) -> bool:
+        """本地词库没收录时，判断这条查询值不值得联网查。
+
+        线上实测：15:00–16:40 触发 27 次搜索，其中 22 次是「我是谁」「情绪」
+        「你对我的好感度怎么样」这类闲聊整句 —— 每次白花 0.4–1.4 秒和 900 字
+        注入。这里只放行「明确在问梗」或「像词条的短词」。
+        """
+        text = (raw or "").strip()
+        if any(k in text for k in self._INTENT_WORDS):
+            return True
+        q = (query or "").strip()
+        if not q or len(q) > 8:
+            return False
+        if q in self._CHAT_PHRASES:
+            return False
+        if self._SENTENCE_WORDS.search(q):
+            return False
+        if any(k in q for k in self._PRONOUN_WORDS):
+            return False
+        if len(q) >= 3 and q[:1] in "我你他她它这那":
+            return False
+        if len(q) >= 4 and q[:1] in "不没别请快都还就再又也":
+            return False
+        return True
+
+    async def _lookup_fast(self, query: str) -> str:
+        """只查本地：群内梗 / 自定义黑话 / 内置词典。毫秒级，不联网。"""
+        query = (query or "").strip()
+        if not query:
+            return ""
+        slang = self._lookup_slang(query)
+        if slang:
+            return f"【群内梗】{query}\n{slang}"
+        hit = self._find_user_term(query)
+        if hit:
+            name, entry = hit
+            uid = str(entry.get("author") or "")
+            nick = str(entry.get("author_name") or "")
+            who = f"{uid} / {nick}" if (uid and nick) else (uid or nick or "群友")
+            return f"【群内黑话】{name}\n{entry.get('meaning', '')}\n（由 {who} 定义）"
+        data = await self._local_lookup(query, strict=True)
+        if data:
+            return self._entry_text(data, for_llm=True)
+        return ""
+
+    def _dict_hint(self, query: str, text: str) -> str:
+        return (
+            "[梗词库内部资料·仅用于理解，禁止原样输出]\n"
+            f"这是「{query}」的资料。**优先用这个词接梗**：照着【怎么用 / 怎么接】里的说法、"
+            "动作或句式，用你自己的口气回一句；对方没明确问含义时，**不要主动解释典故**。"
+            "只有在对方明确问「这是什么梗/啥意思」，或者实在接不上时，才用一两句解释出处。"
+            "不要复述标题、标签、来源，不要整段照抄，也不要说\"我查了一下\"。\n\n" + text
         )
 
     @filter.on_llm_request()
@@ -1199,14 +1370,50 @@ class MemeWiki(Star):
             query = self._extract_meme_query(raw)
             if not query:
                 return
+            query = self._normalize_query(query)
+            mode = self._search_mode()
             now = time.time()
+
+            # ① 先查本地（群内梗 / 黑话 / 内置词典）：毫秒级，命中就注入，
+            #    不管联网开关是什么——这些数据本来就在磁盘上，不花钱。
+            t_fast = time.time()
+            fast_text = await self._lookup_fast(query)
+            fast_ms = (time.time() - t_fast) * 1000
+            if fast_text:
+                self._append_temp(req, self._dict_hint(query, fast_text))
+                logger.info(
+                    f"[memewiki] 预查命中并注入: {query} ({len(fast_text)} 字, 本地 {fast_ms:.0f}ms)"
+                )
+                return
+
+            # ② 本地没收录：不像梗就别联网。否则「我是谁」「情绪」「你今天怎么样」
+            #    这类闲聊也会跑一次在线词库 + 一次网页搜索，白花 1 秒和 900 字上下文。
+            if not self._worth_search(raw, query):
+                self._miss_cache[query] = now + self._MISS_TTL
+                logger.info(
+                    f"[memewiki] 预查未命中且不像梗，跳过联网: {query}（{len(raw)} 字）"
+                )
+                return
+
+            # ③ 10 分钟内的重复查询：搜到过就复用结果，没搜到就别再联网。
+            #    群里连着刷「杂鱼」「杂鱼杂鱼」「666」时，这一段能省掉大半搜索。
+            if mode == "plugin":
+                hit = self._hit_cache.get(query)
+                if hit and hit[0] > now:
+                    self._append_temp(req, self._search_hint(query, hit[1]))
+                    logger.info(
+                        f"[memewiki] 命中搜索缓存: {query}（还剩 {int(hit[0] - now)}s，0ms）"
+                    )
+                    return
             if self._miss_cache.get(query, 0) > now:
-                # 缓存里已知没收录：走一次搜索兜底，再不行才提示模型自己搜
-                ref = await self._search_fallback(event, query)
-                if ref:
-                    self._append_temp(req, self._search_hint(query, ref))
-                elif self.config.get("miss_hint_enabled", True):
+                if mode == "off":
+                    self._append_temp(req, self._no_search_hint(query))
+                    return
+                if mode == "model":
                     self._append_temp(req, self._miss_hint(query))
+                    return
+                logger.info(f"[memewiki] 10 分钟内查过没结果，跳过重复联网: {query}")
+                self._append_temp(req, self._miss_hint(query))
                 return
             t0 = time.time()
             try:
@@ -1218,28 +1425,26 @@ class MemeWiki(Star):
             cost_ms = (time.time() - t0) * 1000
             if not text or text.startswith("词库里没有收录"):
                 self._miss_cache[query] = now + self._MISS_TTL
+                if mode == "off":
+                    logger.info(
+                        f"[memewiki] 预查未命中: {query}，不联网（模式={mode}，{len(raw)} 字）"
+                    )
+                    self._append_temp(req, self._no_search_hint(query))
+                    return
+                if mode == "model":
+                    logger.info(f"[memewiki] 预查未命中: {query}，交给模型自己搜")
+                    self._append_temp(req, self._miss_hint(query))
+                    return
                 ref = await self._search_fallback(event, query)
                 if ref:
+                    self._remember_hit(query, ref, now)
                     logger.info(f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)，搜索兜底命中")
                     self._append_temp(req, self._search_hint(query, ref))
                 else:
                     logger.info(f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)，搜索也没结果")
-                    if self.config.get("miss_hint_enabled", True):
-                        self._append_temp(req, self._miss_hint(query))
+                    self._append_temp(req, self._miss_hint(query))
                 return
-            try:
-                from astrbot.core.agent.message import TextPart
-
-                hint = (
-                    f"[梗词库内部资料·仅用于理解，禁止原样输出]\n"
-                    f"这是「{query}」的资料。**优先用这个词接梗**：照着【怎么用 / 怎么接】里的说法、"
-                    f"动作或句式，用你自己的口气回一句；对方没明确问含义时，**不要主动解释典故**。"
-                    f"只有在对方明确问「这是什么梗/啥意思」，或者实在接不上时，才用一两句解释出处。"
-                    f"不要复述标题、标签、来源，不要整段照抄，也不要说\"我查了一下\"。\n\n{text}"
-                )
-                req.extra_user_content_parts.append(TextPart(text=hint).mark_as_temp())
-                logger.info(f"[memewiki] 预查命中并注入: {query} ({len(text)} 字, {cost_ms:.0f}ms)")
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"[memewiki] 注入失败: {exc}")
+            self._append_temp(req, self._dict_hint(query, text))
+            logger.info(f"[memewiki] 预查命中并注入: {query} ({len(text)} 字, {cost_ms:.0f}ms)")
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 预查异常: {exc}")
