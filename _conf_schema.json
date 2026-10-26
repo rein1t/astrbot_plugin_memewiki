@@ -34,5 +34,35 @@
     "type": "text",
     "hint": "留空使用内置文案；填了就用你的内容替换整段（会额外占用 prompt）。",
     "default": ""
+  },
+  "miss_hint_enabled": {
+    "description": "词库没收录时提示模型去搜索",
+    "type": "bool",
+    "hint": "开启后，词库查不到的梗会提示模型用它已有的网页搜索工具去查；查不到就让它说不知道或反问，不要硬解释。默认开启。",
+    "default": true
+  },
+  "search_fallback_enabled": {
+    "description": "词库没收录时自动联网搜索",
+    "type": "bool",
+    "hint": "先试 AstrBot 已配置的搜索（provider_settings.websearch_provider），失败再用下面的自建搜索。默认开启。",
+    "default": true
+  },
+  "search_provider": {
+    "description": "自建搜索源（AstrBot 没配搜索时用）",
+    "type": "string",
+    "hint": "可选 none / tavily / serpapi / baidu。留 none 表示不启用自建搜索。",
+    "default": "none"
+  },
+  "search_api_key": {
+    "description": "自建搜索的 API Key",
+    "type": "string",
+    "hint": "和上面的 search_provider 对应：tavily 用 tvly-xxx，serpapi 用 serpapi key，baidu 用百度千帆 AppBuilder key。",
+    "default": ""
+  },
+  "search_timeout": {
+    "description": "搜索超时（秒）",
+    "type": "float",
+    "hint": "超过这个时间就放弃搜索，直接按“没查到”处理，避免拖慢回复。默认 6 秒。",
+    "default": 6.0
   }
 }

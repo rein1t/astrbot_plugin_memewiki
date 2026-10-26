@@ -61,6 +61,24 @@ AstrBot WebUI → 插件市场 → 搜索「梗百科」→ 安装。
 
 > 只想要「/梗 词条查询」功能的，把 `inject_guidance` 关掉即可，指令照常可用。
 
+## 🔍 词库没收录时：自动联网兜底
+
+内置词库是快照，新梗总会漏。查不到时不再装懂，按下面顺序兜底：
+
+1. **先用 AstrBot 已配置的搜索**（`provider_settings.websearch_provider`，deepseek / baidu / tavily / serpapi / brave / exa / bocha / firecrawl / anysearch 都支持）
+2. AstrBot 没配或调用失败 → **用插件自己的搜索源**（可选 tavily / serpapi / baidu，填 key 即可）
+3. 两条都失败 → 让模型说「不知道」或反问「这什么梗」，**绝不硬解释**
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `search_fallback_enabled` | `true` | 词库没收录时自动联网 |
+| `search_provider` | `none` | 自建搜索源：`none` / `tavily` / `serpapi` / `baidu` |
+| `search_api_key` | 空 | 对应平台的 API Key |
+| `search_timeout` | `6.0` | 搜索超时（秒），超时按"没查到"处理 |
+| `miss_hint_enabled` | `true` | 搜索也失败时，提示模型别装懂 |
+
+> 如果你已经在 AstrBot 里配好了搜索，**不用填 `search_api_key`**，插件会直接复用。
+
 ### 想效果更好（可选）
 
 内置规则管的是行为，语气仍然来自你的人格。如果 bot 本来就很"客服腔"，

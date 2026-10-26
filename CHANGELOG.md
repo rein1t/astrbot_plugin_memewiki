@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## 1.4.9 — 2026-10-26
+
+**词库没收录时自动联网兜底，不再装懂。**
+
+- 必须先查词库；没收录时按顺序兜底：
+  1. 复用 AstrBot 已配置的搜索（deepseek/baidu/tavily/serpapi/brave/exa/bocha/firecrawl/anysearch）
+  2. AstrBot 没配或失败 → 用插件自己的搜索源（tavily/serpapi/baidu + key）
+  3. 都失败 → 让模型说不知道或反问「这什么梗」
+- 新增配置：`search_fallback_enabled` / `search_provider` / `search_api_key` / `search_timeout` / `miss_hint_enabled`
+- 负缓存命中时也会走兜底（原来 10 分钟内同词查询是静默失败）
+
 ## 1.4.8 — 2026-10-26
 
 **装完就能用：内置「用法说明」自动注入，不需要改人设。**

@@ -1062,6 +1062,132 @@ class MemeWiki(Star):
             "5. 说话用短句，别用「首先/其次/希望对你有帮助」这类客服腔。"
         )
 
+    def _miss_hint(self, query: str) -> str:
+        """词库没收录时的兜底提示：让模型用 AstrBot 自带的搜索工具去查。"""
+        return (
+            f"[梗百科] 词库里没有收录「{query}」。\n"
+            "如果这个词看起来像网络梗/缩写/黑话，而你也不确定它的意思：\n"
+            "1. 先调用你可用的网页搜索工具（例如 web_search_deepseek / web_search_baidu 等）查一下，再决定怎么回；\n"
+            "2. 搜不到、或者搜索结果里没有明确说法，就老实说不知道，或者反问一句「这什么梗」；\n"
+            "3. **绝对不要硬解释、也不要把两个不相干的梗拼在一起**——装懂比不知道更糟。"
+        )
+
+    async def _astrbot_search(self, event: AstrMessageEvent, query: str) -> str:
+        """优先用 AstrBot 自带的搜索（用户在 AstrBot 里配好的那个 provider）。"""
+        try:
+            from types import SimpleNamespace
+
+            from astrbot.core.tools import web_search_tools as wst
+
+            cfg = self.context.get_config(umo=event.unified_msg_origin)
+            ps = cfg.get("provider_settings", {}) if cfg else {}
+            if not ps.get("web_search"):
+                return ""
+            provider = str(ps.get("websearch_provider") or "").strip().lower()
+            tool_map = {
+                "deepseek": "DeepSeekWebSearchTool",
+                "baidu_ai_search": "BaiduWebSearchTool",
+                "baidu": "BaiduWebSearchTool",
+                "tavily": "TavilyWebSearchTool",
+                "serpapi": "SerpApiWebSearchTool",
+                "brave": "BraveWebSearchTool",
+                "bocha": "BochaWebSearchTool",
+                "exa": "ExaWebSearchTool",
+                "firecrawl": "FirecrawlWebSearchTool",
+                "anysearch": "AnySearchWebSearchTool",
+            }
+            cls_name = tool_map.get(provider)
+            if not cls_name or not hasattr(wst, cls_name):
+                return ""
+            shim = SimpleNamespace(
+                context=SimpleNamespace(event=event, context=self.context)
+            )
+            tool = getattr(wst, cls_name)()
+            timeout = float(self.config.get("search_timeout", 6) or 6)
+            res = await asyncio.wait_for(tool.call(shim, query=query, count=5), timeout=timeout)
+            text = str(res or "").strip()
+            if not text or text.startswith("Error"):
+                logger.info(f"[memewiki] AstrBot 搜索无结果({provider}): {text[:80]}")
+                return ""
+            logger.info(f"[memewiki] AstrBot 搜索命中({provider}): {query} → {len(text)} 字")
+            return self._clip(text, 1000)
+        except asyncio.TimeoutError:
+            logger.info(f"[memewiki] AstrBot 搜索超时: {query}")
+            return ""
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] AstrBot 搜索失败({type(exc).__name__}): {exc}")
+            return ""
+
+    async def _own_search(self, query: str) -> str:
+        """AstrBot 没配搜索时，用插件自己配置的搜索源。"""
+        provider = str(self.config.get("search_provider") or "none").strip().lower()
+        api_key = str(self.config.get("search_api_key") or "").strip()
+        if provider in ("", "none") or not api_key:
+            return ""
+        timeout = float(self.config.get("search_timeout", 6) or 6)
+        try:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=timeout)
+            ) as session:
+                if provider == "tavily":
+                    async with session.post(
+                        "https://api.tavily.com/search",
+                        json={"api_key": api_key, "query": query, "max_results": 5,
+                              "search_depth": "basic", "include_answer": True},
+                    ) as resp:
+                        data = await resp.json()
+                    answer = (data.get("answer") or "").strip()
+                    items = [
+                        f"{r.get('title', '')}: {(r.get('content') or '')[:180]}"
+                        for r in (data.get("results") or [])[:5]
+                    ]
+                    return self._clip("\n".join([answer] + items), 1000)
+                if provider == "serpapi":
+                    params = {"q": query, "api_key": api_key, "num": "5", "hl": "zh-cn"}
+                    async with session.get("https://serpapi.com/search", params=params) as resp:
+                        data = await resp.json()
+                    items = [
+                        f"{r.get('title', '')}: {(r.get('snippet') or '')[:180]}"
+                        for r in (data.get("organic_results") or [])[:5]
+                    ]
+                    return self._clip("\n".join(items), 1000)
+                if provider == "baidu":
+                    headers = {"Authorization": f"Bearer {api_key}",
+                               "Content-Type": "application/json"}
+                    async with session.post(
+                        "https://qianfan.baidubce.com/v2/ai_search/web_search",
+                        headers=headers,
+                        json={"messages": [{"role": "user", "content": query[:72]}],
+                              "search_source": "baidu_search_v2",
+                              "resource_type_filter": [{"type": "web", "top_k": 5}]},
+                    ) as resp:
+                        data = await resp.json()
+                    return self._clip(json.dumps(data, ensure_ascii=False), 1000)
+                logger.warning(f"[memewiki] 不支持的 search_provider: {provider}")
+                return ""
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 自建搜索失败({provider}): {exc}")
+            return ""
+
+    async def _search_fallback(self, event: AstrMessageEvent, query: str) -> str:
+        """先 AstrBot 自带搜索，再用插件自己的 key；都失败返回空。"""
+        if not self.config.get("search_fallback_enabled", True):
+            return ""
+        text = await self._astrbot_search(event, query)
+        if text:
+            return text
+        return await self._own_search(query)
+
+    def _search_hint(self, query: str, ref: str) -> str:
+        return (
+            f"[梗百科·网络检索结果·仅供参考]\n"
+            f"词库没收录「{query}」，下面是从网上搜到的内容：\n\n{ref}\n\n"
+            "要求：\n"
+            "1. 用和这个词相关的信息回答，但**不要整段照抄**，用你自己的话说；\n"
+            "2. 搜索结果不一定准，如果几种说法互相矛盾、或者明显和梗无关，就说「没查到靠谱的说法」；\n"
+            "3. 不要编、不要把两个不相干的梗拼在一起。"
+        )
+
     @filter.on_llm_request()
     async def prefetch_meme(self, event: AstrMessageEvent, req):
         """消息像梗查询时，先查好注入上下文，避免模型硬猜；同时注入内置用法。"""
@@ -1075,6 +1201,12 @@ class MemeWiki(Star):
                 return
             now = time.time()
             if self._miss_cache.get(query, 0) > now:
+                # 缓存里已知没收录：走一次搜索兜底，再不行才提示模型自己搜
+                ref = await self._search_fallback(event, query)
+                if ref:
+                    self._append_temp(req, self._search_hint(query, ref))
+                elif self.config.get("miss_hint_enabled", True):
+                    self._append_temp(req, self._miss_hint(query))
                 return
             t0 = time.time()
             try:
@@ -1086,7 +1218,14 @@ class MemeWiki(Star):
             cost_ms = (time.time() - t0) * 1000
             if not text or text.startswith("词库里没有收录"):
                 self._miss_cache[query] = now + self._MISS_TTL
-                logger.info(f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)")
+                ref = await self._search_fallback(event, query)
+                if ref:
+                    logger.info(f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)，搜索兜底命中")
+                    self._append_temp(req, self._search_hint(query, ref))
+                else:
+                    logger.info(f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)，搜索也没结果")
+                    if self.config.get("miss_hint_enabled", True):
+                        self._append_temp(req, self._miss_hint(query))
                 return
             try:
                 from astrbot.core.agent.message import TextPart
