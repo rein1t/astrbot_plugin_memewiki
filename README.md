@@ -198,11 +198,23 @@ data/plugin_data/astrbot_plugin_memewiki/
 A：内置词库没有、wiki 也没收录。群内自造词用 `/黑话` 加；想补 wiki 新词就跑一次 `scripts/sync_memes.py`。
 
 **Q：升级插件会丢我的黑话吗？**
-A：不会。黑话在 `data/plugin_data/astrbot_plugin_memewiki/user_terms.json`，升级不碰这个目录。
-但**卸载插件会删掉 `plugin_data` 下对应目录**，重装前备份 `user_terms.json` 即可。
+A：不会。黑话在 `data/plugin_data/astrbot_plugin_memewiki/user_terms.json`，升级不碰这个目录；卸载时只要确认框里的「同时删除数据」不勾（默认不勾），重装后黑话照样在。真要图稳，先备份 `user_terms.json`。
 
 **Q：`memes.db` 会被同步覆盖吗？**
 A：同步只写 `plugin_data` 里的副本，插件包内的只读快照不会被改动。
+
+**Q：Windows 上更新插件报 `WinError 32 另一个程序正在使用此文件`，升不到 1.5.2？**
+A：这是 **1.5.1 及更早版本**的毛病：插件把 `memes.db` 的只读连接一直攥在手里（`self._db_conn` 常驻），而 AstrBot 更新插件的顺序是「**先**删插件目录 → 再解压新包 → **最后**才调 `terminate()`」，删目录那一步被自己的句柄挡住就报 WinError 32。1.5.2 已改成每次查询开连接、用完立刻关，插件任何时刻不再持有句柄。
+
+老版本升级前，先让插件把句柄放掉，三种办法任选：
+
+1. **禁用后再更新（最省事）**：面板 → 插件 → 把梗百科的启用开关关掉 → 等状态变「未启用」→ 点卡片上的橙色版本号「更新到 1.5.2」→ 更新完再点回启用。
+2. **卸载再重装**：面板卸载（确认框里「同时删除配置」「同时删除数据」**默认都不勾，保持不勾**）→ 市场里重新安装。配置和 `plugin_data` 都在插件目录外面，黑话、设置不会丢。
+3. **手动兜底**（已经更新失败过、插件目录被删了半截的情况）：停掉 AstrBot → 删掉 `data/plugins/astrbot_plugin_memewiki` 整个目录（进程退出了，Windows 也删得掉）→ 启动 AstrBot，再去市场安装；或在启动前直接把新包解压进去。
+
+Linux / macOS 不存在这个问题，直接更新即可。
+
+⚠️ 第 1 条的禁用状态会记进 `data/shared_preferences.json` 的 `inactivated_plugins`，更新完**记得把开关点回启用**，否则插件是「装好了但没在跑」。
 
 **Q：卡片中文显示成方框？**
 A：系统缺中文字体。插件会依次找 Noto CJK / 文泉驿 / 微软雅黑 / 苹方，都没有就退回 PIL 默认字体（中文变方框）。装任一中文字体即可。
