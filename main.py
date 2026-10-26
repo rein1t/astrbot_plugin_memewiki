@@ -1038,10 +1038,37 @@ class MemeWiki(Star):
             return t
         return None
 
+    def _append_temp(self, req, text: str) -> bool:
+        try:
+            from astrbot.core.agent.message import TextPart
+
+            req.extra_user_content_parts.append(TextPart(text=text).mark_as_temp())
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 注入失败: {exc}")
+            return False
+
+    def _guidance_text(self) -> str:
+        """内置使用规则：不依赖用户改人设。"""
+        custom = str(self.config.get("guidance_text") or "").strip()
+        if custom:
+            return custom
+        return (
+            "[梗百科·内置用法，长期有效]\n"
+            "1. 看到你没有十足把握的网络新词、梗、缩写、黑话，先调 `search_meme_wiki` 查，别硬猜、别编；\n"
+            "2. 查到之后**先接梗、别科普**：照着词条里的【怎么用/怎么接】用一句，像本来就会；\n"
+            "3. 只有对方明确问「这是什么梗/啥意思」才解释出处，一两句就够，不要念词条；\n"
+            "4. 查不到就说不知道，不要把两个不相干的梗拼一起；\n"
+            "5. 说话用短句，别用「首先/其次/希望对你有帮助」这类客服腔。"
+        )
+
     @filter.on_llm_request()
     async def prefetch_meme(self, event: AstrMessageEvent, req):
-        """消息像梗查询时，先查好注入上下文，避免模型硬猜。"""
+        """消息像梗查询时，先查好注入上下文，避免模型硬猜；同时注入内置用法。"""
         try:
+            if self.config.get("inject_guidance", True):
+                if self._append_temp(req, self._guidance_text()):
+                    logger.info("[memewiki] 已注入内置用法说明")
             raw = getattr(event, "message_str", "") or ""
             query = self._extract_meme_query(raw)
             if not query:

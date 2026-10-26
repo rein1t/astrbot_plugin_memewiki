@@ -22,5 +22,17 @@
     "type": "int",
     "hint": "默认 4，即凌晨 4 点开始。",
     "default": 4
+  },
+  "inject_guidance": {
+    "description": "自动注入「用法说明」",
+    "type": "bool",
+    "hint": "开启后，每次请求会附带一小段规则（先查梗、先接梗别科普、查不到别编、别用客服腔），用户不需要改人设。默认开启。",
+    "default": true
+  },
+  "guidance_text": {
+    "description": "自定义用法说明",
+    "type": "text",
+    "hint": "留空使用内置文案；填了就用你的内容替换整段（会额外占用 prompt）。",
+    "default": ""
   }
 }
