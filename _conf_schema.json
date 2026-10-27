@@ -61,6 +61,40 @@
     "hint": "不是明确在问梗时，只有不超过这个字数的短词才会联网；整句闲聊不搜。默认 10。",
     "default": 10
   },
+  "gate_mode": {
+    "description": "联网前的闸门",
+    "type": "string",
+    "options": [
+      "llm",
+      "rules",
+      "off"
+    ],
+    "labels": [
+      "规则 + 模型判定（推荐）",
+      "只用规则（零延迟、零成本）",
+      "关闭闸门（旧行为）"
+    ],
+    "hint": "线上 48 小时实测：真正联网的查询里约七成不该联网（整句闲聊、现实人物、游戏数值、让人做事）。推荐模式先用规则砍掉结构上不是词的消息，剩下的短词再让模型判一次；判定和联网是并发跑的，该查时延迟不变。「只用规则」只在本地过滤、零成本，但短口头禅会漏网（约留住三成噪声）。",
+    "default": "llm"
+  },
+  "gate_provider_id": {
+    "description": "闸门判定用哪个模型",
+    "type": "string",
+    "hint": "留空 = 用当前对话的模型；也可以填 provider id（例如 deepseek/deepseek-chat）换一个更便宜的模型来判定。",
+    "default": ""
+  },
+  "gate_timeout": {
+    "description": "闸门判定超时（秒）",
+    "type": "float",
+    "hint": "超过这个时间就按「查」放行，不拖慢回复。默认 1.2 秒；实测判定约 0.7 秒。",
+    "default": 1.2
+  },
+  "gate_cache_ttl": {
+    "description": "闸门判定结果缓存（秒）",
+    "type": "int",
+    "hint": "同一个词在群里的判定结果复用多久，默认 600 秒。",
+    "default": 600
+  },
   "search_timeout": {
     "description": "搜索超时（秒）",
     "type": "float",

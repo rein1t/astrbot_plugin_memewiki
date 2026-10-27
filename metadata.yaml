@@ -1,6 +1,6 @@
 name: astrbot_plugin_memewiki
 display_name: 梗百科
-version: 1.5.3
+version: 1.5.4
 author: local
 repo: https://cnmeme.wiki
 desc: 查梗：先查本地全量字典（毫秒级），未命中回落 cnmeme.wiki 公开 API；/梗 指令可出图片卡片，支持每天自动同步。

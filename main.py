@@ -8,6 +8,7 @@
 """
 
 import asyncio
+import contextlib
 import html as htmllib
 import json
 import re
@@ -73,7 +74,7 @@ def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     "astrbot_plugin_memewiki",
     "local",
     "遇到不懂的网络梗时查本地梗字典与 cnmeme.wiki",
-    "1.5.3",
+    "1.5.4",
 )
 class MemeWiki(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -1049,6 +1050,7 @@ class MemeWiki(Star):
     _INTENT_WORDS = (
         "什么梗", "啥梗", "梗是啥", "什么来头", "什么来历", "什么出处", "啥意思",
         "什么意思", "黑话", "谐音", "缩写", "怎么来的", "谁说的", "怎么用", "怎么接",
+        "啥是", "是啥",
     )
     # 明显是闲聊/问状态的整句，别当梗去查（线上高频误报词）
     _CHAT_PHRASES = {
@@ -1073,9 +1075,47 @@ class MemeWiki(Star):
         "表情", "图片", "照片", "视频", "语音", "文件", "头像", "发个", "发一", "来个",
         "给我", "帮我", "陪我", "看看", "画个", "做个", "写个", "生成", "发送", "搜一下",
     )
+    # ---- 闸门（v1.5.4）------------------------------------------------------
+    # 线上 48 小时实测：441 次预查里 137 次真的联网，其中只有约 31% 是「该查的梗」，
+    # 剩下 69% 是「妈妈」「去了」「如何评价华为车系」「速猪是哪八张卡」这类整句/现实
+    # 人物/游戏机制 —— 每次白等 1 秒，还可能把不相干的词条当资料塞进上下文。
+    # 所以闸门分两层：先用确定性规则砍掉结构上明显不是词的（0 误杀），
+    # 剩下的短词才交给一次 LLM 判定；判定期间联网查询已经在跑（投机并发），
+    # 说「不查」就直接取消，既保住延迟又不污染上下文。
+    _REQ_PATTERN = re.compile(
+        r"找.{0,4}本|本子|发个|发我|来点|来个|给我|帮我|点歌|搜一下|搜索|查一下"
+        r"|画个|画一|画好|生成|评价|锐评|自测|教你|让你学|学学"
+    )
+    _WORLD_PATTERN = re.compile(
+        r"怎么打|几费|哪八张|多少级|几级|几几年|怎么玩|卡组|机制|战绩|比赛|多少分|赛区"
+        r"|怎么过|怎么配|值得抽|抽卡|版本答案|几分"
+    )
+    _CHAT_EXACT = {
+        "666", "6666", "test", "测试", "不是", "是的", "好的", "好吧", "可以", "确定",
+        "收到", "谢谢", "晚安", "早安", "嘿嘿", "嘻嘻", "哈哈", "在吗", "在不在", "草",
+    }
+    _DEREF_PATTERN = re.compile(r"^(右边|左边|上面|下面|这个|那个|这里|那里|这是|那是)")
+    _SENTQ_PATTERN = re.compile(
+        r"怎么样|为什么|是不是|能不能|有没有|要不要|多少|了吗|了没|在哪|什么呀|咋办"
+    )
+    # 给 LLM 守门人的提示词：只描述「词典收什么 / 不收什么」，并反复强调宁可不查。
+    _GATE_PROMPT = (
+        "你在给「梗百科」插件把关：判断这条群聊消息里有没有一个「值得查网络梗词典」的词。\n"
+        "词典只收：网络梗、贴吧黑话、谐音梗、缩写、主播或群友的绰号、群内自造黑话。\n"
+        "词典不收：日常闲聊与口头禅、让人做事（评价/找本子/发图/点歌/画画）、"
+        "问对方情绪身份好感度、现实人物（明星/政客/球员/历史人物）、"
+        "游戏卡牌数值与打法、指代不清（这个/右边/那个）。\n"
+        "候选必须是一个具体的词/绰号/缩写（1-8 字）；整句话不算。\n"
+        "拿不准一律不查；但 1-4 字的陌生专有词/绰号优先当作梗。\n"
+        "比方说群里突然蹦出一个 1-4 字的陌生词（「僵尸」「唐诗」「马眼」「阿一古」），"
+        "通常就是在说梗，应当查；只有日常口头禅（好的、不是、去了、妈妈、谢谢）才不查。\n"
+        '只输出 JSON：{"term": "要查的词（不查就空）", "lookup": true 或 false}'
+    )
     _MISS_TTL = 600
     _HIT_TTL = 600
     _miss_cache: dict[str, float] = {}
+    # 闸门判定缓存：key -> (过期时间, 是否放行)
+    _gate_cache: dict[str, tuple[float, bool]] = {}
     # 搜到过的结果缓存：query -> (过期时间, 搜索结果原文)
     _hit_cache: dict[str, tuple[float, str]] = {}
 
@@ -1398,18 +1438,31 @@ class MemeWiki(Star):
                     return q[:size]
         return q
 
-    def _worth_search(self, raw: str, query: str) -> bool:
+    def _worth_search(self, raw: str, query: str) -> bool | None:
         """本地词库没收录时，判断这条查询值不值得联网查。
 
-        线上实测：15:00–16:40 触发 27 次搜索，其中 22 次是「我是谁」「情绪」
-        「你对我的好感度怎么样」这类闲聊整句 —— 每次白花 0.4–1.4 秒和 900 字
-        注入。这里只放行「明确在问梗」或「像词条的短词」。
+        返回三态：
+        - True：明确在问某个词 / 词形上就是个梗词 → 直接查，不问 LLM（省一次调用）
+        - False：结构上就不是词（请求、评价、游戏机制、指代、口头禅）→ 直接拦
+        - None：短词但不知道是不是梗（「杂鱼」vs「妈妈」）→ 交给 LLM 守门人
         """
         text = (raw or "").strip()
+        q = (query or "").strip()
+
+        # 明确在问梗：命中这些词就当场查
         if any(k in text for k in self._INTENT_WORDS):
             return True
-        q = (query or "").strip()
-        if any(k in text or k in q for k in self._REQUEST_WORDS):
+        # 操作类请求：找本子、发图、点歌、评价、锐评、教你做… 都不是词条
+        if self._REQ_PATTERN.search(text) or self._REQ_PATTERN.search(q):
+            return False
+        # 现实世界的打法/数值/赛况问题，梗词典帮不上
+        if self._WORLD_PATTERN.search(text) or self._WORLD_PATTERN.search(q):
+            return False
+        if q in self._CHAT_EXACT or text in self._CHAT_EXACT:
+            return False
+        if self._DEREF_PATTERN.match(q) and len(q) <= 6:
+            return False
+        if self._SENTQ_PATTERN.search(q):
             return False
         try:
             max_n = int(self.config.get("search_max_chars", 10) or 10)
@@ -1418,6 +1471,7 @@ class MemeWiki(Star):
         max_n = max(2, min(max_n, 20))
         if not q or len(q) > max_n:
             return False
+        # 之前那批「整句闲聊」的黑名单继续生效
         if q in self._CHAT_PHRASES:
             return False
         if self._SENTENCE_WORDS.search(q):
@@ -1428,7 +1482,72 @@ class MemeWiki(Star):
             return False
         if len(q) >= 4 and q[:1] in "不没别请快都还就再又也":
             return False
-        return True
+        # 词形过关：短、没有整句成分 —— 但是不是「梗」说不准，交给守门人
+        return None
+
+    def _gate_mode(self) -> str:
+        mode = str(self.config.get("gate_mode", "llm") or "llm").strip().lower()
+        return mode if mode in ("llm", "rules", "off") else "llm"
+
+    def _gate_timeout(self) -> float:
+        try:
+            return max(0.3, min(float(self.config.get("gate_timeout", 1.2) or 1.2), 5.0))
+        except (TypeError, ValueError):
+            return 1.2
+
+    def _pick_gate_provider(self):
+        """守门人用哪个 provider：配了 gate_provider_id 就用它，否则用当前对话模型。"""
+        pid = str(self.config.get("gate_provider_id") or "").strip()
+        try:
+            if pid:
+                return self.context.get_provider_by_id(pid)
+            return self.context.get_using_provider()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[memewiki] 取守门人 provider 失败: {exc}")
+            return None
+
+    async def _gate_llm(self, raw: str, query: str) -> bool | None:
+        """LLM 守门人：这条消息值不值得查梗。None = 没判定（模式关闭/无 provider/超时/出错）。"""
+        if self._gate_mode() != "llm":
+            return None
+        key = f"{query}\x00{raw[:120]}"
+        now = time.time()
+        cached = self._gate_cache.get(key)
+        if cached and cached[0] > now:
+            return cached[1]
+        provider = self._pick_gate_provider()
+        if provider is None:
+            return None
+        prompt = f"消息：{raw.strip()[:200]}"
+        try:
+            resp = await asyncio.wait_for(
+                provider.text_chat(
+                    prompt=prompt,
+                    contexts=[],
+                    system_prompt=self._GATE_PROMPT,
+                    extra_user_content_parts=[],
+                ),
+                timeout=self._gate_timeout(),
+            )
+        except asyncio.TimeoutError:
+            logger.info(f"[memewiki] 守门人超时，按放行处理: {query}")
+            return None
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[memewiki] 守门人调用失败: {exc}")
+            return None
+        text = (getattr(resp, "completion_text", "") or "").strip()
+        m = re.search(r"\{.*\}", text, re.S)
+        if not m:
+            return None
+        try:
+            data = json.loads(m.group(0))
+        except json.JSONDecodeError:
+            return None
+        allow = bool(data.get("lookup"))
+        term = str(data.get("term") or "").strip()
+        self._gate_cache[key] = (now + float(self.config.get("gate_cache_ttl", 600) or 600), allow)
+        logger.info(f"[memewiki] 守门人判定 query={query} term={term or '-'} → {'查' if allow else '不查'}")
+        return allow
 
     async def _lookup_fast(self, query: str) -> str:
         """只查本地：群内梗 / 自定义黑话 / 内置词典。毫秒级，不联网。"""
@@ -1486,72 +1605,97 @@ class MemeWiki(Star):
                 )
                 return
 
-            # ② 本地没收录：不像梗就别联网。否则「我是谁」「情绪」「你今天怎么样」
-            #    这类闲聊也会跑一次在线词库 + 一次网页搜索，白花 1 秒和 900 字上下文。
-            if not self._worth_search(raw, query):
+            # ② 本地没收录：先过闸门。三态——True 直接查、False 直接拦、
+            #    None（像词但不确定是不是梗）就把联网和 LLM 判定并发跑，
+            #    判定说「不查」就取消请求。这样「该查」的延迟不变，
+            #    「不该查」的代价只是等闸门那一下（默认 1.2s，可配）。
+            verdict = self._worth_search(raw, query)
+            if verdict is False:
                 self._miss_cache[query] = now + self._MISS_TTL
                 logger.info(
-                    f"[memewiki] 预查未命中且不像梗，跳过联网: {query}（{len(raw)} 字）"
+                    f"[memewiki] 闸门拦下（规则），跳过联网: {query}（{len(raw)} 字）"
                 )
                 return
-
-            # ③ 10 分钟内的重复查询：搜到过就复用结果，没搜到就别再联网。
-            #    群里连着刷「杂鱼」「杂鱼杂鱼」「666」时，这一段能省掉大半搜索。
-            if self._allow_plugin_search(mode):
-                hit = self._hit_cache.get(query)
-                if hit and hit[0] > now:
-                    self._append_temp(req, self._search_hint(query, hit[1]))
-                    logger.info(
-                        f"[memewiki] 命中搜索缓存: {query}（还剩 {int(hit[0] - now)}s，0ms）"
-                    )
+            if verdict is True or self._gate_mode() != "llm":
+                hint = await self._network_stage(event, query, mode, now)
+            else:
+                stage = asyncio.create_task(self._network_stage(event, query, mode, now))
+                allow = await self._gate_llm(raw, query)
+                if allow is False:
+                    stage.cancel()
+                    with contextlib.suppress(BaseException):
+                        await stage
+                    self._miss_cache[query] = now + self._MISS_TTL
+                    logger.info(f"[memewiki] 闸门拦下（LLM），已取消联网: {query}")
                     return
-            if self._miss_cache.get(query, 0) > now:
-                if mode == "off":
-                    self._append_temp(req, self._no_search_hint(query))
-                elif self._allow_model_hint(mode):
-                    self._append_temp(req, self._miss_hint(query))
-                logger.info(
-                    f"[memewiki] 10 分钟内查过没结果，跳过重复联网: {query}（模式={mode}）"
-                )
-                return
-            t0 = time.time()
-            try:
-                text = await asyncio.wait_for(self.lookup(query, strict=True), timeout=FAST_TIMEOUT)
-            except asyncio.TimeoutError:
-                self._miss_cache[query] = now + self._MISS_TTL
-                # 这是正常的降级分支，不应作为面向用户的错误暴露。预查失败后
-                # 主对话照常继续；10 分钟内同词也不会重复联网。
-                logger.info(f"[memewiki] 预查网络较慢，已静默跳过（>{FAST_TIMEOUT}s）: {query}")
-                return
-            cost_ms = (time.time() - t0) * 1000
-            if not text or text.startswith("词库里没有收录"):
-                self._miss_cache[query] = now + self._MISS_TTL
-                if mode == "off":
-                    logger.info(
-                        f"[memewiki] 预查未命中: {query}，不联网（模式={mode}，{len(raw)} 字）"
-                    )
-                    self._append_temp(req, self._no_search_hint(query))
-                    return
-                if mode == "model":
-                    logger.info(f"[memewiki] 预查未命中: {query}，交给模型自己搜")
-                    self._append_temp(req, self._miss_hint(query))
-                    return
-                ref = await self._search_fallback(event, query)
-                if ref:
-                    self._remember_hit(query, ref, now)
-                    logger.info(f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)，搜索兜底命中")
-                    self._append_temp(req, self._search_hint(query, ref))
-                elif mode == "auto":
-                    logger.info(
-                        f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)，搜索也没结果，提示模型自己搜"
-                    )
-                    self._append_temp(req, self._miss_hint(query))
-                else:
-                    logger.info(
-                        f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)，搜索没结果（模式={mode}，不提示）"
-                    )
-                return
-            self._append_temp(req, self._dict_hint(query, text))
-            logger.info(f"[memewiki] 预查命中并注入: {query} ({len(text)} 字, {cost_ms:.0f}ms)")
+                try:
+                    hint = await stage
+                except asyncio.CancelledError:
+                    hint = ""
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[memewiki] 预查网络阶段异常: {exc}")
+                    hint = ""
+            if hint:
+                self._append_temp(req, hint)
+                logger.info(f"[memewiki] 注入上下文: {query}（{len(hint)} 字）")
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 预查异常: {exc}")
+
+    async def _network_stage(self, event: AstrMessageEvent, query: str, mode: str, now: float) -> str:
+        """本地没收录时走一趟联网，返回要注入的文本（"" = 不注入）。
+
+        命中就返回词条注入块；没命中按模式返回「可以自己搜」的提示或 ""。
+        这个协程可能被闸门取消，所以**不要在这里写 req**，只返回文本。
+        """
+        # ③ 10 分钟内的重复查询：搜到过就复用结果，没搜到就别再联网。
+        #    群里连着刷「杂鱼」「杂鱼杂鱼」「666」时，这一段能省掉大半搜索。
+        if self._allow_plugin_search(mode):
+            hit = self._hit_cache.get(query)
+            if hit and hit[0] > now:
+                logger.info(
+                    f"[memewiki] 命中搜索缓存: {query}（还剩 {int(hit[0] - now)}s，0ms）"
+                )
+                return self._search_hint(query, hit[1])
+        if self._miss_cache.get(query, 0) > now:
+            logger.info(
+                f"[memewiki] 10 分钟内查过没结果，跳过重复联网: {query}（模式={mode}）"
+            )
+            if mode == "off":
+                return self._no_search_hint(query)
+            if self._allow_model_hint(mode):
+                return self._miss_hint(query)
+            return ""
+        t0 = time.time()
+        try:
+            text = await asyncio.wait_for(self.lookup(query, strict=True), timeout=FAST_TIMEOUT)
+        except asyncio.TimeoutError:
+            self._miss_cache[query] = now + self._MISS_TTL
+            # 这是正常的降级分支，不应作为面向用户的错误暴露。预查失败后
+            # 主对话照常继续；10 分钟内同词也不会重复联网。
+            logger.info(f"[memewiki] 预查网络较慢，已静默跳过（>{FAST_TIMEOUT}s）: {query}")
+            return ""
+        cost_ms = (time.time() - t0) * 1000
+        if not text or text.startswith("词库里没有收录"):
+            self._miss_cache[query] = now + self._MISS_TTL
+            if mode == "off":
+                logger.info(f"[memewiki] 预查未命中: {query}，不联网（模式={mode}）")
+                return self._no_search_hint(query)
+            if mode == "model":
+                logger.info(f"[memewiki] 预查未命中: {query}，交给模型自己搜")
+                return self._miss_hint(query)
+            ref = await self._search_fallback(event, query)
+            if ref:
+                self._remember_hit(query, ref, now)
+                logger.info(f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)，搜索兜底命中")
+                return self._search_hint(query, ref)
+            if mode == "auto":
+                logger.info(
+                    f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)，搜索也没结果，提示模型自己搜"
+                )
+                return self._miss_hint(query)
+            logger.info(
+                f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)，搜索没结果（模式={mode}，不提示）"
+            )
+            return ""
+        logger.info(f"[memewiki] 预查命中: {query} ({len(text)} 字, {cost_ms:.0f}ms)")
+        return self._dict_hint(query, text)
