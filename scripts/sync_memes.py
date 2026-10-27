@@ -66,20 +66,29 @@ def api_get_retry(url: str, what: str) -> dict | None:
 def fetch_list(sleep: float) -> list[dict]:
     items: list[dict] = []
     offset = 0
+    complete = False
     while True:
         data = api_get_retry(f"{API_BASE}?limit={PAGE_LIMIT}&offset={offset}", f"list@{offset}")
         if not data:
-            break
+            log(f"列表在 offset={offset} 中断，本次结果作废")
+            return []
         batch = data.get("items") or []
         if not batch:
+            if data.get("has_more"):
+                log(f"列表在 offset={offset} 提前返回空页，本次结果作废")
+                return []
+            complete = True
             break
         items.extend(batch)
-        offset += PAGE_LIMIT
+        offset += len(batch)
         if offset % 600 == 0:
             log(f"列表进度 {len(items)} 条")
         if not data.get("has_more"):
+            complete = True
             break
         time.sleep(sleep)
+    if not complete:
+        return []
     log(f"列表完成：{len(items)} 条")
     return items
 
@@ -193,16 +202,24 @@ def main() -> int:
     log(f"数据目录：{data_dir}")
 
     items: list[dict] = []
-    if args.reuse_items:
-        cached = data_dir / "items.json"
-        if cached.exists():
-            items = json.loads(cached.read_text(encoding="utf-8")).get("items") or []
-            log(f"复用已有列表：{len(items)} 条（{cached}）")
+    cached = data_dir / "items.json"
+    old_count = 0
+    if cached.exists():
+        try:
+            old_count = len(json.loads(cached.read_text(encoding="utf-8")).get("items") or [])
+        except Exception:
+            old_count = 0
+    if args.reuse_items and old_count:
+        items = json.loads(cached.read_text(encoding="utf-8")).get("items") or []
+        log(f"复用已有列表：{len(items)} 条（{cached}）")
     if not items:
         items = fetch_list(args.sleep)
     if not items:
-        log("没取到列表，退出")
+        log("没取到完整列表，保留现有数据并退出")
         return 1
+    if old_count and len(items) < old_count:
+        log(f"新列表仅 {len(items)} 条，少于已有 {old_count} 条；疑似 API 截断，拒绝覆盖")
+        return 2
 
     titles = write_index(data_dir, items)
     if args.list_only:
@@ -219,7 +236,8 @@ def main() -> int:
             [sys.executable, str(pack), "--source", str(data_dir), "--out", str(data_dir / "memes.db")],
         ).returncode
         if rc != 0:
-            log(f"警告：pack_data 退出码 {rc}，memes.db 可能未更新")
+            log(f"错误：pack_data 退出码 {rc}，旧 memes.db 已保留")
+            return rc
 
     log("同步完成")
     return 0

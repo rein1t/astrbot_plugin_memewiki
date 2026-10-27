@@ -65,8 +65,9 @@ def main() -> int:
     src = Path(args.source).expanduser()
     out = Path(args.out).expanduser()
     out.parent.mkdir(parents=True, exist_ok=True)
-    if out.exists():
-        out.unlink()
+    # 先写临时库，完整校验后再原子替换；同步中断或列表截断时不破坏旧库。
+    tmp_out = out.with_name(out.name + ".new")
+    tmp_out.unlink(missing_ok=True)
 
     items_path = src / "items.json"
     detail_dir = src / "details"
@@ -77,7 +78,7 @@ def main() -> int:
     items = json.loads(items_path.read_text(encoding="utf-8")).get("items") or []
     print(f"列表 {len(items)} 条，详情目录 {detail_dir}")
 
-    conn = sqlite3.connect(out)
+    conn = sqlite3.connect(tmp_out)
     conn.execute(
         "CREATE TABLE memes ("
         "title TEXT PRIMARY KEY, slug TEXT, tags TEXT, usage TEXT, origin TEXT, other TEXT, summary TEXT)"
@@ -125,8 +126,31 @@ def main() -> int:
     conn.execute("INSERT OR REPLACE INTO meta VALUES ('count', ?)", (str(written),))
     conn.commit()
     conn.execute("VACUUM")
+    check = conn.execute("PRAGMA integrity_check").fetchone()
     conn.close()
+    if not check or check[0] != "ok":
+        tmp_out.unlink(missing_ok=True)
+        print(f"新词库完整性检查失败：{check}")
+        return 1
 
+    old_count = 0
+    if out.exists():
+        try:
+            old = sqlite3.connect(f"file:{out}?mode=ro", uri=True)
+            try:
+                row = old.execute("SELECT COUNT(*) FROM memes").fetchone()
+                old_count = int(row[0]) if row else 0
+            finally:
+                old.close()
+        except Exception:
+            old_count = 0
+    # 正常的增量同步不应令词库骤减；疑似分页/API 截断时保留旧库。
+    if old_count and written < old_count:
+        tmp_out.unlink(missing_ok=True)
+        print(f"拒绝替换：新库仅 {written} 条，少于旧库 {old_count} 条")
+        return 2
+
+    tmp_out.replace(out)
     size_mb = out.stat().st_size / 1048576
     print(f"写入 {written} 条（缺详情 {missing}），db {size_mb:.1f} MB → {out}")
     return 0

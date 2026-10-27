@@ -37,7 +37,7 @@ CACHE_MAX = 300
 MAX_CHARS = 1200
 SEARCH_CLIP = 900           # 联网搜索结果注入上限（字符）
 TIMEOUT = 12
-FAST_TIMEOUT = 1.5          # 预查时的总超时，避免拖慢回复
+FAST_TIMEOUT = 3.0          # 预查 cnmeme API 的总超时；当前服务常见 0.9–1.3s，留足抖动余量
 UA = "AstrBot-memewiki/1.0"
 
 # 渲染用字体：按顺序找第一个能用的（Linux Noto → Windows/macOS 常见字体）
@@ -73,7 +73,7 @@ def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     "astrbot_plugin_memewiki",
     "local",
     "遇到不懂的网络梗时查本地梗字典与 cnmeme.wiki",
-    "1.5.2",
+    "1.5.3",
 )
 class MemeWiki(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -456,13 +456,42 @@ class MemeWiki(Star):
 
     # ---------------- 本地全量词库（SQLite，随插件分发） ----------------
 
+    @staticmethod
+    def _db_count(path: Path) -> int:
+        """读取词库条数；损坏或结构不完整时按 -1 处理。"""
+        try:
+            conn = sqlite3.connect(
+                f"file:{path}?mode=ro", uri=True, check_same_thread=False
+            )
+            try:
+                row = conn.execute("SELECT COUNT(*) FROM memes").fetchone()
+                return int(row[0]) if row else -1
+            finally:
+                conn.close()
+        except Exception:
+            return -1
+
     def _readable_db_path(self):
-        """优先 plugin_data 里用户同步过的 db，其次插件自带的只读快照。"""
-        if self._db_path.exists():
-            return self._db_path
-        if self._bundled_db_path.exists():
-            return self._bundled_db_path
-        return None
+        """选择条目更多的完整词库，避免失败/截断同步覆盖随包快照。"""
+        candidates = [
+            path for path in (self._db_path, self._bundled_db_path) if path.exists()
+        ]
+        if not candidates:
+            return None
+        counted = [(self._db_count(path), path) for path in candidates]
+        best_count, best_path = max(counted, key=lambda item: item[0])
+        if best_count < 0:
+            return None
+        if len(counted) > 1 and best_path == self._bundled_db_path:
+            runtime_count = next(
+                (count for count, path in counted if path == self._db_path), -1
+            )
+            if runtime_count >= 0 and runtime_count < best_count:
+                logger.warning(
+                    "[memewiki] plugin_data 词库仅 "
+                    f"{runtime_count} 条，少于随包词库 {best_count} 条；本次使用随包词库"
+                )
+        return best_path
 
     def _db(self):
         """开一个只读连接，**调用方用完必须 close()**。
@@ -1038,6 +1067,12 @@ class MemeWiki(Star):
     _WAKE_WORDS = ("小鲸鱼", "大鲸鱼", "大肥鲸", "小肥鲸", "大肥鱼", "奶鱼", "鲸鱼", "deepseek", "ds")
     # 带这些成分的多半是「你/我」开头的整句，不是词条
     _PRONOUN_WORDS = ("自己", "你们", "我们", "他们", "她们", "咱们", "大家", "别人")
+    # 明显是操作/闲聊请求的动词。它们可能很短，却不是梗词条；过去会把
+    # 「来个摸猫的表情」「随便发个你喜欢的表情」误送去 cnmeme 联网预查。
+    _REQUEST_WORDS = (
+        "表情", "图片", "照片", "视频", "语音", "文件", "头像", "发个", "发一", "来个",
+        "给我", "帮我", "陪我", "看看", "画个", "做个", "写个", "生成", "发送", "搜一下",
+    )
     _MISS_TTL = 600
     _HIT_TTL = 600
     _miss_cache: dict[str, float] = {}
@@ -1374,6 +1409,8 @@ class MemeWiki(Star):
         if any(k in text for k in self._INTENT_WORDS):
             return True
         q = (query or "").strip()
+        if any(k in text or k in q for k in self._REQUEST_WORDS):
+            return False
         try:
             max_n = int(self.config.get("search_max_chars", 10) or 10)
         except (TypeError, ValueError):
@@ -1482,7 +1519,9 @@ class MemeWiki(Star):
                 text = await asyncio.wait_for(self.lookup(query, strict=True), timeout=FAST_TIMEOUT)
             except asyncio.TimeoutError:
                 self._miss_cache[query] = now + self._MISS_TTL
-                logger.info(f"[memewiki] 预查超时 {FAST_TIMEOUT}s，跳过: {query}")
+                # 这是正常的降级分支，不应作为面向用户的错误暴露。预查失败后
+                # 主对话照常继续；10 分钟内同词也不会重复联网。
+                logger.info(f"[memewiki] 预查网络较慢，已静默跳过（>{FAST_TIMEOUT}s）: {query}")
                 return
             cost_ms = (time.time() - t0) * 1000
             if not text or text.startswith("词库里没有收录"):
