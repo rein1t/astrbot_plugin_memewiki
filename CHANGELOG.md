@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## 1.5.5 — 2026-10-28
+
+**补齐插件元数据：声明 AstrBot 版本要求与支持平台。**
+
+插件市场提交页上的「AstrBot 版本要求」「支持平台」两栏原来是空的（`-`），因为 `metadata.yaml` 没写。这次补上：
+
+- `astrbot_version: ">=4.13,<5"` —— 代码用到的 `Context.get_provider_by_id()` / `Provider.text_chat(extra_user_content_parts=...)` 在 4.13 已验证存在，5.x 未验证故排除
+- `support_platforms` —— 声明为通用文本平台：`aiocqhttp` / `qq_official` / `qq_official_webhook` / `telegram` / `discord` / `slack` / `webchat`（插件只依赖文本事件与发送能力，无平台专属 API）
+- 两个字段都能被 AstrBot 4.29.3 自己的 `PluginManager._validate_astrbot_version_specifier()` 与 `ADAPTER_NAME_2_TYPE` 校验通过
+
+注意「标签」「分类」不在这份文件里——市场上这两个字段由站点侧维护（核对过 4 个同类插件，metadata.yaml 都没有 `tags`/`category`），要在提交页/插件页里选。
+
+功能与 1.5.4 完全一致，纯元数据改动。
+
 ## 1.5.4 — 2026-10-28
 
 **联网前加一道闸门：规则先砍，剩下交给模型判一次；判定和联网并发跑。**
