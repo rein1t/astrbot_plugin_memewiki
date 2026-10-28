@@ -74,7 +74,7 @@ def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     "astrbot_plugin_memewiki",
     "local",
     "遇到不懂的网络梗时查本地梗字典与 cnmeme.wiki",
-    "1.5.6",
+    "1.6.0",
 )
 class MemeWiki(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -639,6 +639,71 @@ class MemeWiki(Star):
     def _clip(s: str, n: int) -> str:
         s = (s or "").strip()
         return s[:n] + "…" if len(s) > n else s
+
+    @staticmethod
+    def _one_line(s: str, n: int = 90) -> str:
+        """把搜索结果里的一段文本压成一行：去 HTML、去 markdown 记号、压空白。"""
+        t = MemeWiki._html_to_text(str(s or ""))
+        t = re.sub(r"[#*`>_\[\]|]+", " ", t)
+        t = re.sub(r"\s+", " ", t).strip(" -—·:：,，")
+        return t[:n] + "…" if len(t) > n else t
+
+    @staticmethod
+    def _json_pairs(raw: str) -> list[tuple[str, str]]:
+        """从搜索 JSON（可能已被截断）里抠出 (title, snippet) 对。"""
+        def grab(field: str) -> list[str]:
+            out = []
+            for m in re.finditer(rf'"{field}"\s*:\s*("(?:[^"\\]|\\.)*")', raw):
+                try:
+                    out.append(json.loads(m.group(1)))
+                except (ValueError, TypeError):
+                    out.append(m.group(1).strip('"'))
+            return out
+
+        titles, snippets = grab("title"), grab("snippet")
+        return list(zip(titles, snippets + [""] * (len(titles) - len(snippets))))
+
+    @staticmethod
+    def _humanize_search(text: str, limit: int = SEARCH_CLIP) -> str:
+        """把搜索工具返回的 JSON 结果转成几行可读文本（结果里有 title/snippet 时）。
+
+        搜索 provider（DeepSeek / Tavily / Bocha …）多数返回 `{"results":[{title,url,snippet}]}`，
+        直接截断注入等于把半截 JSON 塞给模型——读得懂但很费，也常被截在字符串中间。
+        这里把它摊成「1. 标题 —— 摘要」；解析不了就原样截断。
+        """
+        raw = (text or "").strip()
+        if not raw:
+            return ""
+
+        pairs: list[tuple[str, str]] = []
+        parsed = None
+        if raw.startswith("{"):
+            try:
+                parsed = json.loads(raw)
+            except (ValueError, TypeError):
+                parsed = None
+
+        if isinstance(parsed, dict):
+            for item in (parsed.get("results") or [])[:5]:
+                if isinstance(item, dict):
+                    pairs.append(
+                        (
+                            str(item.get("title") or ""),
+                            str(item.get("snippet") or item.get("content") or ""),
+                        )
+                    )
+        elif parsed is None:
+            pairs = MemeWiki._json_pairs(raw)[:5]
+
+        lines: list[str] = []
+        for i, (title, snippet) in enumerate(pairs, 1):
+            t, s = MemeWiki._one_line(title), MemeWiki._one_line(snippet)
+            if not t and not s:
+                continue
+            lines.append(f"{i}. {t} —— {s}" if t and s else f"{i}. {t or s}")
+        if not lines:
+            return MemeWiki._clip(raw, limit)
+        return MemeWiki._clip("\n".join(lines), limit)
 
     def _entry_data(self, item: dict, q: str, note: str = "",
                     extra_titles: list[str] | None = None) -> dict[str, Any]:
@@ -1300,7 +1365,7 @@ class MemeWiki(Star):
             if not text or text.startswith("Error"):
                 logger.info(f"[memewiki] AstrBot 搜索无结果({provider}): {text[:80]}")
                 return ""
-            clipped = self._clip(text, SEARCH_CLIP)
+            clipped = self._humanize_search(text, SEARCH_CLIP)
             logger.info(
                 f"[memewiki] AstrBot 搜索命中({provider}): {query} → 原始 {len(text)} 字，注入 {len(clipped)} 字"
             )
