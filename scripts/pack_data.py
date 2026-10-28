@@ -92,30 +92,37 @@ def main() -> int:
         if not title or not slug:
             continue
         path = detail_dir / (urllib.parse.quote(slug, safe="") + ".json")
+        item: dict = {}
         try:
-            if not path.exists():
-                missing += 1
-                continue
-            item = json.loads(path.read_text(encoding="utf-8")).get("item") or {}
+            if path.exists():
+                item = json.loads(path.read_text(encoding="utf-8")).get("item") or {}
         except OSError:
-            # slug 太长（文件名超过 255 字节）等情况，直接跳过
-            missing += 1
-            continue
+            # slug 太长（文件名超过 255 字节）等情况，按「无详情」处理
+            item = {}
         except Exception:
+            item = {}
+        if item:
+            body = html_to_text(item.get("content_html") or "") or (item.get("summary") or "")
+            sec = split_sections(body)
+            tags = item.get("tags") or it.get("tags") or []
+            summary = item.get("summary") or it.get("summary") or ""
+        else:
+            # 详情还没抓到：先用列表里的标题/标签/摘要兜底，
+            # 保证增量同步不必等详情全部抓完也能重建出完整词库。
             missing += 1
-            continue
-        body = html_to_text(item.get("content_html") or "") or (item.get("summary") or "")
-        sec = split_sections(body)
+            sec = {"usage": "", "origin": "", "other": ""}
+            tags = it.get("tags") or []
+            summary = it.get("summary") or ""
         conn.execute(
             "INSERT OR REPLACE INTO memes VALUES (?,?,?,?,?,?,?)",
             (
                 title,
                 slug,
-                "、".join(item.get("tags") or []),
+                "、".join(tags),
                 sec["usage"],
                 sec["origin"],
                 sec["other"],
-                item.get("summary") or "",
+                summary,
             ),
         )
         written += 1
@@ -152,7 +159,7 @@ def main() -> int:
 
     tmp_out.replace(out)
     size_mb = out.stat().st_size / 1048576
-    print(f"写入 {written} 条（缺详情 {missing}），db {size_mb:.1f} MB → {out}")
+    print(f"写入 {written} 条（其中 {missing} 条无详情，已用列表摘要兜底），db {size_mb:.1f} MB → {out}")
     return 0
 
 

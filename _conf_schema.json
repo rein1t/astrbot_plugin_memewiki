@@ -25,6 +25,12 @@
     "hint": "默认 4，即每天凌晨 4 点开始。",
     "default": 4
   },
+  "sync_detail_limit": {
+    "description": "每次同步最多抓多少条详情",
+    "type": "int",
+    "hint": "默认 1000。同步是增量的：列表只翻到「整页没有新词条」为止，详情只抓新增和更新过的词条，已缓存的直接复用。这个上限只用来控制单次运行时长（约 1 秒/条），排队没抓完的第二天继续。填 0 = 不限制。",
+    "default": 1000
+  },
   "inject_guidance": {
     "description": "自动注入「用法说明」",
     "type": "bool",
@@ -99,6 +105,30 @@
     "description": "搜索超时（秒）",
     "type": "float",
     "hint": "超过这个时间就放弃搜索，直接按“没查到”处理，避免拖慢回复。默认 6 秒。",
+    "default": 6.0
+  },
+  "archive_enable": {
+    "description": "检索存档：联网结果留一份",
+    "type": "bool",
+    "hint": "词库没收录、联网搜到过的梗会按词存进 search_archive.db，下次再遇到同一个词直接复用，不联网、不过闸门。群里反复聊同一个梗时省得每次重搜。",
+    "default": true
+  },
+  "archive_ttl_days": {
+    "description": "存档复用有效期（天）",
+    "type": "int",
+    "hint": "存档多久内直接拿来用，默认 90 天。过期的不会被删，只在这次搜不到时兜底用。填 0 = 存档永不过期。",
+    "default": 90
+  },
+  "archive_miss_ttl_days": {
+    "description": "「搜过没结果」记住几天",
+    "type": "int",
+    "hint": "查过硬是没搜到结果的词，这么多天内不再重复联网（默认 3 天）。设 0 = 不记这种空结果，避免新梗被旧结论挡住。",
+    "default": 3
+  },
+  "inject_deadline": {
+    "description": "预查超过多久就丢弃",
+    "type": "float",
+    "hint": "预查（本地 + 联网）超过这么多秒才拿到结果，就不再注入上下文了——那时候回复已经发出去了，塞进去只占提示词。默认 6 秒；0 = 不限制。",
     "default": 6.0
   }
 }

@@ -1,19 +1,12 @@
-#!/usr/bin/env python3
-"""同步 cnmeme.wiki 公开词库到本地：列表 → 详情 → 索引。
+"""把 cnmeme.wiki 公开词库同步到本地（增量）。
 
-用法：
-    python scripts/sync_memes.py                       # 默认写到插件目录下 data/
-    python scripts/sync_memes.py --data-dir /path/data # 指定数据目录
-    python scripts/sync_memes.py --list-only           # 只更新标题索引，不抓详情
-    python scripts/sync_memes.py --sleep 0.5           # 放慢请求（默认 0.35 秒）
+默认行为（增量）：
+  1. 列表按 updated_at 倒序翻页，一旦整页都是「已见过且 updated_at 未变」的词条就停止；
+     没翻到的老词条沿用上次 items.json，保证列表仍然完整。
+  2. 详情只为「新增」和「updated_at 变更」的词条抓取，已缓存的直接复用。
+  3. 已有但缺详情的词条（首轮冷启动/上次没抓完）继续排队补，可用 --limit 限制单次条数。
 
-产物：
-    <data-dir>/index.json      标题 → slug 字典（插件启动时加载）
-    <data-dir>/items.json      列表快照（pack_data.py 重建 SQLite 时用）
-    <data-dir>/details/*.json  词条详情（命中时才读）
-    <data-dir>/memes.db        重建后的 SQLite（pack_data.py 产出）
-
-增量：已存在的详情文件会跳过，只补新的；中途 Ctrl-C 可直接重跑。
+--full 时退回全量：完整翻完列表、删除列表里已消失的词条、不限制详情数量。
 """
 
 from __future__ import annotations
@@ -33,6 +26,7 @@ UA = "AstrBot-memewiki/1.0 (+https://github.com/in1t1a1/astrbot_plugin_memewiki)
 PAGE_LIMIT = 30
 DEFAULT_SLEEP = 0.35
 MAX_RETRY = 3
+MAX_NAME_BYTES = 240   # ext4/xfs 单个文件名上限 255 字节，留点余量
 
 
 def log(msg: str) -> None:
@@ -63,34 +57,102 @@ def api_get_retry(url: str, what: str) -> dict | None:
     return None
 
 
-def fetch_list(sleep: float) -> list[dict]:
-    items: list[dict] = []
+def load_prev_items(data_dir: Path) -> list[dict]:
+    """上次的列表快照；坏了就当没有（退回全量）。"""
+    path = data_dir / "items.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        items = data.get("items") or []
+        return [it for it in items if isinstance(it, dict) and it.get("slug")]
+    except FileNotFoundError:
+        return []
+    except Exception as exc:  # noqa: BLE001
+        log(f"旧列表不可用（{type(exc).__name__}），本次走全量")
+        return []
+
+
+def _updated_at(item: dict) -> str:
+    return str(item.get("updated_at") or "")
+
+
+def fetch_list(sleep: float, prev: list[dict], incremental: bool, max_pages: int = 0) -> tuple[list[dict], dict]:
+    """翻列表页。incremental=True 时遇到「整页都没更新」就提前停。
+
+    返回 (fetched_items, stats)；stats 里 stopped_early 表示是否提前停止。
+    """
+    seen = {str(it.get("slug")): _updated_at(it) for it in prev}
+    fetched: list[dict] = []
+    new_count = changed = unchanged = 0
     offset = 0
-    complete = False
+    pages = 0
+    clean_pages = 0
+    stopped_early = False
+
     while True:
         data = api_get_retry(f"{API_BASE}?limit={PAGE_LIMIT}&offset={offset}", f"list@{offset}")
         if not data:
             log(f"列表在 offset={offset} 中断，本次结果作废")
-            return []
+            return [], {}
         batch = data.get("items") or []
         if not batch:
             if data.get("has_more"):
                 log(f"列表在 offset={offset} 提前返回空页，本次结果作废")
-                return []
-            complete = True
+                return [], {}
             break
-        items.extend(batch)
+        pages += 1
         offset += len(batch)
-        if offset % 600 == 0:
-            log(f"列表进度 {len(items)} 条")
+
+        page_unchanged = 0
+        for it in batch:
+            fetched.append(it)
+            slug = str(it.get("slug"))
+            old = seen.get(slug)
+            if old is None:
+                new_count += 1
+            elif old != _updated_at(it):
+                changed += 1
+            else:
+                unchanged += 1
+                page_unchanged += 1
+
+        if pages % 20 == 0:
+            log(f"列表进度 {len(fetched)} 条")
+
+        full_page = len(batch) >= PAGE_LIMIT
+        clean_pages = clean_pages + 1 if (full_page and page_unchanged == len(batch)) else 0
+        if incremental and clean_pages >= 1:
+            stopped_early = True
+            break
+        if max_pages and pages >= max_pages:
+            log(f"到达本次翻页上限 {max_pages} 页，剩余列表沿用旧缓存")
+            stopped_early = True
+            break
         if not data.get("has_more"):
-            complete = True
             break
         time.sleep(sleep)
-    if not complete:
-        return []
-    log(f"列表完成：{len(items)} 条")
-    return items
+
+    stats = {
+        "pages": pages,
+        "stopped_early": stopped_early,
+        "new": new_count,
+        "changed": changed,
+        "unchanged": unchanged,
+        "fetched": len(fetched),
+    }
+    log(
+        f"列表翻页 {pages} 页：{len(fetched)} 条（新增 {new_count}、变更 {changed}、未变 {unchanged}）"
+        + ("，已提前停止" if stopped_early else "，已翻到底")
+    )
+    return fetched, stats
+
+
+def merge_prev(fetched: list[dict], prev: list[dict]) -> list[dict]:
+    """把「没翻到」的老词条接在后面，保持 updated_at 倒序、slug 去重。"""
+    seen = {str(it.get("slug")) for it in fetched}
+    merged = list(fetched)
+    merged.extend(it for it in prev if str(it.get("slug")) not in seen)
+    merged.sort(key=_updated_at, reverse=True)
+    return merged
 
 
 def write_index(data_dir: Path, items: list[dict]) -> dict[str, str]:
@@ -132,9 +194,6 @@ def write_index(data_dir: Path, items: list[dict]) -> dict[str, str]:
     return titles
 
 
-MAX_NAME_BYTES = 240   # ext4/xfs 单个文件名上限 255 字节，留点余量
-
-
 def _detail_name(slug: str) -> str | None:
     """slug → 详情文件名；整句当 slug 的极端词条会超过文件名上限，直接跳过缓存。"""
     name = urllib.parse.quote(slug, safe="") + ".json"
@@ -143,9 +202,15 @@ def _detail_name(slug: str) -> str | None:
     return name
 
 
-def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: int = 0) -> None:
+def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: int = 0,
+                  refresh: set[str] | None = None) -> int:
+    """抓详情。只抓「缺缓存」和「updated_at 变更」的词条；refresh 里的旧缓存会先删掉。
+
+    返回待抓总数（含本次因 limit 没抓的），便于日志里说明还差多少。
+    """
     detail_dir = data_dir / "details"
     detail_dir.mkdir(parents=True, exist_ok=True)
+    refresh = refresh or set()
 
     pending: list[tuple[str, str]] = []
     too_long = 0
@@ -154,21 +219,26 @@ def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: i
         if name is None:
             too_long += 1
             continue
-        if not (detail_dir / name).exists():
+        path = detail_dir / name
+        if slug in refresh and path.exists():
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        if not path.exists():
             pending.append((title, slug))
-    if limit:
-        pending = pending[:limit]
 
     total = len(pending)
     if too_long:
         log(f"跳过 {too_long} 条 slug 过长（文件名超限）的词条")
     if not total:
         log("详情已是最新，无需抓取")
-        return
-    log(f"待抓详情 {total} 条")
+        return 0
+    todo = pending[:limit] if limit else pending
+    log(f"待抓详情 {total} 条" + (f"，本次抓 {len(todo)} 条（上限 {limit}）" if limit and len(todo) < total else ""))
 
     ok = fail = 0
-    for idx, (title, slug) in enumerate(pending, 1):
+    for idx, (title, slug) in enumerate(todo, 1):
         url = API_BASE + "/" + urllib.parse.quote(slug, safe="")
         data = api_get_retry(url, slug[:40])
         if not data or not data.get("item"):
@@ -183,49 +253,68 @@ def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: i
             except OSError as exc:
                 fail += 1
                 log(f"  写盘失败（{type(exc).__name__}）：{slug[:30]}")
-        if idx % 100 == 0 or idx == total:
-            log(f"详情进度 {idx}/{total}  成功 {ok} 失败 {fail}")
+        if idx % 100 == 0 or idx == len(todo):
+            log(f"详情进度 {idx}/{len(todo)}  成功 {ok} 失败 {fail}")
         time.sleep(sleep)
+    return total
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="同步 cnmeme.wiki 词库到本地")
+    parser = argparse.ArgumentParser(description="同步 cnmeme.wiki 词库到本地（默认增量）")
     parser.add_argument("--data-dir", default=str(Path(__file__).resolve().parent.parent / "data"))
     parser.add_argument("--sleep", type=float, default=DEFAULT_SLEEP)
     parser.add_argument("--list-only", action="store_true", help="只更新索引，不抓详情")
     parser.add_argument("--limit", type=int, default=0, help="本次最多抓多少条详情（0 = 全部）")
     parser.add_argument("--reuse-items", action="store_true", help="复用 data-dir 里已有的 items.json，不重新拉列表")
+    parser.add_argument("--full", action="store_true", help="全量：完整翻列表、清理已下架词条、不限详情条数")
+    parser.add_argument("--max-pages", type=int, default=0, help="增量模式下最多翻多少页（0 = 不限制）")
     args = parser.parse_args()
 
     data_dir = Path(args.data_dir).expanduser()
     data_dir.mkdir(parents=True, exist_ok=True)
     log(f"数据目录：{data_dir}")
 
-    items: list[dict] = []
-    cached = data_dir / "items.json"
-    old_count = 0
-    if cached.exists():
-        try:
-            old_count = len(json.loads(cached.read_text(encoding="utf-8")).get("items") or [])
-        except Exception:
-            old_count = 0
-    if args.reuse_items and old_count:
-        items = json.loads(cached.read_text(encoding="utf-8")).get("items") or []
-        log(f"复用已有列表：{len(items)} 条（{cached}）")
-    if not items:
-        items = fetch_list(args.sleep)
-    if not items:
-        log("没取到完整列表，保留现有数据并退出")
-        return 1
-    if old_count and len(items) < old_count:
-        log(f"新列表仅 {len(items)} 条，少于已有 {old_count} 条；疑似 API 截断，拒绝覆盖")
-        return 2
+    prev = load_prev_items(data_dir)
+    incremental = (not args.full) and bool(prev) and (not args.reuse_items)
+    if args.full:
+        log(f"全量模式：完整翻列表，已有列表 {len(prev)} 条")
+    elif prev:
+        log(f"增量模式：已有列表 {len(prev)} 条，遇到未变的整页即停止")
+    else:
+        log("没有旧列表，本次按全量处理")
+
+    if args.reuse_items and prev:
+        items = prev
+        log(f"复用已有列表：{len(items)} 条")
+        stats: dict = {}
+    else:
+        items, stats = fetch_list(args.sleep, prev, incremental, args.max_pages)
+        if not items:
+            log("没取到完整列表，保留现有数据并退出")
+            return 1
+        if incremental and prev:
+            items = merge_prev(items, prev)
+            log(f"合并旧列表后共 {len(items)} 条")
+        if prev and len(items) < len(prev):
+            log(f"新列表仅 {len(items)} 条，少于已有 {len(prev)} 条；疑似 API 截断，拒绝覆盖")
+            return 2
 
     titles = write_index(data_dir, items)
     if args.list_only:
         return 0
 
-    fetch_details(data_dir, titles, args.sleep, args.limit)
+    # updated_at 变过的词条要重新抓详情
+    prev_map = {str(it.get("slug")): _updated_at(it) for it in prev}
+    refresh = {
+        str(it.get("slug"))
+        for it in items
+        if str(it.get("slug")) in prev_map and prev_map[str(it.get("slug"))] != _updated_at(it)
+    }
+    if refresh:
+        log(f"需刷新详情 {len(refresh)} 条（updated_at 已变更）")
+    remaining = fetch_details(data_dir, titles, args.sleep, args.limit, refresh)
+    if remaining and args.limit and remaining > args.limit:
+        log(f"还剩 {remaining - args.limit} 条详情未抓，下次继续（增量队列）")
     write_index(data_dir, items)
 
     # 重建 SQLite（插件优先读它）

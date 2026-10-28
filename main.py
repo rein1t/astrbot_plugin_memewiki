@@ -74,7 +74,7 @@ def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     "astrbot_plugin_memewiki",
     "local",
     "遇到不懂的网络梗时查本地梗字典与 cnmeme.wiki",
-    "1.5.5",
+    "1.5.6",
 )
 class MemeWiki(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -89,6 +89,8 @@ class MemeWiki(Star):
         self._bundled_db_path = BUNDLED_DB_PATH
         self._terms_path = self._data_dir / "user_terms.json"
         self._state_path = self._data_dir / "settings.json"
+        # 联网结果留档：单独一个库，不跟 memes.db 混——那个每次同步会被整体重建。
+        self._archive_path = self._data_dir / "search_archive.db"
         self._state: dict = {}
         self._load_state()
         self._migrate_legacy_data()
@@ -209,16 +211,25 @@ class MemeWiki(Star):
             return
 
         self._last_sync_day = today
-        logger.info(f"[memewiki] 开始同步词库 → {self._data_dir}")
+        try:
+            detail_limit = int(self.config.get("sync_detail_limit", 1000) or 0)
+        except (TypeError, ValueError):
+            detail_limit = 1000
+        cmd = [sys.executable, str(SYNC_SCRIPT), "--data-dir", str(self._data_dir)]
+        if detail_limit > 0:
+            cmd += ["--limit", str(detail_limit)]
+        logger.info(f"[memewiki] 开始增量同步词库 → {self._data_dir}（详情上限 {detail_limit or '不限'}）")
         started = time.time()
         try:
             proc = await asyncio.create_subprocess_exec(
-                sys.executable, str(SYNC_SCRIPT), "--data-dir", str(self._data_dir),
+                *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
             )
             out, _ = await proc.communicate()
-            tail = (out or b"").decode("utf-8", "ignore").strip().splitlines()[-3:]
+            lines = [ln.strip() for ln in (out or b"").decode("utf-8", "ignore").strip().splitlines() if ln.strip()]
+            picks = [ln for ln in lines if ("列表翻页" in ln or "待抓详情" in ln or "写入" in ln)]
+            tail = picks[-3:] or lines[-3:]
             logger.info(f"[memewiki] 同步结束 rc={proc.returncode} 用时 {int(time.time()-started)}s | " + " / ".join(tail))
             self._reload_db()
         except Exception as exc:  # noqa: BLE001
@@ -947,6 +958,61 @@ class MemeWiki(Star):
             f"记录人：{uid} / {nick}｜共 {len(self._user_terms)} 条自定义黑话。"
         )
 
+    # ---------------- 检索存档 ----------------
+
+    @filter.command("梗档案")
+    async def archive_cmd(self, event: AstrMessageEvent):
+        """看联网结果的本地档案：/梗档案 | /梗档案 <词> | /梗档案 清空（管理员）"""
+        raw = re.sub(r"^/?梗档案\s*", "", (event.message_str or "").strip()).strip()
+        if raw in ("清空", "clear", "清"):
+            if not event.is_admin():
+                yield event.plain_result("清空档案只有管理员能用。")
+                return
+            removed = self._archive_clear()
+            if removed < 0:
+                yield event.plain_result("清空失败，看日志吧。")
+                return
+            yield event.plain_result(f"已清空 {removed} 条检索存档。")
+            return
+
+        stats = self._archive_stats()
+        if raw:
+            entry = self._archive_get(raw, None)
+            if not entry:
+                yield event.plain_result(f"档案里没有「{raw}」。")
+                return
+            if entry["status"] == "miss":
+                yield event.plain_result(
+                    f"「{raw}」在 {entry['age'] / 3600:.0f} 小时前查过，当时没搜到结果。"
+                )
+                return
+            yield event.plain_result(
+                f"「{raw}」的存档（{entry['age'] / 86400:.0f} 天前，{len(entry['hint'])} 字，"
+                f"复用 {entry['hits']} 次）：\n{self._clip(entry['hint'], 400)}"
+            )
+            return
+
+        if not stats["total"]:
+            yield event.plain_result(
+                "还没有存档。本地词库没收录、联网搜到过的梗会自动存在这里，"
+                f"下次再遇到同一个词就直接复用（默认保留 "
+                f"{self._archive_ttl() / 86400:.0f} 天）。"
+            )
+            return
+        lines = [
+            f"检索存档：{stats['total']} 条"
+            f"（有内容 {stats['ok']} / 搜过没结果 {stats['miss']}，累计复用 {stats['hits']} 次，"
+            f"{stats['size'] / 1024:.0f} KB）",
+        ]
+        if stats["recent"]:
+            lines.append("最近存/更新的：")
+            for row in stats["recent"]:
+                when = time.strftime("%m-%d %H:%M", time.localtime(row["updated_at"]))
+                tag = "（没结果）" if row["status"] == "miss" else f"（{row['chars']} 字）"
+                lines.append(f"· {row['term']}{tag} {when}，复用 {row['hits']} 次")
+        lines.append("用法：/梗档案 <词> 看单条；/梗档案 清空 全删（管理员）")
+        yield event.plain_result("\n".join(lines))
+
     # ---------------- 词条卡片渲染 ----------------
 
     def _render_card(self, data: dict) -> Path:
@@ -1046,12 +1112,25 @@ class MemeWiki(Star):
         r"(?:啊|呀|呢|的|啊这是)?[？?。！!~～]*$"
     )
     _BARE_PATTERN = re.compile(r"^[\u4e00-\u9fa5A-Za-z0-9·]{2,10}$")
+    # 「谁在问、问的是哪个词」：长句里只要前面明确有个词，就算在问梗。
+    # 这样「阿一古是什么意思」不必等模型，「什么意思没看懂」也不会被当成问句。
+    _ASK_ABOUT = re.compile(
+        r"(?P<term>[^\s，,。！!？?、~～]{1,10}?)(?:到底|究竟)?(?:是)?"
+        r"(?:什么梗|啥梗|什么意思|啥意思|什么来头|什么来历|什么出处|"
+        r"怎么来的|哪儿来的|哪来的|咋来的|谁说的|怎么用|怎么接|怎么火的)"
+    )
+    _TERM_MISS = {"这", "那", "它", "他", "她", "你", "我", "啥", "什么", "咋", "怎么", "为什么"}
     # 明确在问梗：命中这些词才无条件联网
     _INTENT_WORDS = (
         "什么梗", "啥梗", "梗是啥", "什么来头", "什么来历", "什么出处", "啥意思",
         "什么意思", "黑话", "谐音", "缩写", "怎么来的", "谁说的", "怎么用", "怎么接",
         "啥是", "是啥",
     )
+    # 意图词的「包含即放行」不能无限宽：整句口语里带个「什么意思」就绕过闸门，
+    # 线上就吃过「什么意思没看懂」白联网 1.2s 的亏。超过这个字数、又没有引号/书名号
+    # 把词括起来的，一律降级交给模型层判断（多花 0.65s，但不会白搜）。
+    _INTENT_MAX_CHARS = 6
+    _QUOTE_CHARS = "「」『』“”\"'《》【】"
     # 明显是闲聊/问状态的整句，别当梗去查（线上高频误报词）
     _CHAT_PHRASES = {
         "我是谁", "错了", "情绪", "接下一句", "你也学一个", "今天看什么", "到底多少了",
@@ -1427,6 +1506,168 @@ class MemeWiki(Star):
                     self._hit_cache.pop(k, None)
         self._hit_cache[query] = (now + self._HIT_TTL, ref)
 
+    # ---------------- 联网结果留档（search_archive.db） ----------------
+    #
+    # 目的：同一个梗在群里会被反复提起（「杂鱼」一周能出现十几次），每次都是
+    # 本地没收录 → 联网 → 注入。留档把「搜到过的结果」按词条落到独立数据库里，
+    # 下次同一个词直接复用，不联网、不过闸门，也就没有那 1 秒和一大段重复上下文。
+    #
+    # 为什么单独一个库：`memes.db` 每次同步都是从 wiki 整体重建的（`pack_data.py`
+    # 直接覆盖），放那里会被冲掉。这里只存我们自己的检索结果，跟着插件数据走。
+    #
+    # 两类记录：
+    #   status="ok"   —— 搜到过，内容留着复用（默认 90 天，过期后仍可作兜底）
+    #   status="miss" —— 搜过但没结果，短期内不再重复搜（默认 3 天，避免误伤新梗）
+
+    def _archive_enabled(self) -> bool:
+        return bool(self.config.get("archive_enable", True))
+
+    @staticmethod
+    def _archive_days(value: Any, fallback: float) -> float:
+        try:
+            days = float(value)
+        except (TypeError, ValueError):
+            days = fallback
+        return max(0.0, days) * 86400
+
+    def _archive_ttl(self) -> float:
+        return self._archive_days(self.config.get("archive_ttl_days", 90), 90.0)
+
+    def _archive_miss_ttl(self) -> float:
+        return self._archive_days(self.config.get("archive_miss_ttl_days", 3), 3.0)
+
+    def _archive_conn(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self._archive_path), timeout=5.0)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS archive ("
+            " term TEXT PRIMARY KEY,"          # 归一化后的查询词
+            " hint TEXT NOT NULL DEFAULT '',"  # 搜到的内容（已裁剪）
+            " source TEXT NOT NULL DEFAULT '',"  # dict = 词库在线接口 / search = 搜索兜底
+            " status TEXT NOT NULL DEFAULT 'ok',"
+            " created_at REAL NOT NULL,"
+            " updated_at REAL NOT NULL,"
+            " hits INTEGER NOT NULL DEFAULT 0)"
+        )
+        return conn
+
+    def _archive_get(self, query: str, max_age: float | None = None) -> dict | None:
+        """按词取留档；max_age 为 None 表示不管多旧都要（过期判断交给调用方）。"""
+        key = self._normalize_query(query)
+        if not key:
+            return None
+        try:
+            with self._archive_conn() as conn:
+                row = conn.execute(
+                    "SELECT term, hint, source, status, created_at, updated_at, hits"
+                    " FROM archive WHERE term = ?",
+                    (key,),
+                ).fetchone()
+        except sqlite3.Error as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 读取档案失败: {exc}")
+            return None
+        if not row:
+            return None
+        stamp = float(row[5] or row[4] or 0)
+        data = {
+            "term": row[0],
+            "hint": row[1] or "",
+            "source": row[2] or "",
+            "status": row[3] or "ok",
+            "created_at": float(row[4] or 0),
+            "updated_at": stamp,
+            "hits": int(row[6] or 0),
+            "age": max(0.0, time.time() - stamp),
+        }
+        if max_age is not None and data["age"] > max_age:
+            return None
+        return data
+
+    def _archive_put(self, query: str, hint: str, source: str, status: str = "ok") -> bool:
+        if not self._archive_enabled():
+            return False
+        key = self._normalize_query(query)
+        if not key:
+            return False
+        now = time.time()
+        body = self._clip((hint or "").strip(), SEARCH_CLIP)
+        try:
+            with self._archive_conn() as conn:
+                conn.execute(
+                    "INSERT INTO archive (term, hint, source, status, created_at, updated_at, hits)"
+                    " VALUES (?, ?, ?, ?, ?, ?, 0)"
+                    " ON CONFLICT(term) DO UPDATE SET"
+                    " hint = excluded.hint, source = excluded.source,"
+                    " status = excluded.status, updated_at = excluded.updated_at",
+                    (key, body, source, status, now, now),
+                )
+        except sqlite3.Error as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 写入档案失败: {exc}")
+            return False
+        return True
+
+    def _archive_touch(self, query: str) -> None:
+        """记一次复用（只加计数，不动 updated_at，免得「多少天前」越用越新）。"""
+        key = self._normalize_query(query)
+        if not key:
+            return
+        try:
+            with self._archive_conn() as conn:
+                conn.execute("UPDATE archive SET hits = hits + 1 WHERE term = ?", (key,))
+        except sqlite3.Error:  # noqa: BLE001
+            pass
+
+    def _archive_stats(self) -> dict:
+        empty = {"total": 0, "ok": 0, "miss": 0, "hits": 0, "recent": [], "size": 0}
+        if not self._archive_path.exists():
+            return empty
+        try:
+            with self._archive_conn() as conn:
+                total, ok, miss, hits = conn.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(status = 'ok'), 0),"
+                    " COALESCE(SUM(status = 'miss'), 0), COALESCE(SUM(hits), 0)"
+                    " FROM archive"
+                ).fetchone()
+                recent = conn.execute(
+                    "SELECT term, status, hits, updated_at, length(hint)"
+                    " FROM archive ORDER BY updated_at DESC LIMIT 5"
+                ).fetchall()
+        except sqlite3.Error as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 统计档案失败: {exc}")
+            return empty
+        return {
+            "total": int(total or 0),
+            "ok": int(ok or 0),
+            "miss": int(miss or 0),
+            "hits": int(hits or 0),
+            "recent": [dict(zip(("term", "status", "hits", "updated_at", "chars"), row)) for row in recent],
+            "size": self._archive_path.stat().st_size if self._archive_path.exists() else 0,
+        }
+
+    def _archive_clear(self) -> int:
+        try:
+            with self._archive_conn() as conn:
+                removed = conn.execute("SELECT COUNT(*) FROM archive").fetchone()[0]
+                conn.execute("DELETE FROM archive")
+        except sqlite3.Error as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 清空档案失败: {exc}")
+            return -1
+        return int(removed or 0)
+
+    def _archive_hint(self, query: str, hint: str, age: float, source: str, stale: bool = False) -> str:
+        """把留档包成注入块。措辞跟「联网结果」区分开：这是存下来的，不是刚搜的。"""
+        days = age / 86400.0
+        when = "刚搜过" if days < 1 else f"{days:.0f} 天前"
+        where = "词库在线接口" if source == "dict" else "联网搜索"
+        flag = "（存档较早，可能已经过时）" if stale else ""
+        return (
+            f"[梗百科·检索存档·仅供参考{flag}]\n"
+            f"词库没收录「{query}」，这是{when}通过{where}查到、并留在本地的内容：\n\n"
+            f"{hint}\n\n"
+            "要求：用这些信息理解并接梗，**不要照抄**、不要说\"我查了一下\"；"
+            "如果内容和眼前的对话对不上，就别硬套，当作没查到。"
+        )
+
     def _normalize_query(self, query: str) -> str:
         """把「杂鱼杂鱼」「666666」「已取餐已取餐」这类重复折叠成基词，便于命中缓存。"""
         q = (query or "").strip(" ，,。.！!？?、~～")
@@ -1437,6 +1678,22 @@ class MemeWiki(Star):
                 if n % size == 0 and q == q[:size] * (n // size):
                     return q[:size]
         return q
+
+    def _asked_term(self, text: str) -> str:
+        """「阿一古是什么意思」→「阿一古」；抠不出具体词就说明不是在问某个梗。"""
+        m = self._ASK_ABOUT.search(text or "")
+        if not m:
+            return ""
+        term = m.group("term")
+        term = re.sub(
+            r"^(?:我想知道|想问一下|想问下|想问|问一下|问下|请问|那个|这个|这|那)", "", term
+        )
+        term = term.strip(" 的是「」『』“”\"'《》")
+        if not (2 <= len(term) <= 10):
+            return ""
+        if term in self._TERM_MISS or term[:1] in "这那你我他她它啥":
+            return ""
+        return term
 
     def _worth_search(self, raw: str, query: str) -> bool | None:
         """本地词库没收录时，判断这条查询值不值得联网查。
@@ -1449,9 +1706,14 @@ class MemeWiki(Star):
         text = (raw or "").strip()
         q = (query or "").strip()
 
-        # 明确在问梗：命中这些词就当场查
+        # 明确在问梗：命中这些词就当场查。但「包含即放行」要加个闸——
+        # 整句口语里顺手带一句「什么意思」不算在问梗，交给模型层判断。
         if any(k in text for k in self._INTENT_WORDS):
-            return True
+            if len(text) <= self._INTENT_MAX_CHARS or any(c in text for c in self._QUOTE_CHARS):
+                return True
+            if self._asked_term(text):
+                return True
+            return None
         # 操作类请求：找本子、发图、点歌、评价、锐评、教你做… 都不是词条
         if self._REQ_PATTERN.search(text) or self._REQ_PATTERN.search(q):
             return False
@@ -1549,6 +1811,33 @@ class MemeWiki(Star):
         logger.info(f"[memewiki] 守门人判定 query={query} term={term or '-'} → {'查' if allow else '不查'}")
         return allow
 
+    def _local_term_block(self, *texts: str) -> str:
+        """群内黑话/群梗兜底：闸门想拦，但本地其实认识这个词，就别拦。
+
+        检查两处：`user_terms`（/黑话 记的）和 `slang`（随插件带的群梗表）。
+        线上教训：「猛攻区」是群内术语，模型判成「不查」，白丢一次真梗；
+        只要有人把它记进黑话表，这里就能兜住，不用改代码。
+        """
+        for text in texts:
+            if not text:
+                continue
+            hit = self._find_user_term(text)
+            if hit:
+                name, entry = hit
+                return f"【群内黑话】{name}\n{entry.get('meaning', '')}"
+            slang = self._lookup_slang(text)
+            if slang:
+                return f"【群内梗】{text}\n{slang}"
+        return ""
+
+    def _inject_deadline(self) -> float:
+        """预查多久之内还有意义。超时的注入没用（回复早发出去了），还会污染上下文。"""
+        try:
+            value = float(self.config.get("inject_deadline", 6.0))
+        except (TypeError, ValueError):
+            value = 6.0
+        return max(0.0, value)
+
     async def _lookup_fast(self, query: str) -> str:
         """只查本地：群内梗 / 自定义黑话 / 内置词典。毫秒级，不联网。"""
         query = (query or "").strip()
@@ -1605,12 +1894,33 @@ class MemeWiki(Star):
                 )
                 return
 
+            # ①.5 检索存档：这个词以前联网查过，结果还留着 → 直接复用。
+            #     不过闸门（不需要判断还要不要查，因为已经不花钱了）、不联网。
+            if self._archive_enabled():
+                arch = self._archive_get(query, self._archive_ttl())
+                if arch and arch["status"] == "ok" and arch["hint"]:
+                    self._archive_touch(query)
+                    self._append_temp(
+                        req, self._archive_hint(query, arch["hint"], arch["age"], arch["source"])
+                    )
+                    logger.info(
+                        f"[memewiki] 档案命中，跳过联网: {query}"
+                        f"（{arch['age'] / 86400:.0f} 天前，{len(arch['hint'])} 字，"
+                        f"第 {arch['hits'] + 1} 次复用）"
+                    )
+                    return
+
             # ② 本地没收录：先过闸门。三态——True 直接查、False 直接拦、
             #    None（像词但不确定是不是梗）就把联网和 LLM 判定并发跑，
             #    判定说「不查」就取消请求。这样「该查」的延迟不变，
             #    「不该查」的代价只是等闸门那一下（默认 1.2s，可配）。
             verdict = self._worth_search(raw, query)
             if verdict is False:
+                local = self._local_term_block(query, raw)
+                if local:
+                    self._append_temp(req, self._dict_hint(query, local))
+                    logger.info(f"[memewiki] 闸门想拦，但本地有这个词，直接用: {query}")
+                    return
                 self._miss_cache[query] = now + self._MISS_TTL
                 logger.info(
                     f"[memewiki] 闸门拦下（规则），跳过联网: {query}（{len(raw)} 字）"
@@ -1625,6 +1935,11 @@ class MemeWiki(Star):
                     stage.cancel()
                     with contextlib.suppress(BaseException):
                         await stage
+                    local = self._local_term_block(query, raw)
+                    if local:
+                        self._append_temp(req, self._dict_hint(query, local))
+                        logger.info(f"[memewiki] 闸门想拦，但本地有这个词，直接用: {query}")
+                        return
                     self._miss_cache[query] = now + self._MISS_TTL
                     logger.info(f"[memewiki] 闸门拦下（LLM），已取消联网: {query}")
                     return
@@ -1636,6 +1951,15 @@ class MemeWiki(Star):
                     logger.warning(f"[memewiki] 预查网络阶段异常: {exc}")
                     hint = ""
             if hint:
+                # 过期注入直接丢：线上见过「预查」卡 22 秒才返回，那时回复早就发出去了，
+                # 慢一步塞进去的资料不但没用，还会占着上下文骗模型。
+                spent = time.time() - now
+                deadline = self._inject_deadline()
+                if deadline and spent > deadline:
+                    logger.info(
+                        f"[memewiki] 预查耗时 {spent:.1f}s 超过 {deadline:.0f}s，丢弃过期注入: {query}"
+                    )
+                    return
                 self._append_temp(req, hint)
                 logger.info(f"[memewiki] 注入上下文: {query}（{len(hint)} 字）")
         except Exception as exc:  # noqa: BLE001
@@ -1665,6 +1989,18 @@ class MemeWiki(Star):
             if self._allow_model_hint(mode):
                 return self._miss_hint(query)
             return ""
+        # ③.5 存档里记过「搜过没结果」：短期内不再重复搜，省一次网络请求。
+        if self._archive_enabled() and self._archive_miss_ttl() > 0:
+            neg = self._archive_get(query, self._archive_miss_ttl())
+            if neg and neg["status"] == "miss":
+                logger.info(
+                    f"[memewiki] 存档记录：{neg['age'] / 3600:.0f} 小时前搜过没结果，跳过联网: {query}"
+                )
+                if mode == "off":
+                    return self._no_search_hint(query)
+                if self._allow_model_hint(mode):
+                    return self._miss_hint(query)
+                return ""
         t0 = time.time()
         try:
             text = await asyncio.wait_for(self.lookup(query, strict=True), timeout=FAST_TIMEOUT)
@@ -1686,8 +2022,20 @@ class MemeWiki(Star):
             ref = await self._search_fallback(event, query)
             if ref:
                 self._remember_hit(query, ref, now)
+                self._archive_put(query, ref, "search")
                 logger.info(f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)，搜索兜底命中")
                 return self._search_hint(query, ref)
+            # 存档里还有更早的「搜到过」，虽然过期了，总比什么都没有强
+            stale = self._archive_get(query, None) if self._archive_enabled() else None
+            if stale and stale["status"] == "ok" and stale["hint"]:
+                logger.info(
+                    f"[memewiki] 这次没搜到，回退 {stale['age'] / 86400:.0f} 天前的存档: {query}"
+                )
+                return self._archive_hint(
+                    query, stale["hint"], stale["age"], stale["source"], stale=True
+                )
+            # 确实没结果：记一笔，短期（默认 3 天）内不再重复搜
+            self._archive_put(query, "", "miss", status="miss")
             if mode == "auto":
                 logger.info(
                     f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)，搜索也没结果，提示模型自己搜"
@@ -1698,4 +2046,5 @@ class MemeWiki(Star):
             )
             return ""
         logger.info(f"[memewiki] 预查命中: {query} ({len(text)} 字, {cost_ms:.0f}ms)")
+        self._archive_put(query, text, "dict")
         return self._dict_hint(query, text)
