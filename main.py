@@ -74,7 +74,7 @@ def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     "astrbot_plugin_memewiki",
     "local",
     "遇到不懂的网络梗时查本地梗字典与 cnmeme.wiki",
-    "1.6.0",
+    "1.6.1",
 )
 class MemeWiki(Star):
     def __init__(self, context: Context, config: dict | None = None):
