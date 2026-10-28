@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## 1.6.2 — 2026-10-28
+
+**只改署名，无代码行为变更。**
+
+- `metadata.yaml` 的 `author` 从 `local` 改成 `in1t`：市场上原本显示「作者：local」，索引 key 也是 `local/astrbot_plugin_memewiki`（AstrBot 的 `plugin_id` = `author/name`）。改完后 key 变为 `in1t/astrbot_plugin_memewiki`，作者栏显示正常。
+- 已装用户在插件目录里看到的是仓库名，不受影响；`plugin_data` 目录按插件名（不是 author）存放，配置与自建黑话都不会丢。
+- 版本号同步到 1.6.2（`metadata.yaml` + `@register`）。
+
+
 ## 1.6.1 — 2026-10-28
 
 **只动文档与描述，无代码行为变更。**
