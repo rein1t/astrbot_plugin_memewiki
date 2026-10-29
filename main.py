@@ -74,7 +74,7 @@ def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     "astrbot_plugin_memewiki",
     "local",
     "遇到不懂的网络梗时查本地梗字典与 cnmeme.wiki",
-    "1.6.2",
+    "1.6.3",
 )
 class MemeWiki(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -1263,14 +1263,19 @@ class MemeWiki(Star):
     # 搜到过的结果缓存：query -> (过期时间, 搜索结果原文)
     _hit_cache: dict[str, tuple[float, str]] = {}
 
+    # 首尾这些字符一律不算词的一部分。过去只在“剥掉唤醒词”那条分支里 strip，
+    # 导致「飞八分钱。」能触发、「奶鱼 飞八分钱」也能触发，而「飞八分钱。」不带唤醒词
+    # 时 `_BARE_PATTERN` 直接被句号挡掉——同一个词能不能查全看有没有喊名字，纯属漏洞。
+    _EDGE_CHARS = " \t\r\n，,。.！!？?:：；;、~～…\"'“”‘’「」『』（）()[]【】{}<>《》"
+
     def _clean_text(self, text: str) -> str:
         t = (text or "").strip()
         t = re.sub(r"^(@\S+\s*)+", "", t)          # 去掉开头的 @某人
         for w in self._WAKE_WORDS:                  # 去掉唤醒词
             if t.startswith(w):
-                t = t[len(w):].strip(" ，,。.！!？?:：")
+                t = t[len(w):]
                 break
-        return t.strip()
+        return t.strip(self._EDGE_CHARS)
 
     def _extract_meme_query(self, text: str) -> str | None:
         t = self._clean_text(text)
@@ -1303,6 +1308,21 @@ class MemeWiki(Star):
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 注入失败: {exc}")
             return False
+
+    def _inject(self, req, text: str, what: str) -> bool:
+        """注入并**检查结果**。
+
+        以前调用方不看返回值，即使 `TextPart` 不可用（AstrBot < 4.13）也会照样打
+        「预查命中并注入」，于是日志显示一切正常、模型却什么都没看到。现在失败会
+        明说，并且能直接看出是哪一类资料没进去。
+        """
+        ok = self._append_temp(req, text)
+        if not ok:
+            logger.warning(
+                f"[memewiki] 注入失败（{what}）：模型看不到这段资料。"
+                "若 AstrBot 低于 4.13（不支持 extra_user_content_parts），请升级或关闭本插件"
+            )
+        return ok
 
     def _guidance_text(self) -> str:
         """内置使用规则：不依赖用户改人设。"""
@@ -1942,6 +1962,9 @@ class MemeWiki(Star):
             raw = getattr(event, "message_str", "") or ""
             query = self._extract_meme_query(raw)
             if not query:
+                # 原来这里完全静默：线上排查「为什么没触发」时，分不清是
+                # 「消息不像词条」还是「查了没查到」。debug 级别不污染正常日志。
+                logger.debug(f"[memewiki] 不预查：消息不像单个词条（{raw[:40]!r}）")
                 return
             query = self._normalize_query(query)
             mode = self._search_mode()
@@ -1953,10 +1976,11 @@ class MemeWiki(Star):
             fast_text = await self._lookup_fast(query)
             fast_ms = (time.time() - t_fast) * 1000
             if fast_text:
-                self._append_temp(req, self._dict_hint(query, fast_text))
-                logger.info(
-                    f"[memewiki] 预查命中并注入: {query} ({len(fast_text)} 字, 本地 {fast_ms:.0f}ms)"
-                )
+                if self._inject(req, self._dict_hint(query, fast_text), f"本地命中 {query}"):
+                    logger.info(
+                        f"[memewiki] 预查命中并注入: {query}"
+                        f" ({len(fast_text)} 字, 本地 {fast_ms:.0f}ms)"
+                    )
                 return
 
             # ①.5 检索存档：这个词以前联网查过，结果还留着 → 直接复用。
@@ -1965,9 +1989,13 @@ class MemeWiki(Star):
                 arch = self._archive_get(query, self._archive_ttl())
                 if arch and arch["status"] == "ok" and arch["hint"]:
                     self._archive_touch(query)
-                    self._append_temp(
-                        req, self._archive_hint(query, arch["hint"], arch["age"], arch["source"])
+                    injected = self._inject(
+                        req,
+                        self._archive_hint(query, arch["hint"], arch["age"], arch["source"]),
+                        f"存档命中 {query}",
                     )
+                    if not injected:
+                        return
                     logger.info(
                         f"[memewiki] 档案命中，跳过联网: {query}"
                         f"（{arch['age'] / 86400:.0f} 天前，{len(arch['hint'])} 字，"
@@ -1983,8 +2011,8 @@ class MemeWiki(Star):
             if verdict is False:
                 local = self._local_term_block(query, raw)
                 if local:
-                    self._append_temp(req, self._dict_hint(query, local))
-                    logger.info(f"[memewiki] 闸门想拦，但本地有这个词，直接用: {query}")
+                    if self._inject(req, self._dict_hint(query, local), f"黑话兜底 {query}"):
+                        logger.info(f"[memewiki] 闸门想拦，但本地有这个词，直接用: {query}")
                     return
                 self._miss_cache[query] = now + self._MISS_TTL
                 logger.info(
@@ -2002,8 +2030,10 @@ class MemeWiki(Star):
                         await stage
                     local = self._local_term_block(query, raw)
                     if local:
-                        self._append_temp(req, self._dict_hint(query, local))
-                        logger.info(f"[memewiki] 闸门想拦，但本地有这个词，直接用: {query}")
+                        if self._inject(req, self._dict_hint(query, local), f"黑话兜底 {query}"):
+                            logger.info(
+                                f"[memewiki] 闸门想拦，但本地有这个词，直接用: {query}"
+                            )
                         return
                     self._miss_cache[query] = now + self._MISS_TTL
                     logger.info(f"[memewiki] 闸门拦下（LLM），已取消联网: {query}")
@@ -2025,8 +2055,10 @@ class MemeWiki(Star):
                         f"[memewiki] 预查耗时 {spent:.1f}s 超过 {deadline:.0f}s，丢弃过期注入: {query}"
                     )
                     return
-                self._append_temp(req, hint)
-                logger.info(f"[memewiki] 注入上下文: {query}（{len(hint)} 字）")
+                if self._inject(req, hint, f"联网结果 {query}"):
+                    logger.info(f"[memewiki] 注入上下文: {query}（{len(hint)} 字）")
+                else:
+                    logger.warning(f"[memewiki] 注入了但没进去，模型看不到「{query}」的资料")
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 预查异常: {exc}")
 
