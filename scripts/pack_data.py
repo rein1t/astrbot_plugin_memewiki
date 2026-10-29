@@ -37,6 +37,26 @@ def _ro_uri(path) -> str:
         return f"file:{p}?mode=ro"
 
 
+def _replace_with_retry(src, dst, tries: int = 20, delay: float = 0.15) -> None:
+    """原子替换，并容忍 Windows 的「文件被占用」。
+
+    POSIX 上 `os.replace` 对「目标文件正被读」是安全的；Windows 上同一操作会抛
+    `PermissionError: [WinError 32] 另一个程序正在使用此文件`。插件和同步脚本会同时
+    碰同一份词库/缓存，所以这里统一重试，避免 Windows 上偶发「换库失败」。
+    """
+    src, dst = Path(src), Path(dst)
+    last: Exception | None = None
+    for _ in range(tries):
+        try:
+            src.replace(dst)
+            return
+        except PermissionError as exc:  # Windows 文件占用
+            last = exc
+            time.sleep(delay)
+    assert last is not None
+    raise last
+
+
 def html_to_text(raw: str) -> str:
     s = re.sub(r"<h2[^>]*>", "\n## ", raw or "", flags=re.I)
     s = re.sub(r"<li[^>]*>", "\n- ", s, flags=re.I)
@@ -170,7 +190,7 @@ def main() -> int:
         print(f"拒绝替换：新库仅 {written} 条，少于旧库 {old_count} 条")
         return 2
 
-    tmp_out.replace(out)
+    _replace_with_retry(tmp_out, out)
     size_mb = out.stat().st_size / 1048576
     print(f"写入 {written} 条（其中 {missing} 条无详情，已用列表摘要兜底），db {size_mb:.1f} MB → {out}")
     return 0

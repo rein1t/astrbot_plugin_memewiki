@@ -129,11 +129,31 @@ def _draw_text(draw, xy, text: str, font, fill, bold: bool = False) -> None:
         draw.text(xy, text, font=font, fill=fill)
 
 
+def _replace_with_retry(src, dst, tries: int = 20, delay: float = 0.15) -> None:
+    """原子替换，并容忍 Windows 的「文件被占用」。
+
+    POSIX 上 `os.replace` 对「目标文件正被读」是安全的；Windows 上同一操作会抛
+    `PermissionError: [WinError 32] 另一个程序正在使用此文件`。插件和同步脚本会同时
+    碰同一份词库/缓存，所以这里统一重试，避免 Windows 上偶发「换库失败」。
+    """
+    src, dst = Path(src), Path(dst)
+    last: Exception | None = None
+    for _ in range(tries):
+        try:
+            src.replace(dst)
+            return
+        except PermissionError as exc:  # Windows 文件占用
+            last = exc
+            time.sleep(delay)
+    assert last is not None
+    raise last
+
+
 @register(
     "astrbot_plugin_memewiki",
     "local",
     "遇到不懂的网络梗时查本地梗字典与 cnmeme.wiki",
-    "1.6.7",
+    "1.7.0",
 )
 class MemeWiki(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -382,7 +402,7 @@ class MemeWiki(Star):
             logger.warning(f"[memewiki] 备份黑话文件失败: {exc}")
         tmp = self._terms_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self._user_terms, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(self._terms_path)
+        _replace_with_retry(tmp, self._terms_path)
 
     def _invalidate_term_cache(self, name: str = "") -> None:
         """黑话增删改后清掉相关缓存。

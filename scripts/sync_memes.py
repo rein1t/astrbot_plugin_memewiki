@@ -29,6 +29,26 @@ MAX_RETRY = 3
 MAX_NAME_BYTES = 240   # ext4/xfs 单个文件名上限 255 字节，留点余量
 
 
+def _replace_with_retry(src, dst, tries: int = 20, delay: float = 0.15) -> None:
+    """原子替换，并容忍 Windows 的「文件被占用」。
+
+    POSIX 上 `os.replace` 对「目标文件正被读」是安全的；Windows 上同一操作会抛
+    `PermissionError: [WinError 32] 另一个程序正在使用此文件`。插件与同步脚本会同时
+    碰同一份词库/缓存，所以统一重试，避免 Windows 上偶发「换库失败」。
+    """
+    src, dst = Path(src), Path(dst)
+    last: Exception | None = None
+    for _ in range(tries):
+        try:
+            src.replace(dst)
+            return
+        except PermissionError as exc:  # Windows 文件占用
+            last = exc
+            time.sleep(delay)
+    assert last is not None
+    raise last
+
+
 def log(msg: str) -> None:
     print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True)
 
@@ -176,7 +196,7 @@ def write_index(data_dir: Path, items: list[dict]) -> dict[str, str]:
     out = data_dir / "index.json"
     tmp = out.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(out)
+    _replace_with_retry(tmp, out)
 
     # pack_data.py 读 items.json（列表快照），必须一起落盘，否则重建 SQLite 会失败
     items_out = data_dir / "items.json"
@@ -185,7 +205,7 @@ def write_index(data_dir: Path, items: list[dict]) -> dict[str, str]:
         json.dumps({"built_at": built_at, "count": len(items), "items": items}, ensure_ascii=False),
         encoding="utf-8",
     )
-    items_tmp.replace(items_out)
+    _replace_with_retry(items_tmp, items_out)
 
     log(
         f"索引已写入 {out}（{len(titles)} 条，详情缓存 {cached} 条，{out.stat().st_size // 1024} KB）"
