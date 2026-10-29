@@ -60,14 +60,51 @@ _FONT_CANDIDATES_BOLD = [
 ]
 
 
+# 随包字体（OFL 1.1，子集化）：先内置、再系统，最后才 PIL 默认字体。
+# 没有内置字体时，精简 Linux 容器/精简 Windows 上会退化成方块字。
+_FONT_DIR = PLUGIN_DIR / "assets" / "fonts"
+_FONT_BUNDLED_REG = _FONT_DIR / "NotoSansSC-Regular-subset.otf"
+_FONT_BUNDLED_BOLD = _FONT_DIR / "NotoSansSC-Bold-subset.otf"
+
+_font_source: str | None = None     # 第一次解析后记下来，供 /梗字体 与日志用
+_font_warned = False
+
+
+def _font_paths(bold: bool) -> list[str]:
+    """候选字体路径：内置在前，系统在后（bold 也允许退回常规字重）。"""
+    bundled = _FONT_BUNDLED_BOLD if bold else _FONT_BUNDLED_REG
+    order: list[Path] = [bundled, _FONT_BUNDLED_REG]
+    system = _FONT_CANDIDATES_BOLD if bold else _FONT_CANDIDATES_REG
+    return [str(p) for p in order] + system + _FONT_CANDIDATES_REG
+
+
+def font_source() -> str:
+    """返回当前实际使用的字体（调试/`/梗字体` 用）。"""
+    global _font_source
+    if _font_source is None:
+        _font(16)  # 触发一次解析
+    return _font_source or "PIL 默认字体（中文可能显示为方块）"
+
+
 def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
-    candidates = _FONT_CANDIDATES_BOLD if bold else _FONT_CANDIDATES_REG
-    candidates = candidates + _FONT_CANDIDATES_REG
-    for path in candidates:
+    global _font_source, _font_warned
+    for path in _font_paths(bold):
         try:
-            return ImageFont.truetype(path, size)
+            font = ImageFont.truetype(path, size)
         except Exception:
             continue
+        if _font_source is None:
+            _font_source = path
+            logger.debug(f"[memewiki] 卡片字体: {path}")
+        return font
+    if not _font_warned:
+        _font_warned = True
+        logger.warning(
+            "[memewiki] 找不到任何中文字体（内置子集也不见了），卡片中文会显示成方块；"
+            "请确认插件目录下 assets/fonts/NotoSansSC-*-subset.otf 存在，"
+            "或给系统装一个中文字体。"
+        )
+    _font_source = "PIL 默认字体（中文可能显示为方块）"
     return ImageFont.load_default()
 
 
@@ -75,7 +112,7 @@ def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     "astrbot_plugin_memewiki",
     "local",
     "遇到不懂的网络梗时查本地梗字典与 cnmeme.wiki",
-    "1.6.4",
+    "1.6.5",
 )
 class MemeWiki(Star):
     def __init__(self, context: Context, config: dict | None = None):

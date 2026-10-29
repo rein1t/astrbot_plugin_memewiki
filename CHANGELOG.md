@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## 1.6.5 — 2026-10-29
+
+### 新增
+- **内置字体**：`/梗` 的卡片不再依赖系统字体。插件自带 Noto Sans CJK SC 的**子集**（4550 字，
+  覆盖词库 `title/tags/usage/origin/other` 全部字符 + 界面文案 + ASCII），常规/粗体各约 1.9 MB，
+  合计约 3.9 MB；许可为 SIL OFL 1.1，全文随包（`assets/fonts/LICENSE-NotoSansCJK.txt`）。
+  解析顺序改为「内置子集 → 系统字体（Linux Noto / Windows 微软雅黑 / macOS 苹方）→ PIL 默认」，
+  彻底可用之后不会再出现「Linux 容器里中文全是方块」。
+
 ## 1.6.4 — 2026-10-29
 
 ### 修复
