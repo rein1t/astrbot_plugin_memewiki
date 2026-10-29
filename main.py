@@ -60,26 +60,39 @@ _FONT_CANDIDATES_BOLD = [
 ]
 
 
-# 随包字体（OFL 1.1，子集化）：先内置、再系统，最后才 PIL 默认字体。
-# 没有内置字体时，精简 Linux 容器/精简 Windows 上会退化成方块字。
+# 随包字体：先内置、再系统，最后才 PIL 默认字体。
+# 内置的是**完整**中文字体（不是子集）——用户会自建梗、词库也会每天新增，
+# 子集一旦漏字就成方块。选 Noto Sans SC Regular（8.3MB，含扩展 A/B），
+# 而不是 16.4MB 的完整 Noto Sans CJK（那样 zip 会超过市场的 16MB 上限）。
 _FONT_DIR = PLUGIN_DIR / "assets" / "fonts"
-_FONT_BUNDLED_REG = _FONT_DIR / "NotoSansSC-Regular-subset.otf"
-_FONT_BUNDLED_BOLD = _FONT_DIR / "NotoSansSC-Bold-subset.otf"
+_FONT_BUNDLED_REG = _FONT_DIR / "NotoSansSC-Regular.otf"
+_FONT_BUNDLED_BOLD = _FONT_DIR / "NotoSansSC-Bold.otf"   # 目前没有（单字重省体积），留位
 
-_font_source: str | None = None     # 第一次解析后记下来，供 /梗字体 与日志用
+_font_source: str | None = None     # 第一次解析后记下来，供日志/排查用
 _font_warned = False
 
 
+def _bundled_fonts(bold: bool) -> list[Path]:
+    """随包字体，按优先级排。粗体面不存在时返回常规面（由调用方描边模拟）。"""
+    out: list[Path] = []
+    if bold and _FONT_BUNDLED_BOLD.exists():
+        out.append(_FONT_BUNDLED_BOLD)
+    out.append(_FONT_BUNDLED_REG)
+    return out
+
+
 def _font_paths(bold: bool) -> list[str]:
-    """候选字体路径：内置在前，系统在后（bold 也允许退回常规字重）。"""
-    bundled = _FONT_BUNDLED_BOLD if bold else _FONT_BUNDLED_REG
-    order: list[Path] = [bundled, _FONT_BUNDLED_REG]
     system = _FONT_CANDIDATES_BOLD if bold else _FONT_CANDIDATES_REG
-    return [str(p) for p in order] + system + _FONT_CANDIDATES_REG
+    return [str(p) for p in _bundled_fonts(bold)] + system + _FONT_CANDIDATES_REG
+
+
+def bold_is_synthetic() -> bool:
+    """没有随包粗体面时为 True：粗体靠 stroke_width=1 描边模拟。"""
+    return not _FONT_BUNDLED_BOLD.exists()
 
 
 def font_source() -> str:
-    """返回当前实际使用的字体（调试/`/梗字体` 用）。"""
+    """返回当前实际使用的字体（调试/排查用）。"""
     global _font_source
     if _font_source is None:
         _font(16)  # 触发一次解析
@@ -100,19 +113,26 @@ def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     if not _font_warned:
         _font_warned = True
         logger.warning(
-            "[memewiki] 找不到任何中文字体（内置子集也不见了），卡片中文会显示成方块；"
-            "请确认插件目录下 assets/fonts/NotoSansSC-*-subset.otf 存在，"
-            "或给系统装一个中文字体。"
+            "[memewiki] 找不到任何中文字体（随包字体也不见了），卡片中文会显示成方块；"
+            "请确认 assets/fonts/NotoSansSC-Regular.otf 存在，或给系统装一个中文字体。"
         )
     _font_source = "PIL 默认字体（中文可能显示为方块）"
     return ImageFont.load_default()
+
+
+def _draw_text(draw, xy, text: str, font, fill, bold: bool = False) -> None:
+    """粗体优先用真粗体面；没有随包粗体时用 1px 描边模拟（随包只有常规面）。"""
+    if bold and font is not None and bold_is_synthetic():
+        draw.text(xy, text, font=font, fill=fill, stroke_width=1, stroke_fill=fill)
+    else:
+        draw.text(xy, text, font=font, fill=fill)
 
 
 @register(
     "astrbot_plugin_memewiki",
     "local",
     "遇到不懂的网络梗时查本地梗字典与 cnmeme.wiki",
-    "1.6.5",
+    "1.6.6",
 )
 class MemeWiki(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -1233,14 +1253,14 @@ class MemeWiki(Star):
             y += gap
             lh = int(font.size * 1.5)
             for line in lines:
-                draw.text((PAD, y), line, font=font, fill=color)
+                _draw_text(draw, (PAD, y), line, font, color, bold=(kind in ("title", "sec")))
                 y += lh
             if kind == "title":
                 draw.line([(PAD, y + 10), (W - PAD, y + 10)], fill=(229, 231, 235), width=2)
                 y += 12
 
         draw.line([(PAD, total - PAD - 26), (W - PAD, total - PAD - 26)], fill=(229, 231, 235), width=2)
-        draw.text((PAD, total - PAD - 20), footer, font=font_small, fill=(156, 163, 175))
+        _draw_text(draw, (PAD, total - PAD - 20), footer, font=font_small, fill=(156, 163, 175))
 
         out_dir = Path(tempfile.gettempdir()) / "memewiki_cards"
         out_dir.mkdir(parents=True, exist_ok=True)
