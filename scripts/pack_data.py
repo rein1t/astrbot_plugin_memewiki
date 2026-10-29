@@ -23,6 +23,19 @@ import time
 import urllib.parse
 from pathlib import Path
 
+def _ro_uri(path) -> str:
+    """只读 file URI。
+
+    必须走 URI 形式才能带 `?mode=ro`；而 Windows 上盘符反斜杠、空格、`#`、`?`、
+    中文目录都会让手拼的 `file:C:\\...` 失效。`Path.as_uri()` 会做百分号编码，
+    sqlite 自己会解码，两端都稳。
+    """
+    p = Path(path)
+    try:
+        return p.resolve().as_uri() + "?mode=ro"
+    except ValueError:  # 相对路径等极端情况，退回老写法
+        return f"file:{p}?mode=ro"
+
 
 def html_to_text(raw: str) -> str:
     s = re.sub(r"<h2[^>]*>", "\n## ", raw or "", flags=re.I)
@@ -143,7 +156,7 @@ def main() -> int:
     old_count = 0
     if out.exists():
         try:
-            old = sqlite3.connect(f"file:{out}?mode=ro", uri=True)
+            old = sqlite3.connect(_ro_uri(out), uri=True)
             try:
                 row = old.execute("SELECT COUNT(*) FROM memes").fetchone()
                 old_count = int(row[0]) if row else 0

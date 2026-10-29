@@ -1,3 +1,12 @@
+## 1.6.7 — 2026-10-29
+
+### 修复
+- **Windows 下词库打不开**：只读连接用 `file:{path}?mode=ro`，Windows 的反斜杠路径会被
+  SQLite 当成转义解析（`file:C:\\...` 直接失败）。改为统一走 `_ro_uri()`：`as_posix()` +
+  百分号编码，Linux / Windows 都成立。`scripts/pack_data.py` 里的同一处也一并修了。
+- 启动日志新增运行环境一行（系统、Python、数据目录、卡片字体），Windows 上排查「用不起来」
+  时第一眼就能看出路径与字体落在哪。
+
 # CHANGELOG
 
 ## 1.6.6 — 2026-10-29

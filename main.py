@@ -12,6 +12,7 @@ import contextlib
 import html as htmllib
 import json
 import os
+import platform
 import re
 import sqlite3
 import sys
@@ -132,7 +133,7 @@ def _draw_text(draw, xy, text: str, font, fill, bold: bool = False) -> None:
     "astrbot_plugin_memewiki",
     "local",
     "遇到不懂的网络梗时查本地梗字典与 cnmeme.wiki",
-    "1.6.6",
+    "1.6.7",
 )
 class MemeWiki(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -618,7 +619,7 @@ class MemeWiki(Star):
             return None
         try:
             return sqlite3.connect(
-                f"file:{db_path}?mode=ro", uri=True, check_same_thread=False
+                self._ro_uri(Path(db_path)), uri=True, check_same_thread=False
             )
         except Exception as exc:  # noqa: BLE001
             self._db_warn_once(
@@ -633,6 +634,11 @@ class MemeWiki(Star):
         self._load_local_index()
 
     def _load_local_index(self):
+        logger.info(
+            f"[memewiki] 运行环境：{platform.system()} {platform.release()} / Python "
+            f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}，"
+            f"数据目录 {self._data_dir}，卡片字体 {font_source()}"
+        )
         # 优先用 SQLite；没有 db 才退回 index.json + details/
         db_path = self._readable_db_path()
         if db_path is not None:
