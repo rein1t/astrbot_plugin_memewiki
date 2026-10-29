@@ -129,7 +129,7 @@ def _draw_text(draw, xy, text: str, font, fill, bold: bool = False) -> None:
         draw.text(xy, text, font=font, fill=fill)
 
 
-def _replace_with_retry(src, dst, tries: int = 20, delay: float = 0.15) -> None:
+def _replace_with_retry(src, dst, tries: int = 40, delay: float = 0.15) -> None:
     """原子替换，并容忍 Windows 的「文件被占用」。
 
     POSIX 上 `os.replace` 对「目标文件正被读」是安全的；Windows 上同一操作会抛
@@ -138,12 +138,14 @@ def _replace_with_retry(src, dst, tries: int = 20, delay: float = 0.15) -> None:
     """
     src, dst = Path(src), Path(dst)
     last: Exception | None = None
-    for _ in range(tries):
+    for attempt in range(tries):
         try:
             src.replace(dst)
             return
         except PermissionError as exc:  # Windows 文件占用
             last = exc
+            if attempt == 3:
+                logger.warning(f"文件被占用，正在重试替换：{dst}（最多 {tries} 次）")
             time.sleep(delay)
     assert last is not None
     raise last

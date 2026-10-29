@@ -37,7 +37,7 @@ def _ro_uri(path) -> str:
         return f"file:{p}?mode=ro"
 
 
-def _replace_with_retry(src, dst, tries: int = 20, delay: float = 0.15) -> None:
+def _replace_with_retry(src, dst, tries: int = 40, delay: float = 0.15) -> None:
     """原子替换，并容忍 Windows 的「文件被占用」。
 
     POSIX 上 `os.replace` 对「目标文件正被读」是安全的；Windows 上同一操作会抛
@@ -46,7 +46,7 @@ def _replace_with_retry(src, dst, tries: int = 20, delay: float = 0.15) -> None:
     """
     src, dst = Path(src), Path(dst)
     last: Exception | None = None
-    for _ in range(tries):
+    for attempt in range(tries):
         try:
             src.replace(dst)
             return
