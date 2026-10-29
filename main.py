@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import html as htmllib
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -74,7 +75,7 @@ def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     "astrbot_plugin_memewiki",
     "local",
     "遇到不懂的网络梗时查本地梗字典与 cnmeme.wiki",
-    "1.6.3",
+    "1.6.4",
 )
 class MemeWiki(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -221,10 +222,14 @@ class MemeWiki(Star):
         logger.info(f"[memewiki] 开始增量同步词库 → {self._data_dir}（详情上限 {detail_limit or '不限'}）")
         started = time.time()
         try:
+            # 简体中文 Windows 上，子进程 stdout 走管道时默认 cp936，而下面按
+            # UTF-8 解码并用中文关键字挑进度行；不显式指定编码会全是乱码。
+            env = dict(os.environ, PYTHONIOENCODING="utf-8")
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
+                env=env,
             )
             out, _ = await proc.communicate()
             lines = [ln.strip() for ln in (out or b"").decode("utf-8", "ignore").strip().splitlines() if ln.strip()]
@@ -468,12 +473,36 @@ class MemeWiki(Star):
 
     # ---------------- 本地全量词库（SQLite，随插件分发） ----------------
 
+    # 词库不可用时的告警节流：同一个问题 10 分钟只提醒一次，避免每条消息刷屏。
+    _db_warn_at: float = 0.0
+
+    @classmethod
+    def _db_warn_once(cls, msg: str) -> None:
+        now = time.time()
+        if now - cls._db_warn_at < 600:
+            return
+        cls._db_warn_at = now
+        logger.warning(msg)
+
+    @staticmethod
+    def _ro_uri(path: Path) -> str:
+        """只读 file URI。
+
+        必须走 URI 形式才能带 `?mode=ro`；而 Windows 上盘符反斜杠、空格、
+        `#`、`?`、中文目录都会让手拼的 `file:C:\\...` 失效。`Path.as_uri()`
+        会做百分号编码，sqlite 自己会解码，两边都稳。
+        """
+        try:
+            return path.as_uri() + "?mode=ro"
+        except ValueError:  # 相对路径等极端情况，退回老写法
+            return f"file:{path}?mode=ro"
+
     @staticmethod
     def _db_count(path: Path) -> int:
         """读取词库条数；损坏或结构不完整时按 -1 处理。"""
         try:
             conn = sqlite3.connect(
-                f"file:{path}?mode=ro", uri=True, check_same_thread=False
+                MemeWiki._ro_uri(path), uri=True, check_same_thread=False
             )
             try:
                 row = conn.execute("SELECT COUNT(*) FROM memes").fetchone()
@@ -489,10 +518,26 @@ class MemeWiki(Star):
             path for path in (self._db_path, self._bundled_db_path) if path.exists()
         ]
         if not candidates:
+            self._db_warn_once(
+                "[memewiki] 找不到词库文件，本地查询会全部落空。期望其一存在："
+                f"\n  - 运行库 {self._db_path}"
+                f"\n  - 随包库 {self._bundled_db_path}"
+                "\n（随包库缺失通常是安装时没解压 data/；运行库缺失是还没同步过。"
+                "两者都在时取条数更多的那个。）"
+            )
             return None
         counted = [(self._db_count(path), path) for path in candidates]
         best_count, best_path = max(counted, key=lambda item: item[0])
         if best_count < 0:
+            detail = "；".join(
+                f"{path} -> {'损坏/无 memes 表' if count < 0 else count}"
+                for count, path in counted
+            )
+            self._db_warn_once(
+                "[memewiki] 词库文件存在但读不出条目，本地查询会全部落空："
+                f"\n  {detail}"
+                "\n（若是同步中断写坏，删掉 plugin_data 下那个 memes.db 即可回退到随包库。）"
+            )
             return None
         if len(counted) > 1 and best_path == self._bundled_db_path:
             runtime_count = next(
@@ -519,7 +564,11 @@ class MemeWiki(Star):
                 f"file:{db_path}?mode=ro", uri=True, check_same_thread=False
             )
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[memewiki] 打开词库失败: {exc}")
+            self._db_warn_once(
+                f"[memewiki] 打开词库失败（{db_path}）：{exc}。"
+                "只读连接打不开时本地查询会全部落空；"
+                "Windows 上请确认路径没有奇怪的权限或占用。"
+            )
             return None
 
     def _reload_db(self) -> None:
