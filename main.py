@@ -188,6 +188,7 @@ class MemeWiki(Star):
         self._load_local_index()
         self._user_terms: dict[str, dict] = self._load_user_terms()
         self._terms_lock = asyncio.Lock()
+        self._aliases_lock = asyncio.Lock()
         self._register_web_apis()
         self._sync_task: asyncio.Task | None = None
         self._last_sync_day: str = ""
@@ -199,13 +200,17 @@ class MemeWiki(Star):
             ("/astrbot_plugin_memewiki/terms", self._api_terms_list, ["GET"], "列出自定义黑话"),
             ("/astrbot_plugin_memewiki/terms/save", self._api_terms_save, ["POST"], "新增或更新自定义黑话"),
             ("/astrbot_plugin_memewiki/terms/delete", self._api_terms_delete, ["POST"], "删除自定义黑话"),
+            ("/astrbot_plugin_memewiki/aliases", self._api_aliases_list, ["GET"], "列出别名"),
+            ("/astrbot_plugin_memewiki/aliases/save", self._api_aliases_save, ["POST"], "新增或更新别名"),
+            ("/astrbot_plugin_memewiki/aliases/delete", self._api_aliases_delete, ["POST"], "删除别名"),
+            ("/astrbot_plugin_memewiki/titles", self._api_titles_search, ["GET"], "按关键词搜词库标题"),
         ]
         for route, handler, methods, desc in routes:
             try:
                 self.context.register_web_api(route, handler, methods, desc)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[memewiki] 注册接口 {route} 失败: {exc}")
-        logger.info("[memewiki] 已注册 WebUI 接口：terms / terms/save / terms/delete")
+        logger.info("[memewiki] 已注册 WebUI 接口：terms / aliases / titles")
 
     @staticmethod
     def _term_row(name: str, entry: dict) -> dict:
@@ -261,6 +266,60 @@ class MemeWiki(Star):
         self._invalidate_term_cache(name)
         logger.info(f"[memewiki] WebUI 删除黑话: {name}")
         return jsonify({"status": "ok", "count": len(self._user_terms)})
+
+    # ---------------- WebUI：别名接口 ----------------
+
+    async def _api_aliases_list(self):
+        items = [
+            {"alias": alias, "target": target}
+            for alias, target in sorted(self._aliases.items())
+        ]
+        return jsonify({"status": "ok", "count": len(items), "items": items})
+
+    async def _api_aliases_save(self):
+        data = (await request.get_json(silent=True)) or {}
+        alias = str(data.get("alias") or "").strip()
+        target = str(data.get("target") or "").strip()
+        if not (1 < len(alias) <= 16):
+            return jsonify({"status": "error", "message": "叫法要 2–16 个字"}), 400
+        if not (1 <= len(target) <= 80):
+            return jsonify({"status": "error", "message": "要填一个词库里已有的标题"}), 400
+        if alias == target:
+            return jsonify({"status": "error", "message": "叫法和标题一样，就不用加别名了"}), 400
+        if not self._title_exists(target):
+            return jsonify({"status": "error", "message": f"词库里没有「{target}」这个标题"}), 400
+        if self._title_exists(alias):
+            return jsonify({
+                "status": "error",
+                "message": f"「{alias}」本身就是词库标题，直接说就能查到，不用加别名",
+            }), 400
+
+        async with self._aliases_lock:
+            existed = alias in self._aliases
+            self._aliases[alias] = target
+            self._save_aliases()
+        # 别名只影响取词，清掉「未命中」缓存让新别名立刻生效
+        self._invalidate_term_cache(alias)
+        logger.info(f"[memewiki] WebUI {'更新' if existed else '新增'}别名: {alias} → {target}")
+        return jsonify({"status": "ok", "existed": existed, "count": len(self._aliases)})
+
+    async def _api_aliases_delete(self):
+        data = (await request.get_json(silent=True)) or {}
+        alias = str(data.get("alias") or "").strip()
+        async with self._aliases_lock:
+            if alias not in self._aliases:
+                return jsonify({"status": "error", "message": f"没有「{alias}」这条别名"}), 404
+            target = self._aliases.pop(alias, "")
+            self._save_aliases()
+        self._invalidate_term_cache(alias)
+        logger.info(f"[memewiki] WebUI 删除别名: {alias}（原指向 {target}）")
+        return jsonify({"status": "ok", "count": len(self._aliases)})
+
+    async def _api_titles_search(self):
+        """给前端挑「指向的标题」用：按包含关系捞库里的标题，最多 12 条。"""
+        q = str(request.args.get("q") or "").strip()
+        items = self._search_titles(q, 12) if q else []
+        return jsonify({"status": "ok", "query": q, "count": len(items), "items": items})
 
     # ---------------- 每天自动同步 ----------------
 
@@ -724,6 +783,21 @@ class MemeWiki(Star):
             logger.info(f"[memewiki] 别名表 {len(out)} 条（{self._aliases_path}）")
         return out
 
+    def _save_aliases(self) -> None:
+        """写回别名表：先留一份 .bak，再用临时文件原子替换（同黑话表的做法）。"""
+        try:
+            if self._aliases_path.exists():
+                backup = self._aliases_path.with_name(self._aliases_path.name + ".bak")
+                backup.write_text(self._aliases_path.read_text(encoding="utf-8"), encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 备份别名表失败: {exc}")
+        tmp = self._aliases_path.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps(self._aliases, ensure_ascii=False, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        _replace_with_retry(tmp, self._aliases_path)
+
     def _title_exists(self, query: str) -> bool:
         """这个词是不是库里的标题 —— 一次主键查询，微秒级。"""
         q = (query or "").strip()
@@ -740,6 +814,34 @@ class MemeWiki(Star):
             return q in self._titles
         finally:
             conn.close()
+
+    def _search_titles(self, query: str, limit: int = 12) -> list[str]:
+        """按「包含」关系找库里的标题（面板联想和 /别名 提示都用它）。
+
+        `instr(title, ?) > 0` 用不上主键，但只在人手动加别名时调用，
+        6684 条实测 30–40ms，交互上无感。
+        """
+        q = (query or "").strip()
+        if not q:
+            return []
+        out: list[str] = []
+        conn = self._db()
+        try:
+            if conn is not None:
+                rows = conn.execute(
+                    "SELECT title FROM memes WHERE instr(title, ?) > 0 "
+                    "ORDER BY length(title) ASC LIMIT ?",
+                    (q, max(1, int(limit))),
+                ).fetchall()
+                out = [str(row[0]) for row in rows]
+            else:
+                out = [t for t in self._titles if q in t][: max(1, int(limit))]
+        except sqlite3.Error as exc:  # noqa: BLE001
+            logger.debug(f"[memewiki] 搜标题失败: {exc}")
+        finally:
+            if conn is not None:
+                conn.close()
+        return out
 
     def _prefix_index(self) -> dict[str, list[str]]:
         """「前 2–8 字 → 标题列表」索引，懒构建一次，换库时重建（~45ms）。
@@ -1268,6 +1370,85 @@ class MemeWiki(Star):
         yield event.plain_result(
             f"已{'更新' if existed else '记下'}「{name}」：{meaning}\n"
             f"记录人：{uid} / {nick}｜共 {len(self._user_terms)} 条自定义黑话。"
+        )
+
+    # ---------------- 别名（另一个叫法 → 词库里的标题） ----------------
+
+    @filter.command("别名")
+    async def alias_cmd(self, event: AstrMessageEvent):
+        """别名管理：/别名 叫法 标题 | /别名 列表 | /别名 删除 叫法"""
+        raw = re.sub(r"^/?别名\s*", "", (event.message_str or "").strip()).strip()
+        if not raw:
+            yield event.plain_result(
+                "用法：\n"
+                "/别名 <叫法> <词库标题>   给已有的梗起个别名\n"
+                "/别名 列表                看看设了哪些\n"
+                "/别名 删除 <叫法>         删掉一条（管理员）\n"
+                "例：/别名 mj MJ　｜　/别名 大电影 Absolute Cinema / 绝对电影感"
+            )
+            return
+
+        if raw in ("列表", "list", "清单"):
+            if not self._aliases:
+                yield event.plain_result("还没设过别名。用 /别名 <叫法> <词库标题> 加一条。")
+                return
+            items = sorted(self._aliases.items())
+            lines = [f"共 {len(items)} 条别名："]
+            for alias, target in items[:40]:
+                lines.append(f"· {alias} → {target}")
+            if len(items) > 40:
+                lines.append(f"…… 还有 {len(items) - 40} 条")
+            yield event.plain_result("\n".join(lines))
+            return
+
+        if raw.startswith("删除") or raw.startswith("删 "):
+            if not event.is_admin():
+                yield event.plain_result("删除别名只有管理员能用。")
+                return
+            alias = re.sub(r"^删除?\s*", "", raw).strip()
+            async with self._aliases_lock:
+                if alias not in self._aliases:
+                    yield event.plain_result(f"没有「{alias}」这条别名。")
+                    return
+                target = self._aliases.pop(alias, "")
+                self._save_aliases()
+            self._invalidate_term_cache(alias)
+            logger.info(f"[memewiki] 删除别名: {alias}（原指向 {target}）")
+            yield event.plain_result(f"已删除别名「{alias}」（原来指向「{target}」）。")
+            return
+
+        parts = raw.split(maxsplit=1)
+        alias = parts[0].strip().strip("：:，,")
+        target = parts[1].strip() if len(parts) > 1 else ""
+        target = target.strip().strip("「」『』\"'“”")
+        if not target:
+            yield event.plain_result("还差词库标题。格式：/别名 <叫法> <词库标题>\n例：/别名 mj MJ")
+            return
+        if not (1 < len(alias) <= 16):
+            yield event.plain_result("叫法要 2–16 个字。")
+            return
+        if alias == target:
+            yield event.plain_result("叫法和标题一样，就不用加别名了。")
+            return
+        if self._title_exists(alias):
+            yield event.plain_result(f"「{alias}」本身就是词库标题，直接说就能查到，不用加别名。")
+            return
+        if not self._title_exists(target):
+            near = self._search_titles(target, 3)
+            hint = f"\n相近的有：{'、'.join(near)}" if near else ""
+            yield event.plain_result(f"词库里没有「{target}」这个标题，别名就没法指过去。{hint}")
+            return
+
+        uid, nick = self._sender_identity(event)
+        async with self._aliases_lock:
+            existed = alias in self._aliases
+            self._aliases[alias] = target
+            self._save_aliases()
+        self._invalidate_term_cache(alias)
+        logger.info(f"[memewiki] {'更新' if existed else '新增'}别名: {alias} → {target} by {uid}({nick})")
+        yield event.plain_result(
+            f"已{'更新' if existed else '记下'}别名「{alias}」→「{target}」\n"
+            f"以后有人只说「{alias}」，就按「{target}」这条词条理解。共 {len(self._aliases)} 条别名。"
         )
 
     # ---------------- 检索存档 ----------------

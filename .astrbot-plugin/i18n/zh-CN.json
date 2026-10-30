@@ -2,10 +2,16 @@
   "metadata": {
     "display_name": "梗百科"
   },
+  "views": {
+    "slang": {
+      "title": "梗百科",
+      "description": "编辑别名和群内黑话：别名指向词库里的正式条目，黑话记录群里的含义"
+    }
+  },
   "pages": {
     "slang": {
-      "title": "自定义黑话",
-      "description": "编辑群内自造的黑话，和 wiki 词库分开保存"
+      "title": "梗百科",
+      "description": "编辑别名和群内黑话：别名指向词库里的正式条目，黑话记录群里的含义"
     }
   }
 }

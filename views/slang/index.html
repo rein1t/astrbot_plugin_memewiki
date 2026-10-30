@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>自定义黑话</title>
+<title>梗百科</title>
 <!-- 服务端会把这里的 src 替换成带 asset_token 的真实地址 -->
 <script src="/api/plugin/page/bridge-sdk.js"></script>
 <style>
@@ -39,6 +39,15 @@
   }
   .wrap { max-width: 880px; margin: 0 auto; }
   h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 15px; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
+  h2 .tag {
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 1px 8px;
+  }
   .sub { color: var(--muted); font-size: 13px; margin-bottom: 18px; }
   .panel {
     background: var(--panel);
@@ -48,6 +57,7 @@
     margin-bottom: 16px;
   }
   .row { display: flex; gap: 10px; flex-wrap: wrap; }
+  .row > .field { flex: 1 1 180px; }
   input, textarea, button { font: inherit; }
   input[type="text"], textarea {
     width: 100%;
@@ -84,14 +94,67 @@
   .status.err { color: var(--danger); }
   .empty { color: var(--muted); text-align: center; padding: 24px 0; }
   .hint { color: var(--muted); font-size: 12px; margin-top: 6px; }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+  .chip {
+    font-size: 12px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--text);
+    cursor: pointer;
+  }
+  .chip:hover { border-color: var(--accent); color: var(--accent); }
+  .arrow { color: var(--muted); }
+  code { background: rgba(127,127,127,.14); padding: 1px 5px; border-radius: 4px; font-size: 12px; }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>自定义黑话</h1>
-  <div class="sub">群内自造的黑话，独立于 wiki 词库保存。聊天里出现这些词时，机器人会按你写的含义理解。</div>
+  <h1>梗百科</h1>
+  <div class="sub">这里管两份表：<strong>别名</strong>告诉机器人「这个词其实是哪个词条」，<strong>黑话</strong>告诉它「这个词在群里是什么意思」。两份表独立于 wiki 词库，改完立即生效。</div>
+
+  <!-- ============ 别名 ============ -->
+  <div class="panel">
+    <h2>别名 <span class="tag">叫法 → 词条</span></h2>
+    <div class="row">
+      <div class="field">
+        <label for="alias">群里的叫法（2–16 字）</label>
+        <input id="alias" type="text" placeholder="例：mj / 飞八分钱 / 康神" maxlength="16" />
+      </div>
+      <div class="field">
+        <label for="target">指向的词库标题（必须是已有词条）</label>
+        <input id="target" type="text" placeholder="例：MJ / 飞八分钱" maxlength="80" list="titleHints" autocomplete="off" />
+      </div>
+    </div>
+    <datalist id="titleHints"></datalist>
+    <div class="chips" id="titlePick"></div>
+    <div class="row" style="margin-top: 10px;">
+      <button class="primary" id="aliasSave">保存别名</button>
+      <button id="aliasReset">清空</button>
+    </div>
+    <div class="status" id="aliasStatus"></div>
+    <div class="hint">只在「叫法」和词库标题不完全一样时才有用。输入指向的标题时，下面会边打边列出库里相近的条目，点一下就能填。<br>QQ 里也能设：<code>/别名 叫法 标题</code>；查看 <code>/别名 列表</code>；删除 <code>/别名 删除 叫法</code>（管理员）。</div>
+  </div>
 
   <div class="panel">
+    <div class="row" style="justify-content: space-between; align-items: center; margin-bottom: 8px;">
+      <strong>已有别名 <span id="aliasCount">0</span> 条</strong>
+      <button id="aliasReload">刷新</button>
+    </div>
+    <table>
+      <thead>
+        <tr><th style="width:200px">叫法</th><th>指向的标题</th><th style="width:76px"></th></tr>
+      </thead>
+      <tbody id="aliasBody">
+        <tr><td colspan="3" class="empty">加载中…</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <!-- ============ 黑话 ============ -->
+  <div class="panel">
+    <h2>黑话 <span class="tag">词 → 含义</span></h2>
     <div class="field">
       <label for="name">黑话名称（2–16 字）</label>
       <input id="name" type="text" placeholder="例：狗东" maxlength="16" />
@@ -100,9 +163,12 @@
       <label for="meaning">含义（1–300 字）</label>
       <textarea id="meaning" placeholder="例：京东，群友调侃用" maxlength="300"></textarea>
     </div>
-    <button class="primary" id="save">保存</button>
-    <button id="reset">清空</button>
+    <div class="row">
+      <button class="primary" id="save">保存黑话</button>
+      <button id="reset">清空</button>
+    </div>
     <div class="status" id="status"></div>
+    <div class="hint">黑话会作为「群内黑话」注入上下文，回答的是「这个词什么意思」；别名只是换个叫法去查词条。</div>
   </div>
 
   <div class="panel">
@@ -124,16 +190,24 @@
 
 <script>
 (function () {
+  var bridge = null;
   var tbody = document.getElementById("tbody");
   var statusEl = document.getElementById("status");
   var countEl = document.getElementById("count");
   var nameEl = document.getElementById("name");
   var meaningEl = document.getElementById("meaning");
-  var bridge = null;
 
-  function setStatus(text, kind) {
-    statusEl.textContent = text || "";
-    statusEl.className = "status" + (kind ? " " + kind : "");
+  var aliasEl = document.getElementById("alias");
+  var targetEl = document.getElementById("target");
+  var aliasBody = document.getElementById("aliasBody");
+  var aliasStatusEl = document.getElementById("aliasStatus");
+  var aliasCountEl = document.getElementById("aliasCount");
+  var titlePick = document.getElementById("titlePick");
+  var titleHints = document.getElementById("titleHints");
+
+  function setStatus(el, text, kind) {
+    el.textContent = text || "";
+    el.className = "status" + (kind ? " " + kind : "");
   }
 
   function getBridge() {
@@ -157,13 +231,19 @@
     return method === "GET" ? bridge.apiGet(path) : bridge.apiPost(path, body);
   }
 
+  function unwrap(res) {
+    return res && res.data !== undefined ? res.data : res;
+  }
+
   function esc(s) {
     return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
       return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
     });
   }
 
-  function render(items) {
+  /* ---------------- 黑话 ---------------- */
+
+  function renderTerms(items) {
     countEl.textContent = items.length;
     if (!items.length) {
       tbody.innerHTML = '<tr><td colspan="4" class="empty">还没有黑话，上面加一条吧</td></tr>';
@@ -180,13 +260,11 @@
     }).join("");
   }
 
-  async function load() {
+  async function loadTerms() {
     try {
       tbody.innerHTML = '<tr><td colspan="4" class="empty">加载中…</td></tr>';
-      var res = await api("GET", "terms");
-      var payload = res && res.data !== undefined ? res.data : res;
-      var items = (payload && payload.items) || [];
-      render(items);
+      var payload = unwrap(await api("GET", "terms"));
+      renderTerms((payload && payload.items) || []);
     } catch (e) {
       tbody.innerHTML = '<tr><td colspan="4" class="empty">加载失败：' + esc(e.message || e) + '</td></tr>';
     }
@@ -195,20 +273,19 @@
   document.getElementById("save").addEventListener("click", async function () {
     var name = nameEl.value.trim();
     var meaning = meaningEl.value.trim();
-    if (name.length < 2) return setStatus("名称至少 2 个字", "err");
-    if (!meaning) return setStatus("含义不能为空", "err");
+    if (name.length < 2) return setStatus(statusEl, "名称至少 2 个字", "err");
+    if (!meaning) return setStatus(statusEl, "含义不能为空", "err");
     this.disabled = true;
-    setStatus("保存中…");
+    setStatus(statusEl, "保存中…");
     try {
-      var res = await api("POST", "terms/save", { name: name, meaning: meaning });
-      var payload = res && res.data !== undefined ? res.data : res;
+      var payload = unwrap(await api("POST", "terms/save", { name: name, meaning: meaning }));
       if (payload && payload.status === "error") throw new Error(payload.message || "保存失败");
-      setStatus("已保存「" + name + "」", "ok");
+      setStatus(statusEl, "已保存「" + name + "」", "ok");
       nameEl.value = "";
       meaningEl.value = "";
-      await load();
+      await loadTerms();
     } catch (e) {
-      setStatus("保存失败：" + (e.message || e), "err");
+      setStatus(statusEl, "保存失败：" + (e.message || e), "err");
     } finally {
       this.disabled = false;
     }
@@ -217,10 +294,10 @@
   document.getElementById("reset").addEventListener("click", function () {
     nameEl.value = "";
     meaningEl.value = "";
-    setStatus("");
+    setStatus(statusEl, "");
   });
 
-  document.getElementById("reload").addEventListener("click", load);
+  document.getElementById("reload").addEventListener("click", loadTerms);
 
   tbody.addEventListener("click", async function (ev) {
     var btn = ev.target.closest("button.del");
@@ -230,26 +307,142 @@
     btn.disabled = true;
     try {
       await api("POST", "terms/delete", { name: name });
-      setStatus("已删除「" + name + "」", "ok");
-      await load();
+      setStatus(statusEl, "已删除「" + name + "」", "ok");
+      await loadTerms();
     } catch (e) {
-      setStatus("删除失败：" + (e.message || e), "err");
+      setStatus(statusEl, "删除失败：" + (e.message || e), "err");
       btn.disabled = false;
     }
   });
 
-  if (!bridge && !getBridge()) {
-    setStatus("正在连接 AstrBot 面板…");
+  /* ---------------- 别名 ---------------- */
+
+  function renderAliases(items) {
+    aliasCountEl.textContent = items.length;
+    if (!items.length) {
+      aliasBody.innerHTML = '<tr><td colspan="3" class="empty">还没有别名，上面加一条吧</td></tr>';
+      return;
+    }
+    aliasBody.innerHTML = items.map(function (it) {
+      return '<tr>' +
+        '<td class="name">' + esc(it.alias) + '</td>' +
+        '<td><span class="arrow">→</span> ' + esc(it.target) + '</td>' +
+        '<td><button class="del" data-alias="' + esc(it.alias) + '">删除</button></td>' +
+      '</tr>';
+    }).join("");
+  }
+
+  async function loadAliases() {
+    try {
+      aliasBody.innerHTML = '<tr><td colspan="3" class="empty">加载中…</td></tr>';
+      var payload = unwrap(await api("GET", "aliases"));
+      renderAliases((payload && payload.items) || []);
+    } catch (e) {
+      aliasBody.innerHTML = '<tr><td colspan="3" class="empty">加载失败：' + esc(e.message || e) + '</td></tr>';
+    }
+  }
+
+  var titleTimer = null;
+  async function suggestTitles() {
+    var q = targetEl.value.trim();
+    titlePick.innerHTML = "";
+    titleHints.innerHTML = "";
+    if (q.length < 1) return;
+    try {
+      var payload = unwrap(await api("GET", "titles?q=" + encodeURIComponent(q)));
+      var items = (payload && payload.items) || [];
+      titleHints.innerHTML = items.map(function (t) {
+        return '<option value="' + esc(t) + '"></option>';
+      }).join("");
+      titlePick.innerHTML = items.map(function (t) {
+        return '<button type="button" class="chip" data-title="' + esc(t) + '">' + esc(t) + '</button>';
+      }).join("");
+    } catch (e) {
+      titlePick.innerHTML = "";
+    }
+  }
+
+  targetEl.addEventListener("input", function () {
+    if (titleTimer) clearTimeout(titleTimer);
+    titleTimer = setTimeout(suggestTitles, 260);
+  });
+
+  titlePick.addEventListener("click", function (ev) {
+    var chip = ev.target.closest("button.chip");
+    if (!chip) return;
+    targetEl.value = chip.getAttribute("data-title") || "";
+    titlePick.innerHTML = "";
+  });
+
+  document.getElementById("aliasSave").addEventListener("click", async function () {
+    var alias = aliasEl.value.trim();
+    var target = targetEl.value.trim();
+    if (alias.length < 2) return setStatus(aliasStatusEl, "叫法至少 2 个字", "err");
+    if (!target) return setStatus(aliasStatusEl, "要填一个词库里已有的标题", "err");
+    this.disabled = true;
+    setStatus(aliasStatusEl, "保存中…");
+    try {
+      var payload = unwrap(await api("POST", "aliases/save", { alias: alias, target: target }));
+      if (payload && payload.status === "error") throw new Error(payload.message || "保存失败");
+      setStatus(aliasStatusEl, "已保存「" + alias + "」→「" + target + "」", "ok");
+      aliasEl.value = "";
+      targetEl.value = "";
+      titlePick.innerHTML = "";
+      titleHints.innerHTML = "";
+      await loadAliases();
+    } catch (e) {
+      setStatus(aliasStatusEl, "保存失败：" + (e.message || e), "err");
+    } finally {
+      this.disabled = false;
+    }
+  });
+
+  document.getElementById("aliasReset").addEventListener("click", function () {
+    aliasEl.value = "";
+    targetEl.value = "";
+    titlePick.innerHTML = "";
+    titleHints.innerHTML = "";
+    setStatus(aliasStatusEl, "");
+  });
+
+  document.getElementById("aliasReload").addEventListener("click", loadAliases);
+
+  aliasBody.addEventListener("click", async function (ev) {
+    var btn = ev.target.closest("button.del");
+    if (!btn) return;
+    var alias = btn.getAttribute("data-alias");
+    if (!confirm("确定删除别名「" + alias + "」？")) return;
+    btn.disabled = true;
+    try {
+      await api("POST", "aliases/delete", { alias: alias });
+      setStatus(aliasStatusEl, "已删除「" + alias + "」", "ok");
+      await loadAliases();
+    } catch (e) {
+      setStatus(aliasStatusEl, "删除失败：" + (e.message || e), "err");
+      btn.disabled = false;
+    }
+  });
+
+  /* ---------------- 握手 ---------------- */
+
+  if (!getBridge()) {
+    setStatus(statusEl, "正在连接 AstrBot 面板…");
+    setStatus(aliasStatusEl, "正在连接 AstrBot 面板…");
   }
   waitBridge(8000).then(function (b) {
     bridge = b;
     if (!b) {
-      setStatus("bridge 不可用：请从 AstrBot WebUI 的插件页面打开本页", "err");
+      setStatus(statusEl, "bridge 不可用：请从 AstrBot WebUI 的插件页面打开本页", "err");
+      setStatus(aliasStatusEl, "bridge 不可用：请从 AstrBot WebUI 的插件页面打开本页", "err");
       tbody.innerHTML = '<tr><td colspan="4" class="empty">未连接面板，无法读取数据</td></tr>';
+      aliasBody.innerHTML = '<tr><td colspan="3" class="empty">未连接面板，无法读取数据</td></tr>';
       return;
     }
     // 等父页面完成握手后再请求
-    setTimeout(load, 300);
+    setTimeout(function () {
+      loadTerms();
+      loadAliases();
+    }, 300);
   });
 })();
 </script>

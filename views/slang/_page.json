@@ -1,8 +1,8 @@
 {
   "title": {
-    "default": "自定义黑话"
+    "default": "梗百科"
   },
   "description": {
-    "default": "编辑群里自造的黑话，和 wiki 词库分开保存"
+    "default": "编辑别名和群内黑话：别名指向词库里的正式条目，黑话记录群里的含义"
   }
 }
