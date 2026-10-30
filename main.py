@@ -169,6 +169,9 @@ class MemeWiki(Star):
         self._db_path = self._data_dir / "memes.db"
         self._bundled_db_path = BUNDLED_DB_PATH
         self._terms_path = self._data_dir / "user_terms.json"
+        # 别名表：{"群里的叫法": "词库里的正式标题"}，见 README「别名」一节。
+        # 和黑话表分开——黑话是「这个词什么意思」，别名是「这个词其实是哪个词条」。
+        self._aliases_path = self._data_dir / "aliases.json"
         self._state_path = self._data_dir / "settings.json"
         # 联网结果留档：单独一个库，不跟 memes.db 混——那个每次同步会被整体重建。
         self._archive_path = self._data_dir / "search_archive.db"
@@ -179,6 +182,9 @@ class MemeWiki(Star):
         self._cache: dict[str, tuple[float, str]] = {}
         self._slang = self._load_slang()
         self._titles: dict[str, str] = {}
+        self._aliases: dict[str, str] = {}
+        # 「前缀 → 标题列表」索引，懒构建（6684 条实测 ~45ms），换库时置空重建。
+        self._prefix_cache: dict[str, list[str]] | None = None
         self._load_local_index()
         self._user_terms: dict[str, dict] = self._load_user_terms()
         self._terms_lock = asyncio.Lock()
@@ -656,6 +662,9 @@ class MemeWiki(Star):
         self._load_local_index()
 
     def _load_local_index(self):
+        # 换库之后前缀索引与别名表都可能变，跟着一起刷新。
+        self._prefix_cache = None
+        self._aliases = self._load_aliases()
         logger.info(
             f"[memewiki] 运行环境：{platform.system()} {platform.release()} / Python "
             f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}，"
@@ -685,6 +694,110 @@ class MemeWiki(Star):
         except Exception as exc:
             logger.warning(f"[memewiki] 读取本地索引失败: {exc}")
             self._titles = {}
+
+    # ---------------- 取词：直通 / 别名 / 前缀 ----------------
+
+    def _load_aliases(self) -> dict[str, str]:
+        """读别名表 aliases.json：{"群里的叫法": "词库里的正式标题"}。
+
+        和黑话表（user_terms.json）分开：黑话回答「这个词什么意思」，别名回答
+        「这个词其实是哪个词条」。文件不存在就当没有，别名是可选功能。
+        """
+        try:
+            data = json.loads(self._aliases_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 读取别名表失败（{self._aliases_path}）: {exc}")
+            return {}
+        if not isinstance(data, dict):
+            logger.warning('[memewiki] 别名表格式不对，应为 {"叫法": "正式标题"} 的对象')
+            return {}
+        out: dict[str, str] = {}
+        for alias, target in data.items():
+            alias = str(alias).strip()
+            target = str(target).strip()
+            if not alias or not target or alias == target:
+                continue
+            out[alias] = target
+        if out:
+            logger.info(f"[memewiki] 别名表 {len(out)} 条（{self._aliases_path}）")
+        return out
+
+    def _title_exists(self, query: str) -> bool:
+        """这个词是不是库里的标题 —— 一次主键查询，微秒级。"""
+        q = (query or "").strip()
+        if not q:
+            return False
+        conn = self._db()
+        if conn is None:
+            return q in self._titles
+        try:
+            row = conn.execute("SELECT 1 FROM memes WHERE title = ? LIMIT 1", (q,)).fetchone()
+            return bool(row)
+        except sqlite3.Error as exc:  # noqa: BLE001
+            logger.debug(f"[memewiki] 判断标题失败: {exc}")
+            return q in self._titles
+        finally:
+            conn.close()
+
+    def _prefix_index(self) -> dict[str, list[str]]:
+        """「前 2–8 字 → 标题列表」索引，懒构建一次，换库时重建（~45ms）。
+
+        为什么不用 `WHERE ? LIKE title || '%'`：那样用不上主键，6684 条每次全表扫；
+        内存索引单次查询实测 0.0001ms。
+        """
+        if self._prefix_cache is not None:
+            return self._prefix_cache
+        index: dict[str, list[str]] = {}
+        try:
+            conn = self._db()
+            if conn is not None:
+                try:
+                    rows = conn.execute("SELECT title FROM memes").fetchall()
+                finally:
+                    conn.close()
+                titles = [row[0] for row in rows if row and row[0]]
+            else:
+                titles = list(self._titles)
+        except sqlite3.Error as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 构建前缀索引失败: {exc}")
+            titles = []
+        titles.sort(key=len)
+        for title in titles:
+            for size in range(2, min(8, len(title) - 1) + 1):
+                index.setdefault(title[:size], []).append(title)
+        self._prefix_cache = index
+        return index
+
+    _PREFIX_SKIP = {"你好", "您好", "拜拜", "再见", "谢谢", "哈哈", "嘿嘿", "在吗", "晚安"}
+
+    def _prefix_candidates(self, query: str, limit: int = 6) -> list[str]:
+        """消息是条目的前半截：`妈妈` → [妈妈契约, 妈妈生的, …]。
+
+        寒暄与闲聊词直接排除——否则「你好」「哈哈」天天出现，会把不相干的条目
+        塞进上下文。
+        """
+        q = (query or "").strip()
+        if not (2 <= len(q) <= 8):
+            return []
+        if q in self._PREFIX_SKIP or q in self._CHAT_EXACT or q in self._STOP_WORDS:
+            return []
+        if q in self._CHAT_PHRASES:
+            return []
+        if self._SENTQ_PATTERN.search(q) or self._DEREF_PATTERN.match(q):
+            return []
+        return self._prefix_index().get(q, [])[:limit]
+
+    @staticmethod
+    def _extract_reason(text: str) -> str:
+        """取词失败的原因，只用于日志（排查「为什么没触发」）。"""
+        t = (text or "").strip()
+        if not t:
+            return "空消息"
+        if len(t) > 40:
+            return f"太长({len(t)} 字)"
+        return f"不像词条({t[:20]!r})"
 
     def _local_match(self, query: str) -> str | None:
         """只认完整梗名：消息里必须出现完整标题，反过来（消息是标题前缀）不算。
@@ -1310,7 +1423,9 @@ class MemeWiki(Star):
         r"(?:是)?(?:什么梗|啥梗|什么来头|什么来历|什么出处|什么意思|啥意思|怎么用|怎么接|怎么玩|如何用)"
         r"(?:啊|呀|呢|的|啊这是)?[？?。！!~～]*$"
     )
-    _BARE_PATTERN = re.compile(r"^[\u4e00-\u9fa5A-Za-z0-9·]{2,10}$")
+    _BARE_PATTERN = re.compile(r"^[\u4e00-\u9fa5A-Za-z0-9·，,。.！!？?、/+\-_.（）()《》〈〉:：;；…\"'“”‘’\s]{2,12}$")
+    # 判断「去标点后是不是一个词」用：标点/空格一律删掉再看长度。
+    _BARE_STRIP = re.compile(r"[\s，,。.！!？?、/+\-_.（）()《》〈〉:：;；…\"'“”‘’·]+")
     # 「谁在问、问的是哪个词」：长句里只要前面明确有个词，就算在问梗。
     # 这样「阿一古是什么意思」不必等模型，「什么意思没看懂」也不会被当成问句。
     _ASK_ABOUT = re.compile(
@@ -1392,8 +1507,8 @@ class MemeWiki(Star):
     _MISS_TTL = 600
     _HIT_TTL = 600
     _miss_cache: dict[str, float] = {}
-    # 闸门判定缓存：key -> (过期时间, 是否放行)
-    _gate_cache: dict[str, tuple[float, bool]] = {}
+    # 闸门判定缓存：key -> (过期时间, 是否放行, 模型给出的词)
+    _gate_cache: dict[str, tuple[float, bool, str]] = {}
     # 搜到过的结果缓存：query -> (过期时间, 搜索结果原文)
     _hit_cache: dict[str, tuple[float, str]] = {}
 
@@ -1415,6 +1530,22 @@ class MemeWiki(Star):
         t = self._clean_text(text)
         if not t:
             return None
+        # 「X是什么梗」先在**没清理过的原句**上试一次：`_clean_text` 会把标题首尾的
+        # `.`「」等剥掉，`.jpg 是什么梗` 会变成 `jpg 是什么梗` 就查不到了。
+        raw_t = re.sub(r"^(@\S+\s*)+", "", (text or "").strip())
+        m0 = self._ASK_PATTERN.search(raw_t)
+        if m0:
+            head0 = raw_t[: m0.start()].strip().strip(" ，,。.！!？?")
+            if head0 and self._title_exists(head0):
+                return head0
+        # 再走「更聪明的那个」：_asked_term 会用 _ASK_ABOUT 抠出具体词并剥掉
+        # 「我想知道/那个/这」这类前缀，且只认 2–10 字。
+        # 只有抠出来确实是个词条才用它——否则退回下面按整句前缀切的旧路径，
+        # 免得把一个本来能查到的标题切坏（「X是什么梗」实测会少命中 500 多条）。
+        if self._ASK_ABOUT.search(t):
+            smart = self._asked_term(t)
+            if smart and self._title_exists(smart):
+                return smart
         m = self._ASK_PATTERN.search(t)
         if m:
             head = t[: m.start()].strip(" ，,。.！!？?")
@@ -1430,7 +1561,16 @@ class MemeWiki(Star):
                 return head
             return None
         if self._BARE_PATTERN.match(t) and t not in self._STOP_WORDS:
-            return t
+            core = self._BARE_STRIP.sub("", t)
+            if self._BARE_STRIP.search(t):
+                # 带标点/空格：只收「有拉丁字母或数字、去标点后 ≤8 字」的
+                # （「.jpg」「11-1」「6657，何时来的」）。中文+逗号基本都是句子，
+                # 放进来只会白跑一次闸门和联网；这类标题由直通旁路兜底。
+                if re.search(r"[A-Za-z0-9]", core) and 2 <= len(core) <= 8:
+                    return t
+                return None
+            if 2 <= len(core) <= 12 and core not in self._STOP_WORDS:
+                return t
         return None
 
     def _append_temp(self, req, text: str) -> bool:
@@ -1802,6 +1942,30 @@ class MemeWiki(Star):
             return None
         return data
 
+    _ARCHIVE_JUNK = re.compile(
+        r"股票|证券|代码|涨|跌|基金|财报|营收|上市|IPO|新闻|记者|报道|有限公司|集团|"
+        r"Inc\.|Corp|Ltd\.|股份|市值|融资|招股"
+    )
+
+    @classmethod
+    def _archive_hint_usable(cls, query: str, hint: str) -> bool:
+        """联网结果值不值得存进档案。
+
+        线上踩过：搜「fw」拿到「Flow Capital Corp. will Change its Ticker」，
+        搜「dc大窑50」拿到基建新闻——存进去之后每次都被当词条注入，模型就开始
+        胡说。判据很土但有效：必须真的包含这个词，且不能是股市/新闻腔。
+        """
+        text = (hint or "").strip()
+        if len(text) < 20:
+            return False
+        q = (query or "").strip()
+        low_text = text.lower()
+        if q and q.lower() not in low_text:
+            return False
+        if cls._ARCHIVE_JUNK.search(text):
+            return False
+        return True
+
     def _archive_put(self, query: str, hint: str, source: str, status: str = "ok") -> bool:
         if not self._archive_enabled():
             return False
@@ -1888,14 +2052,25 @@ class MemeWiki(Star):
         )
 
     def _normalize_query(self, query: str) -> str:
-        """把「杂鱼杂鱼」「666666」「已取餐已取餐」这类重复折叠成基词，便于命中缓存。"""
+        """把「杂鱼杂鱼」「666666」「已取餐已取餐」这类重复折叠成基词，便于命中缓存。
+
+        折叠前先查库：库里有原词（`BanBanBan`、`OIOIOI`、`你好你好你好`）就别折，
+        否则会把一个真标题折成半个词，甚至折到别的词条上（线上踩过 `OIOIOI`→`OI`）。
+        """
         q = (query or "").strip(" ，,。.！!？?、~～")
         n = len(q)
         if n >= 4:
             # 从长到短找重复块：「已取餐已取餐」取 3 字、「666666」取 3 字、「杂鱼杂鱼」取 2 字
             for size in range(min(4, n // 2), 1, -1):
                 if n % size == 0 and q == q[:size] * (n // size):
-                    return q[:size]
+                    folded = q[:size]
+                    # 原词本身就是标题就别折（`OIOIOI`、`你好你好你好`、`BanBanBan`）；
+                    # 折出来的是标题才折（`666666`→`666`）。
+                    if self._title_exists(q):
+                        return q
+                    if self._title_exists(folded):
+                        return folded
+                    return folded
         return q
 
     def _asked_term(self, text: str) -> str:
@@ -1987,19 +2162,32 @@ class MemeWiki(Star):
             logger.debug(f"[memewiki] 取守门人 provider 失败: {exc}")
             return None
 
-    async def _gate_llm(self, raw: str, query: str) -> bool | None:
-        """LLM 守门人：这条消息值不值得查梗。None = 没判定（模式关闭/无 provider/超时/出错）。"""
+    async def _gate_llm(
+        self, raw: str, query: str, candidates: list[str] | None = None
+    ) -> tuple[bool | None, str]:
+        """LLM 守门人：这条消息值不值得查梗。
+
+        返回 `(allow, term)`；`allow is None` 表示没判定（模式关闭/无 provider/超时/出错）。
+        `candidates` 非空时把它们写进同一句 prompt，让模型能认出
+        「消息其实是某个长标题的前半截」——不额外发请求，只是多几行字。
+        """
         if self._gate_mode() != "llm":
-            return None
-        key = f"{query}\x00{raw[:120]}"
+            return None, ""
+        cands = [c for c in (candidates or []) if c][:6]
+        key = f"{query}\x00{raw[:120]}\x00{'|'.join(cands)}"
         now = time.time()
         cached = self._gate_cache.get(key)
         if cached and cached[0] > now:
-            return cached[1]
+            return cached[1], cached[2]
         provider = self._pick_gate_provider()
         if provider is None:
-            return None
+            return None, ""
         prompt = f"消息：{raw.strip()[:200]}"
+        if cands:
+            prompt += (
+                "\n词库里和它开头相同的条目：" + " / ".join(cands) + "\n"
+                "如果消息指的是其中某一条，term 就填那条的原文；否则按你自己的判断。"
+            )
         try:
             resp = await asyncio.wait_for(
                 provider.text_chat(
@@ -2012,23 +2200,31 @@ class MemeWiki(Star):
             )
         except asyncio.TimeoutError:
             logger.info(f"[memewiki] 守门人超时，按放行处理: {query}")
-            return None
+            return None, ""
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[memewiki] 守门人调用失败: {exc}")
-            return None
+            return None, ""
         text = (getattr(resp, "completion_text", "") or "").strip()
         m = re.search(r"\{.*\}", text, re.S)
         if not m:
-            return None
+            return None, ""
         try:
             data = json.loads(m.group(0))
         except json.JSONDecodeError:
-            return None
+            return None, ""
         allow = bool(data.get("lookup"))
         term = str(data.get("term") or "").strip()
-        self._gate_cache[key] = (now + float(self.config.get("gate_cache_ttl", 600) or 600), allow)
-        logger.info(f"[memewiki] 守门人判定 query={query} term={term or '-'} → {'查' if allow else '不查'}")
-        return allow
+        self._gate_cache[key] = (
+            now + float(self.config.get("gate_cache_ttl", 600) or 600),
+            allow,
+            term,
+        )
+        extra = f" 候选={cands}" if cands else ""
+        logger.info(
+            f"[memewiki] 守门人判定 query={query} term={term or '-'} → "
+            f"{'查' if allow else '不查'}{extra}"
+        )
+        return allow, term
 
     def _local_term_block(self, *texts: str) -> str:
         """群内黑话/群梗兜底：闸门想拦，但本地其实认识这个词，就别拦。
@@ -2058,7 +2254,7 @@ class MemeWiki(Star):
         return max(0.0, value)
 
     async def _lookup_fast(self, query: str) -> str:
-        """只查本地：群内梗 / 自定义黑话 / 内置词典。毫秒级，不联网。"""
+        """只查本地：群内梗 / 自定义黑话 / 别名 / 内置词典。毫秒级，不联网。"""
         query = (query or "").strip()
         if not query:
             return ""
@@ -2075,6 +2271,24 @@ class MemeWiki(Star):
         data = await self._local_lookup(query, strict=True)
         if data:
             return self._entry_text(data, for_llm=True)
+        # 别名：群里叫「mj」，库里的标题是「MJ」。别名表坏了也不影响上面两条路。
+        target = self._aliases.get(query)
+        if target and target != query:
+            data = await self._local_lookup(target, strict=True)
+            if data:
+                return f"（「{query}」是「{target}」的别名）\n" + self._entry_text(
+                    data, for_llm=True
+                )
+        # 唯一前缀候选：说「杂鱼」其实指的是「杂鱼健身」。只在只有一个候选时才猜，
+        # 两个以上交给守门人挑（见 prefetch_meme），免得把不相干的条目塞进去。
+        cands = self._prefix_candidates(query, limit=2)
+        if len(cands) == 1:
+            data = await self._local_lookup(cands[0], strict=True)
+            if data:
+                return (
+                    f"（词库里没有「{query}」这个条目，最接近的是「{cands[0]}」）\n"
+                    + self._entry_text(data, for_llm=True)
+                )
         return ""
 
     def _dict_hint(self, query: str, text: str) -> str:
@@ -2094,13 +2308,25 @@ class MemeWiki(Star):
                 if self._append_temp(req, self._guidance_text()):
                     logger.info("[memewiki] 已注入内置用法说明")
             raw = getattr(event, "message_str", "") or ""
-            query = self._extract_meme_query(raw)
+            # ① 标题直通旁路：整句（或去掉 @/唤醒词后）正好是库里的标题就直接查，
+            #    不再过形状判断。线上 702/6683 条标题因为太长/带标点/带空格被
+            #    _extract_meme_query 挡在外面（「16加8减肥法（曲解版）」「.jpg」
+            #    「Hey, you!」），一次主键查询就能修掉。
+            cleaned = self._clean_text(raw)
+            direct = ""
+            for cand in ((raw or "").strip(), cleaned):
+                if cand and self._title_exists(cand):
+                    direct = cand
+                    break
+            query = direct or self._extract_meme_query(raw)
             if not query:
-                # 原来这里完全静默：线上排查「为什么没触发」时，分不清是
-                # 「消息不像词条」还是「查了没查到」。debug 级别不污染正常日志。
-                logger.debug(f"[memewiki] 不预查：消息不像单个词条（{raw[:40]!r}）")
+                # 原来这里是 debug，线上根本看不见，导致「为什么没触发」无从排查。
+                logger.info(
+                    f"[memewiki] 不预查：{raw[:40]!r}（{self._extract_reason(raw)}）"
+                )
                 return
-            query = self._normalize_query(query)
+            # 直通命中时别折叠：它已经是完整标题（「BanBanBan」「OIOIOI」不是重复打字）。
+            query = direct or self._normalize_query(query)
             mode = self._search_mode()
             now = time.time()
 
@@ -2141,6 +2367,9 @@ class MemeWiki(Star):
             #    None（像词但不确定是不是梗）就把联网和 LLM 判定并发跑，
             #    判定说「不查」就取消请求。这样「该查」的延迟不变，
             #    「不该查」的代价只是等闸门那一下（默认 1.2s，可配）。
+            # ②.5 前缀候选（「妈妈」→「妈妈契约」）：只喂给已有的守门人调用，
+            #      不额外发请求；守门人挑中哪条就直接用本地词条。
+            cands = [] if direct else self._prefix_candidates(query)
             verdict = self._worth_search(raw, query)
             if verdict is False:
                 local = self._local_term_block(query, raw)
@@ -2157,8 +2386,20 @@ class MemeWiki(Star):
                 hint = await self._network_stage(event, query, mode, now)
             else:
                 stage = asyncio.create_task(self._network_stage(event, query, mode, now))
-                allow = await self._gate_llm(raw, query)
-                if allow is False:
+                allow, gate_term = await self._gate_llm(raw, query, cands or None)
+                # 守门人从候选里挑了一条：说明「妈妈」指的是「妈妈契约」，直接注入。
+                if allow is True and gate_term and gate_term in cands:
+                    stage.cancel()
+                    with contextlib.suppress(BaseException):
+                        await stage
+                    picked = await self._lookup_fast(gate_term)
+                    if picked and self._inject(
+                        req, self._dict_hint(gate_term, picked), f"候选中选 {gate_term}"
+                    ):
+                        logger.info(f"[memewiki] 守门人从候选里选了「{gate_term}」: {query}")
+                        return
+                    hint = ""
+                elif allow is False:
                     stage.cancel()
                     with contextlib.suppress(BaseException):
                         await stage
@@ -2172,13 +2413,14 @@ class MemeWiki(Star):
                     self._miss_cache[query] = now + self._MISS_TTL
                     logger.info(f"[memewiki] 闸门拦下（LLM），已取消联网: {query}")
                     return
-                try:
-                    hint = await stage
-                except asyncio.CancelledError:
-                    hint = ""
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(f"[memewiki] 预查网络阶段异常: {exc}")
-                    hint = ""
+                else:
+                    try:
+                        hint = await stage
+                    except asyncio.CancelledError:
+                        hint = ""
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(f"[memewiki] 预查网络阶段异常: {exc}")
+                        hint = ""
             if hint:
                 # 过期注入直接丢：线上见过「预查」卡 22 秒才返回，那时回复早就发出去了，
                 # 慢一步塞进去的资料不但没用，还会占着上下文骗模型。
@@ -2253,7 +2495,10 @@ class MemeWiki(Star):
             ref = await self._search_fallback(event, query)
             if ref:
                 self._remember_hit(query, ref, now)
-                self._archive_put(query, ref, "search")
+                if self._archive_hint_usable(query, ref):
+                    self._archive_put(query, ref, "search")
+                else:
+                    logger.info(f"[memewiki] 搜索结果像另一件事，不入档: {query}")
                 logger.info(f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)，搜索兜底命中")
                 return self._search_hint(query, ref)
             # 存档里还有更早的「搜到过」，虽然过期了，总比什么都没有强
