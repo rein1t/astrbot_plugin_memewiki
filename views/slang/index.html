@@ -84,6 +84,12 @@
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
   button.primary:disabled { opacity: .55; cursor: default; }
   button.del { padding: 4px 10px; font-size: 12px; color: var(--danger); border-color: var(--border); }
+  button.del.armed {
+    background: var(--danger);
+    border-color: var(--danger);
+    color: #fff;
+    font-weight: 600;
+  }
   table { width: 100%; border-collapse: collapse; }
   th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
   th { font-size: 12px; color: var(--muted); font-weight: 600; }
@@ -241,6 +247,38 @@
     });
   }
 
+  /* 页面跑在沙箱 iframe 里（sandbox 只有 allow-scripts/allow-forms/allow-downloads，
+     没有 allow-modals），confirm()/alert() 会被浏览器静默忽略并直接返回 false。
+     所以删除改成「点两次」的二次确认，不依赖任何弹窗。 */
+  var armedTimers = new WeakMap();
+
+  function disarmDelete(btn) {
+    var t = armedTimers.get(btn);
+    if (t) clearTimeout(t);
+    armedTimers.delete(btn);
+    delete btn.dataset.armed;
+    btn.classList.remove("armed");
+    if (btn.dataset.label) btn.textContent = btn.dataset.label;
+  }
+
+  /* 返回 true 表示这次点击已经确认并执行了，false 表示刚刚进入「待确认」。 */
+  function confirmInline(btn, onYes) {
+    if (btn.dataset.armed === "1") {
+      // 350ms 内的第二次点击多半是手抖双击，不当作确认
+      if (Date.now() - Number(btn.dataset.armedAt || 0) < 350) return false;
+      disarmDelete(btn);
+      onYes();
+      return true;
+    }
+    if (!btn.dataset.label) btn.dataset.label = btn.textContent;
+    btn.dataset.armed = "1";
+    btn.dataset.armedAt = String(Date.now());
+    btn.textContent = "确认删除";
+    btn.classList.add("armed");
+    armedTimers.set(btn, setTimeout(function () { disarmDelete(btn); }, 4000));
+    return false;
+  }
+
   /* ---------------- 黑话 ---------------- */
 
   function renderTerms(items) {
@@ -255,7 +293,7 @@
         '<td class="name">' + esc(it.name) + '</td>' +
         '<td>' + esc(it.meaning) + '</td>' +
         '<td class="meta" title="' + esc(it.ts) + '">' + esc(who) + '</td>' +
-        '<td><button class="del" data-name="' + esc(it.name) + '">删除</button></td>' +
+        '<td><button class="del" type="button" data-name="' + esc(it.name) + '">删除</button></td>' +
       '</tr>';
     }).join("");
   }
@@ -299,20 +337,23 @@
 
   document.getElementById("reload").addEventListener("click", loadTerms);
 
-  tbody.addEventListener("click", async function (ev) {
+  tbody.addEventListener("click", function (ev) {
     var btn = ev.target.closest("button.del");
     if (!btn) return;
     var name = btn.getAttribute("data-name");
-    if (!confirm("确定删除「" + name + "」？")) return;
-    btn.disabled = true;
-    try {
-      await api("POST", "terms/delete", { name: name });
-      setStatus(statusEl, "已删除「" + name + "」", "ok");
-      await loadTerms();
-    } catch (e) {
-      setStatus(statusEl, "删除失败：" + (e.message || e), "err");
-      btn.disabled = false;
-    }
+    var confirmed = confirmInline(btn, async function () {
+      btn.disabled = true;
+      setStatus(statusEl, "删除中…");
+      try {
+        await api("POST", "terms/delete", { name: name });
+        setStatus(statusEl, "已删除「" + name + "」", "ok");
+        await loadTerms();
+      } catch (e) {
+        setStatus(statusEl, "删除失败：" + (e.message || e), "err");
+        btn.disabled = false;
+      }
+    });
+    if (!confirmed) setStatus(statusEl, "再点一次「确认删除」就删掉「" + name + "」（4 秒内有效）");
   });
 
   /* ---------------- 别名 ---------------- */
@@ -327,7 +368,7 @@
       return '<tr>' +
         '<td class="name">' + esc(it.alias) + '</td>' +
         '<td><span class="arrow">→</span> ' + esc(it.target) + '</td>' +
-        '<td><button class="del" data-alias="' + esc(it.alias) + '">删除</button></td>' +
+        '<td><button class="del" type="button" data-alias="' + esc(it.alias) + '">删除</button></td>' +
       '</tr>';
     }).join("");
   }
@@ -407,20 +448,23 @@
 
   document.getElementById("aliasReload").addEventListener("click", loadAliases);
 
-  aliasBody.addEventListener("click", async function (ev) {
+  aliasBody.addEventListener("click", function (ev) {
     var btn = ev.target.closest("button.del");
     if (!btn) return;
     var alias = btn.getAttribute("data-alias");
-    if (!confirm("确定删除别名「" + alias + "」？")) return;
-    btn.disabled = true;
-    try {
-      await api("POST", "aliases/delete", { alias: alias });
-      setStatus(aliasStatusEl, "已删除「" + alias + "」", "ok");
-      await loadAliases();
-    } catch (e) {
-      setStatus(aliasStatusEl, "删除失败：" + (e.message || e), "err");
-      btn.disabled = false;
-    }
+    var confirmed = confirmInline(btn, async function () {
+      btn.disabled = true;
+      setStatus(aliasStatusEl, "删除中…");
+      try {
+        await api("POST", "aliases/delete", { alias: alias });
+        setStatus(aliasStatusEl, "已删除「" + alias + "」", "ok");
+        await loadAliases();
+      } catch (e) {
+        setStatus(aliasStatusEl, "删除失败：" + (e.message || e), "err");
+        btn.disabled = false;
+      }
+    });
+    if (!confirmed) setStatus(aliasStatusEl, "再点一次「确认删除」就删掉「" + alias + "」（4 秒内有效）");
   });
 
   /* ---------------- 握手 ---------------- */
