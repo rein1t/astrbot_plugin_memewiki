@@ -9,16 +9,19 @@
 
 import asyncio
 import contextlib
+import hashlib
 import html as htmllib
 import json
 import os
 import platform
 import re
 import sqlite3
+import subprocess
 import sys
-import tempfile
 import time
 import urllib.parse
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +45,10 @@ SEARCH_CLIP = 900           # 联网搜索结果注入上限（字符）
 TIMEOUT = 12
 FAST_TIMEOUT = 3.0          # 预查 cnmeme API 的总超时；当前服务常见 0.9–1.3s，留足抖动余量
 UA = "AstrBot-memewiki/1.0"
+
+# `lookup()` 查不到时返回的固定开头。1.7.3 在三处直接写这个中文前缀做「命中了空结果」
+# 的判断（改文案就静默失效），统一提取成常量并由 lookup() 复用。
+MISS_SENTINEL = "词库里没有收录"
 
 # 渲染用字体：按顺序找第一个能用的（Linux Noto → Windows/macOS 常见字体）
 _FONT_CANDIDATES_REG = [
@@ -129,33 +136,100 @@ def _draw_text(draw, xy, text: str, font, fill, bold: bool = False) -> None:
         draw.text(xy, text, font=font, fill=fill)
 
 
-def _replace_with_retry(src, dst, tries: int = 40, delay: float = 0.15) -> None:
+def _fs_path(path) -> str:
+    r"""给 Windows 长路径加 `\\?\` 前缀，POSIX 上原样返回。
+
+    详情缓存的文件名是 slug 的 percent-encoding（中文一字 9 个字符），长 slug 拼出来的
+    绝对路径很容易顶破 MAX_PATH(260)。1.7.3 没有这层处理，这类词条会一直读写失败
+    （Windows 报 WinError 206「文件名或扩展名太长」），而且失败被吞掉，只表现为「查不到」。
+    """
+    text = str(path)
+    if os.name != "nt" or len(text) < 200 or text.startswith("\\\\?\\"):
+        return text
+    full = os.path.abspath(text)
+    if full.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + full[2:]
+    return "\\\\?\\" + full
+
+
+def _replace_with_retry(src, dst, tries: int = 16, delay: float = 0.05) -> None:
     """原子替换，并容忍 Windows 的「文件被占用」。
 
     POSIX 上 `os.replace` 对「目标文件正被读」是安全的；Windows 上同一操作会抛
     `PermissionError: [WinError 32] 另一个程序正在使用此文件`。插件和同步脚本会同时
     碰同一份词库/缓存，所以这里统一重试，避免 Windows 上偶发「换库失败」。
+
+    1.7.3 这里默认 40 次 × 0.15s（最坏 6 秒）且被 8 处 async 方法同步调用，会卡住
+    整个事件循环；1.7.4 把总预算压到 1 秒内（退避 0.05→0.20），调用方一律走线程。
     """
-    src, dst = Path(src), Path(dst)
+    src_s, dst_s = _fs_path(src), _fs_path(dst)
+    dst = Path(dst)
     last: Exception | None = None
     for attempt in range(tries):
         try:
-            src.replace(dst)
+            os.replace(src_s, dst_s)
             return
         except PermissionError as exc:  # Windows 文件占用
             last = exc
-            if attempt == 3:
+            if attempt == 5:
                 logger.warning(f"文件被占用，正在重试替换：{dst}（最多 {tries} 次）")
-            time.sleep(delay)
-    assert last is not None
+            time.sleep(delay * (1 + attempt // 5))
+    if last is None:  # 理论上到不了，但 -O 下 assert 会被剥掉，不能靠它
+        raise OSError(f"替换文件失败：{dst}")
     raise last
+
+
+def _write_text(path, text: str) -> None:
+    """UTF-8（无 BOM）+ LF 原子写文本。
+
+    1.7.3 直接用 `Path.write_text()`：Windows 上换行会变成 CRLF（插件文本约定是 LF），
+    而且中途崩了会留下半截文件。这里统一写同目录 `.tmp`、fsync、再原子替换。
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with open(_fs_path(tmp), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _replace_with_retry(tmp, path)
+    except BaseException:
+        # 替换失败别把半截 .tmp 留在数据目录里（下次同步会把它当成垃圾）。
+        with contextlib.suppress(OSError):
+            os.unlink(_fs_path(tmp))
+        raise
+
+
+def _retry_after(value: str | None, default: float = 3.0) -> float:
+    """解析 Retry-After：秒数或 HTTP-date。
+
+    1.7.3 直接 `float(header)`，服务端回 `Retry-After: Wed, 21 Oct 2015 07:28:00 GMT`
+    这种 HTTP-date 时会抛 ValueError，整个请求被判失败。
+    """
+    if not value:
+        return default
+    text = str(value).strip()
+    try:
+        return max(0.0, float(text))
+    except (TypeError, ValueError):
+        pass
+    try:
+        stamp = parsedate_to_datetime(text)
+        if stamp is None:
+            return default
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return max(0.0, (stamp - datetime.now(timezone.utc)).total_seconds())
+    except Exception:  # noqa: BLE001
+        return default
 
 
 @register(
     "astrbot_plugin_memewiki",
     "local",
     "遇到不懂的网络梗时查本地梗字典与 cnmeme.wiki",
-    "1.7.0",
+    "1.7.4",
 )
 class MemeWiki(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -180,6 +254,15 @@ class MemeWiki(Star):
         self._migrate_legacy_data()
         self._session: aiohttp.ClientSession | None = None
         self._cache: dict[str, tuple[float, str]] = {}
+        # 判定/命中/未命中缓存必须是实例属性：1.7.3 放在类上，所有实例共享且永不清理。
+        # 注意要在 _load_local_index() 之前建好——选库会读 _db_pick_cache。
+        self._miss_cache: dict[str, float] = {}
+        self._gate_cache: dict[str, tuple[float, bool, str]] = {}
+        self._hit_cache: dict[str, tuple[float, str]] = {}
+        # 选库结果缓存：1.7.3 每条消息都重跑两次 COUNT(*)（M3）。
+        self._db_pick_cache: tuple[tuple, str | None] | None = None
+        # 梗卡输出目录：1.7.3 写在系统临时目录，多实例/清理策略都会打架。
+        self._cards_dir = self._data_dir / "cards"
         self._slang = self._load_slang()
         self._titles: dict[str, str] = {}
         self._aliases: dict[str, str] = {}
@@ -191,6 +274,7 @@ class MemeWiki(Star):
         self._aliases_lock = asyncio.Lock()
         self._register_web_apis()
         self._sync_task: asyncio.Task | None = None
+        self._sync_proc: asyncio.subprocess.Process | None = None
         self._last_sync_day: str = ""
 
     # ---------------- WebUI 扩展页面接口 ----------------
@@ -250,8 +334,8 @@ class MemeWiki(Star):
                 "author_name": "WebUI",
                 "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
             }
-            self._save_user_terms()
-        self._invalidate_term_cache(name)
+            await asyncio.to_thread(self._save_user_terms)
+        self._invalidate_term_cache()
         logger.info(f"[memewiki] WebUI {'更新' if existed else '新增'}黑话: {name}")
         return jsonify({"status": "ok", "existed": existed, "count": len(self._user_terms)})
 
@@ -262,8 +346,8 @@ class MemeWiki(Star):
             if name not in self._user_terms:
                 return jsonify({"status": "error", "message": f"没有「{name}」这条黑话"}), 404
             self._user_terms.pop(name, None)
-            self._save_user_terms()
-        self._invalidate_term_cache(name)
+            await asyncio.to_thread(self._save_user_terms)
+        self._invalidate_term_cache()
         logger.info(f"[memewiki] WebUI 删除黑话: {name}")
         return jsonify({"status": "ok", "count": len(self._user_terms)})
 
@@ -297,9 +381,9 @@ class MemeWiki(Star):
         async with self._aliases_lock:
             existed = alias in self._aliases
             self._aliases[alias] = target
-            self._save_aliases()
-        # 别名只影响取词，清掉「未命中」缓存让新别名立刻生效
-        self._invalidate_term_cache(alias)
+            await asyncio.to_thread(self._save_aliases)
+        # 别名只影响取词，清掉缓存让新别名立刻生效
+        self._invalidate_term_cache()
         logger.info(f"[memewiki] WebUI {'更新' if existed else '新增'}别名: {alias} → {target}")
         return jsonify({"status": "ok", "existed": existed, "count": len(self._aliases)})
 
@@ -310,8 +394,8 @@ class MemeWiki(Star):
             if alias not in self._aliases:
                 return jsonify({"status": "error", "message": f"没有「{alias}」这条别名"}), 404
             target = self._aliases.pop(alias, "")
-            self._save_aliases()
-        self._invalidate_term_cache(alias)
+            await asyncio.to_thread(self._save_aliases)
+        self._invalidate_term_cache()
         logger.info(f"[memewiki] WebUI 删除别名: {alias}（原指向 {target}）")
         return jsonify({"status": "ok", "count": len(self._aliases)})
 
@@ -328,6 +412,10 @@ class MemeWiki(Star):
         if not self.config.get("auto_sync_enable", False):
             logger.info("[memewiki] 自动同步已关闭（auto_sync_enable=false）")
             return
+        if self._sync_task is not None and not self._sync_task.done():
+            # 1.7.3 没有这个保护：插件被重复 initialize 时会并行跑两个同步循环。
+            logger.info("[memewiki] 自动同步任务已在运行，跳过重复启动")
+            return
         hour = int(self.config.get("auto_sync_hour", 4)) % 24
         logger.info(f"[memewiki] 自动同步已启用：每天 {hour:02d}:00")
         self._sync_task = asyncio.create_task(self._auto_sync_loop())
@@ -342,21 +430,37 @@ class MemeWiki(Star):
                 logger.warning(f"[memewiki] 自动同步检查异常: {exc}")
             await asyncio.sleep(1500)   # 每 25 分钟检查一次
 
+    def _synced_today(self, hour: int, today: str) -> bool:
+        """词库文件的修改时间能证明今天已经同步过（重启后 _last_sync_day 会丢）。"""
+        try:
+            if not self._db_path.exists():
+                return False
+            stamp = time.localtime(self._db_path.stat().st_mtime)
+        except OSError:
+            return False
+        return time.strftime("%Y-%m-%d", stamp) == today and stamp.tm_hour >= hour
+
     async def _maybe_sync(self):
         if not self.config.get("auto_sync_enable", False):
             return
         hour = int(self.config.get("auto_sync_hour", 4)) % 24
         now = time.localtime()
-        if now.tm_hour != hour:
+        # 1.7.3 要求「正好这一小时」才同步，04:00 之后启动的进程当天永远不补，
+        # 而 25 分钟一次的轮询又几乎必然错过整点。改成「到点之后」。
+        if now.tm_hour < hour:
             return
         today = time.strftime("%Y-%m-%d")
         if self._last_sync_day == today:
+            return
+        if self._synced_today(hour, today):
+            self._last_sync_day = today
+            logger.info(f"[memewiki] 今天（{today}）已同步过词库，跳过")
             return
         if not SYNC_SCRIPT.exists():
             logger.warning(f"[memewiki] 同步脚本不存在: {SYNC_SCRIPT}")
             return
 
-        self._last_sync_day = today
+        self._last_sync_day = today   # 先占位防止 25 分钟轮询重入；失败要回滚
         try:
             detail_limit = int(self.config.get("sync_detail_limit", 1000) or 0)
         except (TypeError, ValueError):
@@ -370,20 +474,67 @@ class MemeWiki(Star):
             # 简体中文 Windows 上，子进程 stdout 走管道时默认 cp936，而下面按
             # UTF-8 解码并用中文关键字挑进度行；不显式指定编码会全是乱码。
             env = dict(os.environ, PYTHONIOENCODING="utf-8")
+            rc, raw = await self._run_sync_process(cmd, env)
+            lines = [ln.strip() for ln in raw.strip().splitlines() if ln.strip()]
+            picks = [ln for ln in lines if ("列表翻页" in ln or "待抓详情" in ln or "写入" in ln)]
+            tail = picks[-3:] or lines[-3:]
+            logger.info(f"[memewiki] 同步结束 rc={rc} 用时 {int(time.time()-started)}s | " + " / ".join(tail))
+            self._reload_db()
+        except Exception as exc:  # noqa: BLE001
+            self._last_sync_day = ""   # 回滚，下一轮 25 分钟后重试
+            logger.warning(f"[memewiki] 同步失败: {exc}")
+
+    async def _run_sync_process(self, cmd: list[str], env: dict) -> tuple[int, str]:
+        """跑同步脚本，返回 (返回码, 合并后的输出文本)。
+
+        优先用异步子进程。但 Windows 上 curl_cffi / hypercorn 之类会在被 import 时把
+        事件循环策略切成 SelectorEventLoop，而 Selector 循环实现不了异步子进程
+        （create_subprocess_exec 直接抛 NotImplementedError）；1.7.3 遇到这种情况整次
+        同步都会失败，所以这里退回「线程 + subprocess.run」。
+        """
+        try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 env=env,
             )
-            out, _ = await proc.communicate()
-            lines = [ln.strip() for ln in (out or b"").decode("utf-8", "ignore").strip().splitlines() if ln.strip()]
-            picks = [ln for ln in lines if ("列表翻页" in ln or "待抓详情" in ln or "写入" in ln)]
-            tail = picks[-3:] or lines[-3:]
-            logger.info(f"[memewiki] 同步结束 rc={proc.returncode} 用时 {int(time.time()-started)}s | " + " / ".join(tail))
-            self._reload_db()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[memewiki] 同步失败: {exc}")
+        except (NotImplementedError, RuntimeError) as exc:
+            logger.info(f"[memewiki] 当前事件循环不支持异步子进程（{exc.__class__.__name__}），改用线程执行")
+            return await asyncio.to_thread(self._run_sync_process_blocking, cmd, env)
+
+        self._sync_proc = proc
+        try:
+            # 1.7.3 没有超时：脚本卡住（网络半死、Windows 换库重试）会一直挂着。
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=900)
+        except asyncio.TimeoutError:
+            proc.kill()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=15)
+            except Exception:  # noqa: BLE001
+                pass
+            raise TimeoutError("同步超过 900 秒，已强制结束")
+        finally:
+            self._sync_proc = None
+        return int(proc.returncode or 0), (out or b"").decode("utf-8", "ignore")
+
+    @staticmethod
+    def _run_sync_process_blocking(cmd: list[str], env: dict) -> tuple[int, str]:
+        """异步子进程不可用时的退路：线程里跑同步 subprocess，输出按 UTF-8 解。"""
+        try:
+            done = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=900,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError("同步超过 900 秒，已强制结束") from exc
+        merged = (done.stdout or "") + (done.stderr or "")
+        return int(done.returncode or 0), merged
 
     # ---------------- 基础设施 ----------------
 
@@ -391,7 +542,8 @@ class MemeWiki(Star):
         """可选的群内词表：放在插件数据目录里（不放插件包），没有就是空字典。"""
         path = self._data_dir / "group_slang.json"
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            # utf-8-sig：用户在 Windows 记事本里改过会带 BOM，utf-8 直接 json.loads 会炸。
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
             if isinstance(data, dict):
                 logger.info(f"[memewiki] 载入本地群梗 {len(data)} 条")
                 return data
@@ -425,8 +577,9 @@ class MemeWiki(Star):
         legacy_terms = PLUGIN_DIR / "user_terms.json"
         if legacy_terms.exists() and not self._terms_path.exists():
             try:
-                self._terms_path.write_text(legacy_terms.read_text(encoding="utf-8"), encoding="utf-8")
-                legacy_terms.rename(legacy_terms.with_name("user_terms.json.migrated"))
+                _write_text(self._terms_path, legacy_terms.read_text(encoding="utf-8-sig"))
+                # rename 在目标已存在时（重复迁移、Windows）会抛异常；replace 覆盖。
+                legacy_terms.replace(legacy_terms.with_name("user_terms.json.migrated"))
                 logger.info(f"[memewiki] 已把黑话迁移到 {self._terms_path}")
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[memewiki] 迁移黑话失败: {exc}")
@@ -449,7 +602,7 @@ class MemeWiki(Star):
 
     def _load_user_terms(self) -> dict[str, dict]:
         try:
-            data = json.loads(self._terms_path.read_text(encoding="utf-8"))
+            data = json.loads(self._terms_path.read_text(encoding="utf-8-sig"))
             if isinstance(data, dict):
                 logger.info(f"[memewiki] 载入自定义黑话 {len(data)} 条（{self._terms_path}）")
                 return {str(k): v for k, v in data.items() if isinstance(v, dict)}
@@ -464,12 +617,10 @@ class MemeWiki(Star):
         try:
             if self._terms_path.exists():
                 backup = self._terms_path.with_name(self._terms_path.name + ".bak")
-                backup.write_text(self._terms_path.read_text(encoding="utf-8"), encoding="utf-8")
+                backup.write_text(self._terms_path.read_text(encoding="utf-8-sig"), encoding="utf-8")
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 备份黑话文件失败: {exc}")
-        tmp = self._terms_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self._user_terms, ensure_ascii=False, indent=2), encoding="utf-8")
-        _replace_with_retry(tmp, self._terms_path)
+        _write_text(self._terms_path, json.dumps(self._user_terms, ensure_ascii=False, indent=2))
 
     def _invalidate_term_cache(self, name: str = "") -> None:
         """黑话增删改后清掉相关缓存。
@@ -551,8 +702,21 @@ class MemeWiki(Star):
         return self._session
 
     async def terminate(self):
-        if self._sync_task:
-            self._sync_task.cancel()
+        task = self._sync_task
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                # 1.7.3 只 cancel 不 await：热载时同步循环还挂在旧实例上继续跑。
+                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5)
+            except Exception:  # noqa: BLE001
+                pass
+        proc = self._sync_proc
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            except Exception:  # noqa: BLE001
+                pass
         # 词库连接不缓存（见 _db），这里没有需要收尾的句柄
         if self._session and not self._session.closed:
             await self._session.close()
@@ -574,7 +738,7 @@ class MemeWiki(Star):
         s = re.sub(r"<h2[^>]*>", "\n## ", raw or "", flags=re.I)
         s = re.sub(r"<li[^>]*>", "\n- ", s, flags=re.I)
         s = re.sub(r"</p>|<br\s*/?>", "\n", s, flags=re.I)
-        s = re.sub(r"<[^>]+>", "", s)
+        s = re.sub(r"</?[A-Za-z][^<>]*>|<!--.*?-->", "", s, flags=re.S)
         s = htmllib.unescape(s)
         s = re.sub(r"[ \t]+", " ", s)
         s = re.sub(r"\n{3,}", "\n\n", s)
@@ -588,10 +752,14 @@ class MemeWiki(Star):
             return None
         if q in self._slang:
             return self._slang[q]
+        # 1.7.3 按字典序首个命中就返回：同一句里能命中多个词时结果不稳定。
+        # 改成取最长命中，和 _find_user_term 的规则一致。
+        best: tuple[str, str] | None = None
         for term, meaning in self._slang.items():
-            if term and (term in q or q in term) and len(term) >= 2:
-                return meaning
-        return None
+            if term and len(term) >= 2 and (term in q or q in term):
+                if best is None or len(term) > len(best[0]):
+                    best = (term, meaning)
+        return best[1] if best else None
 
     # ---------------- 在线词库 ----------------
 
@@ -603,8 +771,8 @@ class MemeWiki(Star):
                     if resp.status == 200:
                         return await resp.json(content_type=None)
                     if resp.status == 429:
-                        wait = float(resp.headers.get("Retry-After") or 3)
-                        await __import__("asyncio").sleep(min(wait, 5))
+                        wait = _retry_after(resp.headers.get("Retry-After"), 3.0)
+                        await asyncio.sleep(min(wait, 5))
                         continue
                     if resp.status == 404:
                         return None
@@ -613,7 +781,7 @@ class MemeWiki(Star):
             except Exception as exc:
                 logger.warning(f"[memewiki] 请求失败({type(exc).__name__}): {exc}")
                 if attempt == 0:
-                    await __import__("asyncio").sleep(1)
+                    await asyncio.sleep(1)
         return None
 
     # ---------------- 本地全量词库（SQLite，随插件分发） ----------------
@@ -639,8 +807,12 @@ class MemeWiki(Star):
         """
         try:
             return path.as_uri() + "?mode=ro"
-        except ValueError:  # 相对路径等极端情况，退回老写法
-            return f"file:{path}?mode=ro"
+        except ValueError:  # 相对路径等极端情况：先绝对化再编码
+            try:
+                return Path(os.path.abspath(str(path))).as_uri() + "?mode=ro"
+            except Exception:  # noqa: BLE001
+                quoted = urllib.parse.quote(Path(path).as_posix(), safe="/:")
+                return f"file:{quoted}?mode=ro"
 
     @staticmethod
     def _db_count(path: Path) -> int:
@@ -657,8 +829,32 @@ class MemeWiki(Star):
         except Exception:
             return -1
 
+    def _db_signature(self) -> tuple:
+        """两个候选库的 (路径, mtime_ns, size)，用来判断选库缓存是否还有效。"""
+        sig = []
+        for path in (self._db_path, self._bundled_db_path):
+            try:
+                st = path.stat()
+                sig.append((str(path), st.st_mtime_ns, st.st_size))
+            except OSError:
+                sig.append((str(path), None, None))
+        return tuple(sig)
+
     def _readable_db_path(self):
-        """选择条目更多的完整词库，避免失败/截断同步覆盖随包快照。"""
+        """选择条目更多的完整词库，避免失败/截断同步覆盖随包快照。
+
+        结果按「文件签名」缓存：1.7.3 每条消息都要对两个库各跑一次 COUNT(*)
+        （单条消息里 _title_exists/_local_match/_prefix_index 会调十几次）。
+        """
+        sig = self._db_signature()
+        cached = self._db_pick_cache
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+        chosen = self._pick_readable_db_path()
+        self._db_pick_cache = (sig, chosen)
+        return chosen
+
+    def _pick_readable_db_path(self):
         candidates = [
             path for path in (self._db_path, self._bundled_db_path) if path.exists()
         ]
@@ -673,7 +869,7 @@ class MemeWiki(Star):
             return None
         counted = [(self._db_count(path), path) for path in candidates]
         best_count, best_path = max(counted, key=lambda item: item[0])
-        if best_count < 0:
+        if best_count <= 0:   # 0 条的空库同样不可用（1.7.3 只判了 < 0）
             detail = "；".join(
                 f"{path} -> {'损坏/无 memes 表' if count < 0 else count}"
                 for count, path in counted
@@ -745,7 +941,7 @@ class MemeWiki(Star):
                     conn.close()
             return
         try:
-            data = json.loads(self._index_path.read_text(encoding="utf-8"))
+            data = json.loads(self._index_path.read_text(encoding="utf-8-sig"))
             self._titles = data.get("titles") or {}
             logger.info(f"[memewiki] 本地索引 {len(self._titles)} 条（生成于 {data.get('built_at', '?')}）")
         except FileNotFoundError:
@@ -763,7 +959,7 @@ class MemeWiki(Star):
         「这个词其实是哪个词条」。文件不存在就当没有，别名是可选功能。
         """
         try:
-            data = json.loads(self._aliases_path.read_text(encoding="utf-8"))
+            data = json.loads(self._aliases_path.read_text(encoding="utf-8-sig"))
         except FileNotFoundError:
             return {}
         except Exception as exc:  # noqa: BLE001
@@ -788,15 +984,13 @@ class MemeWiki(Star):
         try:
             if self._aliases_path.exists():
                 backup = self._aliases_path.with_name(self._aliases_path.name + ".bak")
-                backup.write_text(self._aliases_path.read_text(encoding="utf-8"), encoding="utf-8")
+                backup.write_text(self._aliases_path.read_text(encoding="utf-8-sig"), encoding="utf-8")
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 备份别名表失败: {exc}")
-        tmp = self._aliases_path.with_suffix(".tmp")
-        tmp.write_text(
+        _write_text(
+            self._aliases_path,
             json.dumps(self._aliases, ensure_ascii=False, indent=2, sort_keys=True),
-            encoding="utf-8",
         )
-        _replace_with_retry(tmp, self._aliases_path)
 
     def _title_exists(self, query: str) -> bool:
         """这个词是不是库里的标题 —— 一次主键查询，微秒级。"""
@@ -864,7 +1058,8 @@ class MemeWiki(Star):
                 titles = list(self._titles)
         except sqlite3.Error as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 构建前缀索引失败: {exc}")
-            titles = []
+            # 1.7.3 这里把空索引写进缓存，读库偶发失败一次就会「永久查不到前缀词」。
+            return {}
         titles.sort(key=len)
         for title in titles:
             for size in range(2, min(8, len(title) - 1) + 1):
@@ -960,26 +1155,34 @@ class MemeWiki(Star):
         return self._detail_dir / (urllib.parse.quote(slug, safe="") + ".json")
 
     def _local_detail(self, slug: str) -> dict | None:
-        path = self._detail_file(slug)
-        if not path.exists():
-            return None
+        # 1.7.3 先 path.exists() 再 read_text：长路径在 Windows 上 exists() 直接返回
+        # False，于是永远读不到。这里直接 open（带长路径前缀），失败就当没有。
         try:
-            return json.loads(path.read_text(encoding="utf-8")).get("item")
-        except Exception:
+            with open(_fs_path(self._detail_file(slug)), encoding="utf-8-sig") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
             return None
+        if not isinstance(data, dict):
+            return None
+        item = data.get("item")
+        # 详情文件里 item 不是对象（手改坏了）时按「没有详情」处理，别把半个类型传下去
+        return item if isinstance(item, dict) else None
 
     async def _detail_cached(self, slug: str) -> dict | None:
         """先读磁盘；没有再走 API 并落盘。"""
-        item = self._local_detail(slug)
+        item = await asyncio.to_thread(self._local_detail, slug)
         if item:
             return item
         detail = await self._api_get(API_BASE + "/" + urllib.parse.quote(slug, safe=""))
         item = (detail or {}).get("item")
         if item:
             try:
-                self._detail_dir.mkdir(parents=True, exist_ok=True)
-                self._detail_file(slug).write_text(
-                    json.dumps(detail, ensure_ascii=False), encoding="utf-8")
+                # 落盘含 fsync + 失败重试（Windows 上可能短暂 sleep），别卡在事件循环里。
+                await asyncio.to_thread(
+                    _write_text,
+                    self._detail_file(slug),
+                    json.dumps(detail, ensure_ascii=False),
+                )
             except Exception as exc:
                 logger.warning(f"[memewiki] 写详情缓存失败: {exc}")
         return item
@@ -999,18 +1202,32 @@ class MemeWiki(Star):
 
     @staticmethod
     def _json_pairs(raw: str) -> list[tuple[str, str]]:
-        """从搜索 JSON（可能已被截断）里抠出 (title, snippet) 对。"""
-        def grab(field: str) -> list[str]:
-            out = []
-            for m in re.finditer(rf'"{field}"\s*:\s*("(?:[^"\\]|\\.)*")', raw):
-                try:
-                    out.append(json.loads(m.group(1)))
-                except (ValueError, TypeError):
-                    out.append(m.group(1).strip('"'))
-            return out
+        """从搜索 JSON（可能已被截断）里抠出 (title, snippet) 对。
 
-        titles, snippets = grab("title"), grab("snippet")
-        return list(zip(titles, snippets + [""] * (len(titles) - len(snippets))))
+        1.7.3 用两个独立正则分别抓 title / snippet 再 zip：只要有一条结果缺字段
+        （或 snippet 先于 title 出现），后面所有配对都会错位，变成「标题 A —— 摘要 B」。
+        这里按出现顺序配对，snippet 只跟紧邻的上一个 title 走。
+        """
+        def unquote(lit: str) -> str:
+            try:
+                return json.loads(lit)
+            except (ValueError, TypeError):
+                return lit.strip('"')
+
+        keys = list(re.finditer(r'"(title|snippet)"\s*:\s*("(?:[^"\\]|\\.)*")', raw))
+        pairs: list[tuple[str, str]] = []
+        i = 0
+        while i < len(keys):
+            match = keys[i]
+            if match.group(1) == "title":
+                title = unquote(match.group(2))
+                snippet = ""
+                if i + 1 < len(keys) and keys[i + 1].group(1) == "snippet":
+                    snippet = unquote(keys[i + 1].group(2))
+                    i += 1
+                pairs.append((title, snippet))
+            i += 1
+        return pairs
 
     @staticmethod
     def _humanize_search(text: str, limit: int = SEARCH_CLIP) -> str:
@@ -1044,15 +1261,16 @@ class MemeWiki(Star):
         elif parsed is None:
             pairs = MemeWiki._json_pairs(raw)[:5]
 
-        lines: list[str] = []
-        for i, (title, snippet) in enumerate(pairs, 1):
+        rows: list[str] = []
+        for title, snippet in pairs[:5]:
             t, s = MemeWiki._one_line(title), MemeWiki._one_line(snippet)
             if not t and not s:
                 continue
-            lines.append(f"{i}. {t} —— {s}" if t and s else f"{i}. {t or s}")
-        if not lines:
+            rows.append(f"{t} —— {s}" if t and s else (t or s))
+        if not rows:
             return MemeWiki._clip(raw, limit)
-        return MemeWiki._clip("\n".join(lines), limit)
+        # 先聚合再编号：1.7.3 在空行处 continue，编号会跳号（1. 3. 4.）
+        return MemeWiki._clip("\n".join(f"{i}. {row}" for i, row in enumerate(rows, 1)), limit)
 
     def _entry_data(self, item: dict, q: str, note: str = "",
                     extra_titles: list[str] | None = None) -> dict[str, Any]:
@@ -1063,15 +1281,22 @@ class MemeWiki(Star):
         other = sections.get("other") or ""
         if not usage and not origin:
             other = body
+        raw_tags = item.get("tags")
+        if isinstance(raw_tags, str):
+            # 1.7.3 直接把字符串当序列迭代，[str(t) for t in "a、b"] 会把标签拆成单字。
+            raw_tags = re.split(r"[、,，;；|/]", raw_tags)
+        elif not isinstance(raw_tags, (list, tuple, set)):
+            raw_tags = []
+        tags = [str(t).strip() for t in raw_tags if str(t).strip()]
         return {
             "title": item.get("title") or q,
-            "tags": [str(t) for t in (item.get("tags") or [])],
+            "tags": tags,
             "usage": usage.strip(),
             "origin": origin.strip(),
             "other": other.strip(),
             "note": (note or "").strip(),
             "extra": extra_titles or [],
-            "slug": item.get("slug", ""),
+            "slug": str(item.get("slug") or ""),
         }
 
     def _entry_text(self, data: dict, for_llm: bool = True) -> str:
@@ -1134,7 +1359,10 @@ class MemeWiki(Star):
         elif not exact:
             note = f"（没有同名条目，这条标题是「{picked.get('title')}」）\n"
 
-        item = await self._detail_cached(picked["slug"]) or picked
+        # 1.7.3 直接 picked["slug"]：API 返回里没有 slug 的条目会 KeyError，
+        # 整条查询掉进「词库暂时查不了」的兜底，明明有 title/tags 可用。
+        slug = str(picked.get("slug") or "")
+        item = (await self._detail_cached(slug) if slug else None) or picked
         extra = None
         if not exact:
             others = [it.get("title") for it in items if it.get("slug") != picked.get("slug")]
@@ -1244,7 +1472,7 @@ class MemeWiki(Star):
             self._cache_put(query, text)
             return text
 
-        return f"词库里没有收录「{query}」。这可能是刚出现的新梗、群内自造词，或者拼写不对。"
+        return f"{MISS_SENTINEL}「{query}」。这可能是刚出现的新梗、群内自造词，或者拼写不对。"
 
     @llm_tool(name="search_meme_wiki")
     async def search_meme_wiki(self, event: AstrMessageEvent, query: str) -> str:
@@ -1289,8 +1517,10 @@ class MemeWiki(Star):
         mode = str(self.config.get("reply_mode") or "image").strip().lower()
         if mode.startswith("image") or mode.startswith("图片"):
             try:
-                path = self._render_card(data)
-                yield event.image_result(str(path))
+                # 渲染是纯 CPU 活儿（Pillow 画 1000+ 像素高），同步跑会卡住整个事件循环。
+                path = await asyncio.to_thread(self._render_card, data)
+                # 用 posix 形式：Windows 的反斜杠路径在部分适配器里会被当成 URL 解析。
+                yield event.image_result(Path(path).resolve().as_posix())
                 return
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[memewiki] 图片渲染失败，退回文字: {exc}")
@@ -1333,11 +1563,16 @@ class MemeWiki(Star):
                 return
             name = re.sub(r"^删除?\s*", "", raw).strip()
             async with self._terms_lock:
-                if name not in self._user_terms:
-                    yield event.plain_result(f"没有「{name}」这条黑话。")
-                    return
-                self._user_terms.pop(name, None)
-                self._save_user_terms()
+                existed = name in self._user_terms
+                if existed:
+                    self._user_terms.pop(name, None)
+                    await asyncio.to_thread(self._save_user_terms)
+            if not existed:
+                # yield 不能在锁里：生成器在 yield 处挂起，锁会一直被占着。
+                yield event.plain_result(f"没有「{name}」这条黑话。")
+                return
+            # 1.7.3 删完不清缓存：删掉的词在 6 小时缓存里还能查到。
+            self._invalidate_term_cache()
             yield event.plain_result(f"已删除「{name}」。")
             return
 
@@ -1363,8 +1598,8 @@ class MemeWiki(Star):
                 "author_name": nick,
                 "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
             }
-            self._save_user_terms()
-        self._invalidate_term_cache(name)
+            await asyncio.to_thread(self._save_user_terms)
+        self._invalidate_term_cache()
 
         logger.info(f"[memewiki] {'更新' if existed else '新增'}黑话: {name} = {meaning[:40]} by {uid}({nick})")
         yield event.plain_result(
@@ -1407,12 +1642,14 @@ class MemeWiki(Star):
                 return
             alias = re.sub(r"^删除?\s*", "", raw).strip()
             async with self._aliases_lock:
-                if alias not in self._aliases:
-                    yield event.plain_result(f"没有「{alias}」这条别名。")
-                    return
-                target = self._aliases.pop(alias, "")
-                self._save_aliases()
-            self._invalidate_term_cache(alias)
+                existed = alias in self._aliases
+                target = self._aliases.pop(alias, "") if existed else ""
+                if existed:
+                    await asyncio.to_thread(self._save_aliases)
+            if not existed:
+                yield event.plain_result(f"没有「{alias}」这条别名。")
+                return
+            self._invalidate_term_cache()
             logger.info(f"[memewiki] 删除别名: {alias}（原指向 {target}）")
             yield event.plain_result(f"已删除别名「{alias}」（原来指向「{target}」）。")
             return
@@ -1443,8 +1680,8 @@ class MemeWiki(Star):
         async with self._aliases_lock:
             existed = alias in self._aliases
             self._aliases[alias] = target
-            self._save_aliases()
-        self._invalidate_term_cache(alias)
+            await asyncio.to_thread(self._save_aliases)
+        self._invalidate_term_cache()
         logger.info(f"[memewiki] {'更新' if existed else '新增'}别名: {alias} → {target} by {uid}({nick})")
         yield event.plain_result(
             f"已{'更新' if existed else '记下'}别名「{alias}」→「{target}」\n"
@@ -1461,16 +1698,16 @@ class MemeWiki(Star):
             if not event.is_admin():
                 yield event.plain_result("清空档案只有管理员能用。")
                 return
-            removed = self._archive_clear()
+            removed = await asyncio.to_thread(self._archive_clear)
             if removed < 0:
                 yield event.plain_result("清空失败，看日志吧。")
                 return
             yield event.plain_result(f"已清空 {removed} 条检索存档。")
             return
 
-        stats = self._archive_stats()
+        stats = await asyncio.to_thread(self._archive_stats)
         if raw:
-            entry = self._archive_get(raw, None)
+            entry = await asyncio.to_thread(self._archive_get, raw, None)
             if not entry:
                 yield event.plain_result(f"档案里没有「{raw}」。")
                 return
@@ -1535,6 +1772,10 @@ class MemeWiki(Star):
                     out.append(cur)
             return out
 
+        def line_h(font) -> int:
+            # 位图字体（ImageFont.load_default()）没有 .size 属性，1.7.3 直接读会 AttributeError。
+            return int(getattr(font, "size", 16) * 1.5)
+
         blocks: list[tuple] = []   # (kind, lines, font, color, gap)
         blocks.append(("title", wrap(data["title"], font_title, inner), font_title, (17, 24, 39), 0))
         if data["tags"]:
@@ -1556,15 +1797,17 @@ class MemeWiki(Star):
             blocks.append(("meta", wrap("相关：" + "、".join(data["extra"]), font_meta, inner),
                            font_meta, (107, 114, 128), 14))
 
-        footer = data.get("custom") or f"cnmeme.wiki/词条/{data['slug']}"
+        footer = data.get("custom") or f"cnmeme.wiki/词条/{data.get('slug', '')}"
         heights = []
         total = PAD
         for kind, lines, font, color, gap in blocks:
-            lh = int(font.size * 1.5)
-            h = gap + lh * len(lines)
+            h = gap + line_h(font) * len(lines)
+            if kind == "title":
+                # 标题下面那条分割线占 12px，1.7.3 没算进总高，长标题会把页脚挤掉。
+                h += 12
             heights.append(h)
             total += h
-        total += 22 + int(font_small.size * 1.5) + PAD
+        total += 22 + line_h(font_small) + PAD
 
         img = Image.new("RGB", (W, total), (255, 255, 255))
         draw = ImageDraw.Draw(img)
@@ -1573,7 +1816,7 @@ class MemeWiki(Star):
         y = PAD
         for (kind, lines, font, color, gap), h in zip(blocks, heights):
             y += gap
-            lh = int(font.size * 1.5)
+            lh = line_h(font)
             for line in lines:
                 _draw_text(draw, (PAD, y), line, font, color, bold=(kind in ("title", "sec")))
                 y += lh
@@ -1584,15 +1827,19 @@ class MemeWiki(Star):
         draw.line([(PAD, total - PAD - 26), (W - PAD, total - PAD - 26)], fill=(229, 231, 235), width=2)
         _draw_text(draw, (PAD, total - PAD - 20), footer, font=font_small, fill=(156, 163, 175))
 
-        out_dir = Path(tempfile.gettempdir()) / "memewiki_cards"
+        # 1.7.3 把卡片写进系统临时目录（Linux 是 /tmp，Windows 是用户 Temp）：
+        # 一来 Temp 可能被系统清掉导致发图失败，二来容器里 /tmp 常常不可写。
+        # 统一放到插件自己的 data 目录下，随数据一起管理。
+        out_dir = self._cards_dir
         out_dir.mkdir(parents=True, exist_ok=True)
-        path = out_dir / f"meme_{int(time.time() * 1000)}.png"
+        path = out_dir / f"meme_{time.time_ns()}.png"
         img.save(path)
 
-        # 只保留最近 30 张
+        # 只保留最近 30 张（跳过刚生成的这张，1.7.3 按毫秒命名还会撞名）
         try:
-            olds = sorted(out_dir.glob("meme_*.png"))
-            for p in olds[:-30]:
+            olds = [p for p in out_dir.glob("meme_*.png") if p != path]
+            olds.sort(key=lambda p: p.name)
+            for p in olds[:-29]:
                 p.unlink(missing_ok=True)
         except Exception:
             pass
@@ -1687,24 +1934,47 @@ class MemeWiki(Star):
     )
     _MISS_TTL = 600
     _HIT_TTL = 600
-    _miss_cache: dict[str, float] = {}
-    # 闸门判定缓存：key -> (过期时间, 是否放行, 模型给出的词)
-    _gate_cache: dict[str, tuple[float, bool, str]] = {}
-    # 搜到过的结果缓存：query -> (过期时间, 搜索结果原文)
-    _hit_cache: dict[str, tuple[float, str]] = {}
+    # 注意：_miss_cache / _gate_cache / _hit_cache 现在都是 __init__ 里的实例属性。
+    # 1.7.3 把它们写成类属性，全进程共用一个 dict，既没有上限也从不清理。
 
     # 首尾这些字符一律不算词的一部分。过去只在“剥掉唤醒词”那条分支里 strip，
     # 导致「飞八分钱。」能触发、「奶鱼 飞八分钱」也能触发，而「飞八分钱。」不带唤醒词
     # 时 `_BARE_PATTERN` 直接被句号挡掉——同一个词能不能查全看有没有喊名字，纯属漏洞。
     _EDGE_CHARS = " \t\r\n，,。.！!？?:：；;、~～…\"'“”‘’「」『』（）()[]【】{}<>《》"
 
-    def _clean_text(self, text: str) -> str:
+    # 开头的 @提及：1.7.3 用 `^(@\S+\s*)+`，\S+ 是贪婪的，「@小明什么梗」这种没有空格的
+    # 写法会把整句都当成昵称吃掉（结果什么都不查）。只认「@ + 名字 + 空白/结尾」。
+    _AT_MENTION = re.compile(r"^@[^\s@]{1,24}(?:\s+|$)")
+
+    def _strip_mentions(self, text: str) -> str:
         t = (text or "").strip()
-        t = re.sub(r"^(@\S+\s*)+", "", t)          # 去掉开头的 @某人
-        for w in self._WAKE_WORDS:                  # 去掉唤醒词
-            if t.startswith(w):
-                t = t[len(w):]
+        for _ in range(5):
+            m = self._AT_MENTION.match(t)
+            if not m:
                 break
+            t = t[m.end():].strip()
+        while t.startswith("@") and (len(t) == 1 or t[1].isspace()):
+            t = t[1:].lstrip()
+        return t
+
+    def _clean_text(self, text: str) -> str:
+        t = self._strip_mentions(text)
+        for w in self._WAKE_WORDS:                  # 去掉唤醒词
+            if not t.startswith(w):
+                continue
+            rest = t[len(w):]
+            if not rest:
+                t = rest
+                break
+            # 英文唤醒词不能咬掉别的英文单词的前缀：1.7.3 会把 "dssq" 削成 "sq"。
+            if w[-1].isascii() and w[-1].isalnum():
+                nxt = rest[0]
+                # 后面紧跟英文字母/数字/下划线 ⇒ 这是另一个单词的前缀（dssq ≠ ds+sq），
+                # 不算唤醒词；紧跟中文（「ds什么梗」）、标点、空白都算真的喊了名字。
+                if nxt.isascii() and (nxt.isalnum() or nxt in "_-"):
+                    continue
+            t = rest
+            break
         return t.strip(self._EDGE_CHARS)
 
     def _extract_meme_query(self, text: str) -> str | None:
@@ -1713,7 +1983,7 @@ class MemeWiki(Star):
             return None
         # 「X是什么梗」先在**没清理过的原句**上试一次：`_clean_text` 会把标题首尾的
         # `.`「」等剥掉，`.jpg 是什么梗` 会变成 `jpg 是什么梗` 就查不到了。
-        raw_t = re.sub(r"^(@\S+\s*)+", "", (text or "").strip())
+        raw_t = self._strip_mentions(text)
         m0 = self._ASK_PATTERN.search(raw_t)
         if m0:
             head0 = raw_t[: m0.start()].strip().strip(" ，,。.！!？?")
@@ -1896,16 +2166,23 @@ class MemeWiki(Star):
     def _load_state(self) -> None:
         try:
             if self._state_path.exists():
-                self._state = json.loads(self._state_path.read_text(encoding="utf-8"))
+                # 配置文件可能是 Windows 记事本存出来的 UTF-8 BOM 版本。
+                raw = json.loads(self._state_path.read_text(encoding="utf-8-sig"))
+                # 1.7.3 直接 self._state = json.loads(...)：文件里是 [] / "x" / 数字时
+                # 后面所有 self._state.get(...) 都会 AttributeError，整个插件跟着挂。
+                if isinstance(raw, dict):
+                    self._state = raw
+                else:
+                    logger.warning("[memewiki] 开关状态文件不是 JSON 对象，已忽略并重建")
+                    self._state = {}
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 读取开关状态失败: {exc}")
             self._state = {}
 
     def _save_state(self) -> None:
         try:
-            self._state_path.write_text(
-                json.dumps(self._state, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
+            # 1.7.3 直接 write_text：写到一半断电/被杀会留下半截 JSON，下次启动全丢。
+            _write_text(self._state_path, json.dumps(self._state, ensure_ascii=False, indent=2))
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 保存开关状态失败: {exc}")
 
@@ -1948,22 +2225,28 @@ class MemeWiki(Star):
         """注入「让模型自己搜」的提示。"""
         return mode in ("auto", "model")
 
-    def _set_search_mode(self, mode: str) -> None:
+    async def _set_search_mode(self, mode: str) -> None:
         self._state["search_mode"] = mode
         self._state.pop("search_enabled", None)
-        self._save_state()
+        # 落盘要 fsync，别在事件循环里同步做。
+        await asyncio.to_thread(self._save_state)
 
     @filter.command("网搜")
     async def cmd_web_search(self, event: AstrMessageEvent):
         """联网模式：/网搜 on|off|model|状态"""
-        parts = (getattr(event, "message_str", "") or "").strip().split()
-        arg = parts[1].lower() if len(parts) > 1 else "状态"
+        # 1.7.3 直接 split()[1]：消息是「@小鲸鱼 网搜 off」时 parts[1] 是「网搜」本身，
+        # 于是永远只会回「当前模式」，参数永远不生效。先剥 @提及 / 唤醒词 / 命令词。
+        raw = self._clean_text(getattr(event, "message_str", "") or "")
+        parts = raw.split()
+        if parts and parts[0].lstrip("/").startswith("网搜"):
+            parts = parts[1:]
+        arg = parts[0].lower() if parts else "状态"
         try:
             max_chars = int(self.config.get("search_max_chars", 10) or 10)
         except (TypeError, ValueError):
             max_chars = 10
         if arg in ("auto", "on", "开", "开启", "1", "自动"):
-            self._set_search_mode("auto")
+            await self._set_search_mode("auto")
             logger.info("[memewiki] 联网模式 → auto")
             ready, reason = self._astrbot_search_ready()
             if ready:
@@ -1979,7 +2262,7 @@ class MemeWiki(Star):
                     "要插件代搜：AstrBot 控制台 → 配置 → 网页搜索：开启 + 选服务商 + 填 API Key。"
                 )
         elif arg in ("plugin", "插件", "代搜"):
-            self._set_search_mode("plugin")
+            await self._set_search_mode("plugin")
             logger.info("[memewiki] 联网模式 → plugin")
             ready, reason = self._astrbot_search_ready()
             if ready:
@@ -1993,14 +2276,14 @@ class MemeWiki(Star):
                     f"原因：{reason}"
                 )
         elif arg in ("model", "模型", "hint"):
-            self._set_search_mode("model")
+            await self._set_search_mode("model")
             logger.info("[memewiki] 联网模式 → model")
             yield event.plain_result(
                 "联网模式：让模型自己搜\n"
                 "插件不代搜，只在查不到时提示模型用它自己的搜索工具；模型没配搜索就等于不联网。"
             )
         elif arg in ("off", "关", "关闭", "0"):
-            self._set_search_mode("off")
+            await self._set_search_mode("off")
             logger.info("[memewiki] 联网模式 → off")
             yield event.plain_result("联网模式：关闭。词库查不到就只说不知道，不联网。")
         else:
@@ -2040,11 +2323,44 @@ class MemeWiki(Star):
 
     def _remember_hit(self, query: str, ref: str, now: float) -> None:
         """记住这次的搜索结果：10 分钟内同一个词直接复用，不再联网。"""
+        self._hit_cache[query] = (now + self._HIT_TTL, ref)
+        # 1.7.3 只在 len>400 时「清已经过期的」，可缓存里的都还没过期——
+        # 结果就是永远清不掉，上限形同虚设。这里补一步按过期时间硬淘汰。
         if len(self._hit_cache) > 400:
             for k, (exp, _) in list(self._hit_cache.items()):
                 if exp <= now:
                     self._hit_cache.pop(k, None)
-        self._hit_cache[query] = (now + self._HIT_TTL, ref)
+        if len(self._hit_cache) > 400:
+            ordered = sorted(self._hit_cache.items(), key=lambda kv: kv[1][0])
+            self._hit_cache = dict(ordered[-300:])
+
+    def _cache_sweep(self, now: float) -> None:
+        """三张内存缓存的统一清理：先删过期项，仍然超上限就按过期时间淘汰。
+
+        1.7.3 这三张表都没有淘汰机制（`_remember_hit` 里那个 400 上限也只是
+        「有过期项才清」），一个活跃群里各种稀奇古怪的词刷上几天就会一直涨。
+        """
+        if len(self._miss_cache) > 500:
+            for k, exp in list(self._miss_cache.items()):
+                if exp <= now:
+                    self._miss_cache.pop(k, None)
+            if len(self._miss_cache) > 500:
+                ordered = sorted(self._miss_cache.items(), key=lambda kv: kv[1])
+                self._miss_cache = dict(ordered[-400:])
+        if len(self._gate_cache) > 500:
+            for k, val in list(self._gate_cache.items()):
+                if val[0] <= now:
+                    self._gate_cache.pop(k, None)
+            if len(self._gate_cache) > 500:
+                ordered = sorted(self._gate_cache.items(), key=lambda kv: kv[1][0])
+                self._gate_cache = dict(ordered[-400:])
+        if len(self._hit_cache) > 400:
+            for k, (exp, _) in list(self._hit_cache.items()):
+                if exp <= now:
+                    self._hit_cache.pop(k, None)
+            if len(self._hit_cache) > 400:
+                ordered = sorted(self._hit_cache.items(), key=lambda kv: kv[1][0])
+                self._hit_cache = dict(ordered[-300:])
 
     # ---------------- 联网结果留档（search_archive.db） ----------------
     #
@@ -2097,7 +2413,10 @@ class MemeWiki(Star):
         if not key:
             return None
         try:
-            with self._archive_conn() as conn:
+            # 1.7.3 是 `with self._archive_conn() as conn:`：sqlite3 的连接上下文
+            # 只管 commit/rollback，**不会 close**，于是每次 /梗档案 查询都泄漏一个
+            # 连接（Windows 上还会把 db 文件锁住）。外层 closing 负责关。
+            with contextlib.closing(self._archive_conn()) as conn, conn:
                 row = conn.execute(
                     "SELECT term, hint, source, status, created_at, updated_at, hits"
                     " FROM archive WHERE term = ?",
@@ -2156,7 +2475,10 @@ class MemeWiki(Star):
         now = time.time()
         body = self._clip((hint or "").strip(), SEARCH_CLIP)
         try:
-            with self._archive_conn() as conn:
+            # 1.7.3 是 `with self._archive_conn() as conn:`：sqlite3 的连接上下文
+            # 只管 commit/rollback，**不会 close**，于是每次 /梗档案 查询都泄漏一个
+            # 连接（Windows 上还会把 db 文件锁住）。外层 closing 负责关。
+            with contextlib.closing(self._archive_conn()) as conn, conn:
                 conn.execute(
                     "INSERT INTO archive (term, hint, source, status, created_at, updated_at, hits)"
                     " VALUES (?, ?, ?, ?, ?, ?, 0)"
@@ -2176,7 +2498,10 @@ class MemeWiki(Star):
         if not key:
             return
         try:
-            with self._archive_conn() as conn:
+            # 1.7.3 是 `with self._archive_conn() as conn:`：sqlite3 的连接上下文
+            # 只管 commit/rollback，**不会 close**，于是每次 /梗档案 查询都泄漏一个
+            # 连接（Windows 上还会把 db 文件锁住）。外层 closing 负责关。
+            with contextlib.closing(self._archive_conn()) as conn, conn:
                 conn.execute("UPDATE archive SET hits = hits + 1 WHERE term = ?", (key,))
         except sqlite3.Error:  # noqa: BLE001
             pass
@@ -2186,7 +2511,10 @@ class MemeWiki(Star):
         if not self._archive_path.exists():
             return empty
         try:
-            with self._archive_conn() as conn:
+            # 1.7.3 是 `with self._archive_conn() as conn:`：sqlite3 的连接上下文
+            # 只管 commit/rollback，**不会 close**，于是每次 /梗档案 查询都泄漏一个
+            # 连接（Windows 上还会把 db 文件锁住）。外层 closing 负责关。
+            with contextlib.closing(self._archive_conn()) as conn, conn:
                 total, ok, miss, hits = conn.execute(
                     "SELECT COUNT(*), COALESCE(SUM(status = 'ok'), 0),"
                     " COALESCE(SUM(status = 'miss'), 0), COALESCE(SUM(hits), 0)"
@@ -2210,7 +2538,10 @@ class MemeWiki(Star):
 
     def _archive_clear(self) -> int:
         try:
-            with self._archive_conn() as conn:
+            # 1.7.3 是 `with self._archive_conn() as conn:`：sqlite3 的连接上下文
+            # 只管 commit/rollback，**不会 close**，于是每次 /梗档案 查询都泄漏一个
+            # 连接（Windows 上还会把 db 文件锁住）。外层 closing 负责关。
+            with contextlib.closing(self._archive_conn()) as conn, conn:
                 removed = conn.execute("SELECT COUNT(*) FROM archive").fetchone()[0]
                 conn.execute("DELETE FROM archive")
         except sqlite3.Error as exc:  # noqa: BLE001
@@ -2355,7 +2686,10 @@ class MemeWiki(Star):
         if self._gate_mode() != "llm":
             return None, ""
         cands = [c for c in (candidates or []) if c][:6]
-        key = f"{query}\x00{raw[:120]}\x00{'|'.join(cands)}"
+        # 1.7.3 把整段 raw[:120] 塞进 key：缓存键长度跟着消息走，一次刷屏就多出
+        # 几百字的长键。用 sha1 折成定长。
+        raw_key = hashlib.sha1((raw or "").encode("utf-8", "replace")).hexdigest()[:16]
+        key = f"{query}\x00{raw_key}\x00{'|'.join(cands)}"
         now = time.time()
         cached = self._gate_cache.get(key)
         if cached and cached[0] > now:
@@ -2395,11 +2729,11 @@ class MemeWiki(Star):
             return None, ""
         allow = bool(data.get("lookup"))
         term = str(data.get("term") or "").strip()
-        self._gate_cache[key] = (
-            now + float(self.config.get("gate_cache_ttl", 600) or 600),
-            allow,
-            term,
-        )
+        try:
+            ttl = float(self.config.get("gate_cache_ttl", 600) or 600)
+        except (TypeError, ValueError):
+            ttl = 600.0
+        self._gate_cache[key] = (now + max(0.0, ttl), allow, term)
         extra = f" 候选={cands}" if cands else ""
         logger.info(
             f"[memewiki] 守门人判定 query={query} term={term or '-'} → "
@@ -2510,6 +2844,7 @@ class MemeWiki(Star):
             query = direct or self._normalize_query(query)
             mode = self._search_mode()
             now = time.time()
+            self._cache_sweep(now)
 
             # ① 先查本地（群内梗 / 黑话 / 内置词典）：毫秒级，命中就注入，
             #    不管联网开关是什么——这些数据本来就在磁盘上，不花钱。
@@ -2665,7 +3000,7 @@ class MemeWiki(Star):
             logger.info(f"[memewiki] 预查网络较慢，已静默跳过（>{FAST_TIMEOUT}s）: {query}")
             return ""
         cost_ms = (time.time() - t0) * 1000
-        if not text or text.startswith("词库里没有收录"):
+        if not text or text.startswith(MISS_SENTINEL):
             self._miss_cache[query] = now + self._MISS_TTL
             if mode == "off":
                 logger.info(f"[memewiki] 预查未命中: {query}，不联网（模式={mode}）")

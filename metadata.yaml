@@ -1,8 +1,8 @@
 name: astrbot_plugin_memewiki
 display_name: 梗百科
-version: 1.7.3
+version: 1.7.4
 author: in1t
-repo: https://cnmeme.wiki
+repo: https://github.com/in1t1a1/astrbot_plugin_memewiki
 astrbot_version: ">=4.13,<5"
 support_platforms:
   - aiocqhttp

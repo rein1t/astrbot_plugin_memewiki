@@ -1,3 +1,68 @@
+## 1.7.4 — 2026-10-31
+
+> 一次没有新功能的「体检版」：把 1.7.3 里那些平时看不出来、出事才要命的地方补上——
+> 词库/黑话/配置的写盘全部改成「临时文件 + 原子替换」，事件循环里不再有阻塞的
+> `sleep`/`sqlite`/`Pillow`，Windows 长路径、`\r\n`、连接泄漏、临时目录这些坑一起收掉。
+> 对外行为、指令、文案、配置项、卡面布局都不变。
+
+### 修复（数据安全）
+- **详情缓存改成原子写**：`sync_memes.py` 以前直接往 `details/<slug>.json` 里写，抓取中途
+  Ctrl-C 或磁盘满就会留下半截 JSON，下次打包按「没有详情」静默降级。现在先写 `.tmp`、`fsync`
+  再 `os.replace`，失败时连临时文件一起清掉。
+- **refresh 不再先删后抓**：以前「强制刷新」会把旧缓存 `unlink` 掉再去请求，一旦 429/断网，
+  好数据直接没了。现在只在写出新内容成功后覆盖，抓不到就保留旧的。
+- **打包不再把「损坏」当「没有详情」**：`pack_data.py` 逐条统计损坏数，损坏率 > 1% 直接放弃
+  覆盖旧库（退出码 2）并打印前几条坏文件名；读旧库失败时也不再静默把护栏关掉。
+- 详情 `tags` 是字符串/数字时不再按字符拆或抛 `TypeError`（统一按「、」拼）。
+- `user_terms.json` / `aliases.json` / `settings.json` / 详情缓存统一走
+  `_write_text()`：UTF-8 无 BOM、固定 `\n`、`flush + fsync`、原子替换（此前 `.tmp` 用
+  `with_suffix` 生成，`user_terms.json` 会变成 `user_terms.tmp`）。
+- 旧数据迁移用 `Path.replace()`，Windows 下目标已存在也能迁移成功。
+
+### 修复（事件循环 / 资源）
+- **写盘不再阻塞消息处理**：8 处 `_save_user_terms()` / `_save_aliases()` / `_save_state()`
+  改成 `await asyncio.to_thread(...)`；`_replace_with_retry` 的重试预算从 6 秒压到约 1 秒。
+  详情缓存的读写（`_local_detail` / `_write_text`）同样走了 `to_thread`，`fsync` 不会再停在事件循环里。
+- `/黑话 删除` 的 `yield` 移出锁外，并补上缓存失效（以前删完还会命中旧缓存）。
+- 黑话/别名增删改后统一**清空**查询缓存（缓存 key 是整句 query，按词删根本删不干净）。
+- **档案库连接泄漏**：`_archive_*` 5 处 `with self._archive_conn() as conn:` 只 commit 不 close，
+  每次调用漏一个句柄（Windows 上会锁住 `search_archive.db`）；改成 `contextlib.closing`。
+- 自动同步加 900 秒超时 + 杀进程 + 回滚「今天已同步」标记；`terminate()` 会等同步任务退出。
+- 选库结果按 `(path, mtime_ns, size)` 缓存，不再每条消息把两个候选库各 `COUNT(*)` 一遍。
+- 闸门/命中/未命中三个缓存加过期清理与上限（`_cache_sweep`），闸门缓存 key 改用
+  `sha1(raw)` 前 16 位，不再把整段原话塞进 key。
+- 启动时不再重复创建自动同步任务。
+
+### 修复（跨平台）
+- **Windows 长路径**：新增 `_fs_path()`，超过 260 字符的路径自动走 `\\?\` / `\\?\UNC\`，
+  详情缓存、索引、数据库替换都不再撞 `MAX_PATH`。
+- **Windows 事件循环不支持异步子进程**：`curl_cffi` 等依赖在 import 时会把策略换成
+  `SelectorEventLoop`，此时 `create_subprocess_exec` 直接抛 `NotImplementedError`，自动同步
+  必然失败。新增 `_run_sync_process()`：探测到不支持就退回「线程 + `subprocess.run`」，
+  输出仍按 UTF-8 解（由 `PYTHONIOENCODING=utf-8` 保证）。
+- **`\r\n` 污染**：所有文本落盘固定 `newline="\n"`；读取一律 `utf-8-sig`（兼容带 BOM 的配置）。
+- 梗卡改写到插件数据目录的 `cards/`（不再用系统临时目录），文件名改纳秒 + 跳过当前文件再清理，
+  避免同一毫秒连出两张卡时「后一张把前一张删了」。
+- 位图字体没有 `.size` 时不再抛 `AttributeError`（`/梗` 卡片在某些 Pillow 构建下会炸）。
+- 卡面标题块的高度把分割线的 12px 算进去，footer 不再压线。
+- `os.replace` 统一走 `_fs_path`，`_ro_uri()` 兜底改成绝对路径 + `quote`，`a<b` 这类文本不会被
+  去标签正则吃掉。
+
+### 修复（识别与指令）
+- `/网搜 off` 前面有 `@某人` 或唤醒词时参数不再失效（以前只会回「当前模式」）。
+- `@昵称` 剥离只在「@xxx 后跟空白/结尾」时生效，不再把整条消息吃掉。
+- 唤醒词 `ds` / `deepseek` 不再把 `dssq` 咬成 `sq`。
+- `/梗` 渲染移到线程里（`asyncio.to_thread`），大卡片不再卡住事件循环。
+- 搜索结果里缺 `slug` 的条目不再 `KeyError`；标题/摘要配对错位修掉；`tags` 字段是 JSON 字符串
+  时不再按字符拆成标签。
+- `settings.json` 万一不是对象（被手改成 `[]`）时忽略并重建，不会整条链路 `AttributeError`。
+- 「未命中」判定不再靠中文前缀字符串，改成模块常量 `MISS_SENTINEL`。
+
+### 文档
+- `README` 的「手动同步」补上**必须传** `--data-dir ../../plugin_data/astrbot_plugin_memewiki`：
+  不带参数只会写进插件目录下的内置快照目录，运行中的机器人读不到。
+- `metadata.yaml` 的 `repo` 指向 GitHub 仓库（原来指向 cnmeme.wiki）。
+
 ## 1.7.3 — 2026-10-30
 
 > 修「面板里的删除按钮点了没反应」。根因不在接口：插件页跑在 AstrBot WebUI 的

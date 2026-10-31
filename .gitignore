@@ -8,6 +8,8 @@ venv/
 # 插件运行数据（不提交），但内置词库要带上
 data/*
 !data/memes.db
+data/*.new
+*.new
 user_terms.json
 user_terms.json.bak
 *.tmp

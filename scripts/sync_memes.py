@@ -13,12 +13,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 API_BASE = "https://cnmeme.wiki/api/v1/public/memes"
@@ -29,6 +32,21 @@ MAX_RETRY = 3
 MAX_NAME_BYTES = 240   # ext4/xfs 单个文件名上限 255 字节，留点余量
 
 
+def _fs_path(path) -> str:
+    r"""Windows 长路径加 `\\?\` 前缀；POSIX 原样返回。
+
+    详情文件名是 slug 的 percent-encoding，中文一字占 9 个字符，长 slug 很容易把
+    绝对路径顶过 MAX_PATH(260)，1.7.3 下这类词条读写都会失败。
+    """
+    text = str(path)
+    if os.name != "nt" or len(text) < 200 or text.startswith("\\\\?\\"):
+        return text
+    full = os.path.abspath(text)
+    if full.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + full[2:]
+    return "\\\\?\\" + full
+
+
 def _replace_with_retry(src, dst, tries: int = 40, delay: float = 0.15) -> None:
     """原子替换，并容忍 Windows 的「文件被占用」。
 
@@ -36,17 +54,65 @@ def _replace_with_retry(src, dst, tries: int = 40, delay: float = 0.15) -> None:
     `PermissionError: [WinError 32] 另一个程序正在使用此文件`。插件与同步脚本会同时
     碰同一份词库/缓存，所以统一重试，避免 Windows 上偶发「换库失败」。
     """
-    src, dst = Path(src), Path(dst)
+    src_s, dst_s = _fs_path(src), _fs_path(dst)
+    dst = Path(dst)
     last: Exception | None = None
     for attempt in range(tries):
         try:
-            src.replace(dst)
+            os.replace(src_s, dst_s)
             return
         except PermissionError as exc:  # Windows 文件占用
             last = exc
+            if attempt == 5:
+                log(f"  文件被占用，正在重试替换：{dst}（最多 {tries} 次）")
             time.sleep(delay)
-    assert last is not None
+    if last is None:  # -O 下 assert 会被剥掉，不能靠它兜底
+        raise OSError(f"替换文件失败：{dst}")
     raise last
+
+
+def _write_text(path, text: str) -> None:
+    """UTF-8 + LF 原子写：先写同目录 .tmp，再替换。
+
+    1.7.3 的 index.json / items.json 也是 `tmp.write_text(...)` 后直接 replace，看起来
+    原子，但 write_text 不 fsync——断电时可能换上去一个空文件。详情缓存则是连 tmp 都
+    没有，直接覆盖写（见 fetch_details）。
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with open(_fs_path(tmp), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _replace_with_retry(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(_fs_path(tmp))
+        except OSError:
+            pass
+        raise
+
+
+def _retry_after(value: str | None, default: float = 5.0) -> float:
+    """解析 Retry-After：秒数或 HTTP-date（1.7.3 直接 int()，遇见日期就抛 ValueError）。"""
+    if not value:
+        return default
+    text = str(value).strip()
+    try:
+        return max(0.0, float(text))
+    except (TypeError, ValueError):
+        pass
+    try:
+        stamp = parsedate_to_datetime(text)
+        if stamp is None:
+            return default
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return max(0.0, (stamp - datetime.now(timezone.utc)).total_seconds())
+    except Exception:  # noqa: BLE001
+        return default
 
 
 def log(msg: str) -> None:
@@ -65,12 +131,18 @@ def api_get_retry(url: str, what: str) -> dict | None:
             return api_get(url)
         except urllib.error.HTTPError as exc:
             if exc.code == 429:
-                wait = int(exc.headers.get("Retry-After") or 5)
-                log(f"  429 限流，等 {wait}s（{what}）")
+                # 服务端可能给 HTTP-date，也可能给一个离谱的大数；都夹到 2 分钟以内。
+                wait = min(120.0, _retry_after(exc.headers.get("Retry-After"), 5.0))
+                log(f"  429 限流，等 {wait:.0f}s（{what}）")
                 time.sleep(wait)
                 continue
-            log(f"  HTTP {exc.code}（{what}）")
-            return None
+            if 400 <= exc.code < 500:
+                log(f"  HTTP {exc.code}（{what}）")
+                return None
+            # 5xx 是服务端临时故障，值得重试；1.7.3 一律当失败直接放弃。
+            log(f"  HTTP {exc.code}，退避后重试（{what}）")
+            time.sleep(2 + attempt * 2)
+            continue
         except Exception as exc:  # noqa: BLE001
             log(f"  请求失败：{type(exc).__name__} {exc}（{what}）")
             time.sleep(1 + attempt)
@@ -102,6 +174,7 @@ def fetch_list(sleep: float, prev: list[dict], incremental: bool, max_pages: int
     """
     seen = {str(it.get("slug")): _updated_at(it) for it in prev}
     fetched: list[dict] = []
+    got: set[str] = set()
     new_count = changed = unchanged = 0
     offset = 0
     pages = 0
@@ -124,8 +197,14 @@ def fetch_list(sleep: float, prev: list[dict], incremental: bool, max_pages: int
 
         page_unchanged = 0
         for it in batch:
+            slug = str(it.get("slug") or "")
+            # 翻页过程中列表会变（新梗不断插到前面），同一条可能在两页里各出现一次。
+            # 1.7.3 不去重，items.json 里就会出现重复条目，title→slug 也会被覆盖。
+            if slug and slug in got:
+                continue
+            if slug:
+                got.add(slug)
             fetched.append(it)
-            slug = str(it.get("slug"))
             old = seen.get(slug)
             if old is None:
                 new_count += 1
@@ -194,18 +273,14 @@ def write_index(data_dir: Path, items: list[dict]) -> dict[str, str]:
         "titles": titles,
     }
     out = data_dir / "index.json"
-    tmp = out.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    _replace_with_retry(tmp, out)
+    _write_text(out, json.dumps(payload, ensure_ascii=False))
 
     # pack_data.py 读 items.json（列表快照），必须一起落盘，否则重建 SQLite 会失败
     items_out = data_dir / "items.json"
-    items_tmp = items_out.with_suffix(".tmp")
-    items_tmp.write_text(
+    _write_text(
+        items_out,
         json.dumps({"built_at": built_at, "count": len(items), "items": items}, ensure_ascii=False),
-        encoding="utf-8",
     )
-    _replace_with_retry(items_tmp, items_out)
 
     log(
         f"索引已写入 {out}（{len(titles)} 条，详情缓存 {cached} 条，{out.stat().st_size // 1024} KB）"
@@ -240,12 +315,10 @@ def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: i
             too_long += 1
             continue
         path = detail_dir / name
-        if slug in refresh and path.exists():
-            try:
-                path.unlink()
-            except OSError:
-                pass
-        if not path.exists():
+        # 1.7.3 是「先 unlink 旧缓存，再排队」：中途被打断/断网时，本来完好的缓存已经
+        # 删掉了，下次全量重抓；抓失败的那条更是永久丢内容。改成只标记「需要刷新」，
+        # 抓成功后再原子覆盖。
+        if slug in refresh or not os.path.exists(_fs_path(path)):
             pending.append((title, slug))
 
     total = len(pending)
@@ -268,7 +341,9 @@ def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: i
             try:
                 if name is None:
                     raise OSError("文件名超限")
-                (detail_dir / name).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                # 1.7.3 直接 write_text 覆盖：写到一半被杀会留下半截 JSON，而 pack_data
+                # 会把解析失败当成「这条没详情」，词条内容就静默丢了。
+                _write_text(detail_dir / name, json.dumps(data, ensure_ascii=False))
                 ok += 1
             except OSError as exc:
                 fail += 1
@@ -293,6 +368,13 @@ def main() -> int:
     data_dir = Path(args.data_dir).expanduser()
     data_dir.mkdir(parents=True, exist_ok=True)
     log(f"数据目录：{data_dir}")
+    # 1.7.3 的默认值是「插件安装目录/data」，但 AstrBot 跑起来读的是
+    # data/plugin_data/astrbot_plugin_memewiki/，不带 --data-dir 手动同步等于写进
+    # 一个插件永远不会读的目录（README 里还正好是这么教的）。这里至少喊一声。
+    if data_dir.resolve() == (Path(__file__).resolve().parent.parent / "data").resolve():
+        log("注意：没有传 --data-dir，正在用插件安装目录下的 data/。")
+        log("      AstrBot 运行时读的是 AstrBot/data/plugin_data/astrbot_plugin_memewiki/；")
+        log("      给运行中的机器人同步词库请加 --data-dir 指向那里（README「手动同步」一节）。")
 
     prev = load_prev_items(data_dir)
     incremental = (not args.full) and bool(prev) and (not args.reuse_items)
@@ -341,12 +423,34 @@ def main() -> int:
     pack = Path(__file__).with_name("pack_data.py")
     if pack.exists():
         log("重建 SQLite 词库…")
-        rc = subprocess.run(
-            [sys.executable, str(pack), "--source", str(data_dir), "--out", str(data_dir / "memes.db")],
-        ).returncode
+        try:
+            # 6000+ 条全量重建在慢盘上要几分钟，1.7.3 没有超时，卡死就永远挂着。
+            proc = subprocess.run(
+                [sys.executable, str(pack), "--source", str(data_dir), "--out", str(data_dir / "memes.db")],
+                timeout=540,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                # 子进程默认按控制台代码页输出（Windows 是 cp936），父进程按 utf-8 解码
+                # 会变成乱码；这里把两边都钉死成 utf-8。
+                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            )
+            rc = proc.returncode
+            for line in (proc.stdout or "").splitlines():
+                log(f"  pack| {line}")
+            for line in (proc.stderr or "").splitlines():
+                log(f"  pack! {line}")
+        except subprocess.TimeoutExpired:
+            log("错误：pack_data 超过 540 秒未完成，旧 memes.db 已保留")
+            return 3
         if rc != 0:
             log(f"错误：pack_data 退出码 {rc}，旧 memes.db 已保留")
             return rc
+    else:
+        # 1.7.3 是静默跳过：同步「成功」了，但插件读的库根本没更新。
+        log(f"错误：找不到 {pack}，无法重建 memes.db")
+        return 4
 
     log("同步完成")
     return 0

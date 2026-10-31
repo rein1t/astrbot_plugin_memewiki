@@ -16,12 +16,29 @@ from __future__ import annotations
 import argparse
 import html as htmllib
 import json
+import os
 import re
 import sqlite3
 import sys
 import time
 import urllib.parse
 from pathlib import Path
+
+
+def _fs_path(path) -> str:
+    r"""Windows 长路径加 `\\?\` 前缀；POSIX 原样返回。
+
+    详情文件名是 slug 的 percent-encoding，长 slug 的绝对路径会顶破 MAX_PATH(260)，
+    这时 open() 直接失败，详情就被当成「没有」丢掉。
+    """
+    text = str(path)
+    if os.name != "nt" or len(text) < 200 or text.startswith("\\\\?\\"):
+        return text
+    full = os.path.abspath(text)
+    if full.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + full[2:]
+    return "\\\\?\\" + full
+
 
 def _ro_uri(path) -> str:
     """只读 file URI。
@@ -44,17 +61,33 @@ def _replace_with_retry(src, dst, tries: int = 40, delay: float = 0.15) -> None:
     `PermissionError: [WinError 32] 另一个程序正在使用此文件`。插件和同步脚本会同时
     碰同一份词库/缓存，所以这里统一重试，避免 Windows 上偶发「换库失败」。
     """
-    src, dst = Path(src), Path(dst)
+    src_s, dst_s = _fs_path(src), _fs_path(dst)
+    src = Path(src)
+    dst = Path(dst)
     last: Exception | None = None
     for attempt in range(tries):
         try:
-            src.replace(dst)
+            os.replace(src_s, dst_s)
             return
         except PermissionError as exc:  # Windows 文件占用
             last = exc
             time.sleep(delay)
-    assert last is not None
+    if last is None:  # -O 下 assert 会被剥掉
+        raise OSError(f"替换文件失败：{dst}")
     raise last
+
+
+def _join_tags(value) -> str:
+    """把 tags 统一成「、」连接的字符串。
+
+    1.7.3 直接 `"、".join(tags)`：tags 是字符串时按**字符**拆（"a、b" → "a、、、b"），
+    是数字/None 时 join 抛 TypeError 直接让整次打包失败。
+    """
+    if isinstance(value, str):
+        return value.strip()
+    if not isinstance(value, (list, tuple, set)):
+        return ""
+    return "、".join(str(t).strip() for t in value if str(t).strip())
 
 
 def html_to_text(raw: str) -> str:
@@ -108,7 +141,17 @@ def main() -> int:
         print(f"缺少数据：{items_path} 或 {detail_dir}")
         return 1
 
-    items = json.loads(items_path.read_text(encoding="utf-8")).get("items") or []
+    items = []
+    try:
+        payload = json.loads(items_path.read_text(encoding="utf-8-sig"))
+        items = (payload or {}).get("items") or []
+        if not isinstance(items, list):
+            raise ValueError("items 不是列表")
+    except (OSError, ValueError) as exc:
+        # 1.7.3 直接 json.loads：items.json 半截/损坏时抛 traceback 退出，
+        # 看起来像程序崩了。这里给一句话说明并保留旧库。
+        print(f"读取 {items_path} 失败：{type(exc).__name__} {exc}；旧 memes.db 保持不变")
+        return 1
     print(f"列表 {len(items)} 条，详情目录 {detail_dir}")
 
     conn = sqlite3.connect(tmp_out)
@@ -118,7 +161,7 @@ def main() -> int:
     )
     conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
 
-    written = missing = 0
+    written = missing = corrupt = 0
     for idx, it in enumerate(items, 1):
         title = (it.get("title") or "").strip()
         slug = (it.get("slug") or "").strip()
@@ -126,13 +169,21 @@ def main() -> int:
             continue
         path = detail_dir / (urllib.parse.quote(slug, safe="") + ".json")
         item: dict = {}
+        # 1.7.3 把「没有详情」和「详情文件坏了」混成一个 except：详情目录被写坏
+        # （截断的 JSON、写到一半的 .tmp 覆盖上来）时，词条会静默退化成只有标题，
+        # 而且旧库照旧被覆盖。这里分开计数，坏得多了直接拒绝替换。
         try:
-            if path.exists():
-                item = json.loads(path.read_text(encoding="utf-8")).get("item") or {}
-        except OSError:
-            # slug 太长（文件名超过 255 字节）等情况，按「无详情」处理
-            item = {}
-        except Exception:
+            with open(_fs_path(path), encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            item = (loaded or {}).get("item") if isinstance(loaded, dict) else {}
+            if not isinstance(item, dict):
+                item = {}
+        except FileNotFoundError:
+            item = {}          # 详情还没抓到：正常情况
+        except (OSError, ValueError) as exc:
+            corrupt += 1
+            if corrupt <= 5:
+                print(f"  详情读取失败 {slug[:40]}：{type(exc).__name__} {exc}")
             item = {}
         if item:
             body = html_to_text(item.get("content_html") or "") or (item.get("summary") or "")
@@ -140,7 +191,7 @@ def main() -> int:
             tags = item.get("tags") or it.get("tags") or []
             summary = item.get("summary") or it.get("summary") or ""
         else:
-            # 详情还没抓到：先用列表里的标题/标签/摘要兜底，
+            # 详情还没抓到/坏了：先用列表里的标题/标签/摘要兜底，
             # 保证增量同步不必等详情全部抓完也能重建出完整词库。
             missing += 1
             sec = {"usage": "", "origin": "", "other": ""}
@@ -151,7 +202,7 @@ def main() -> int:
             (
                 title,
                 slug,
-                "、".join(tags),
+                _join_tags(tags),
                 sec["usage"],
                 sec["origin"],
                 sec["other"],
@@ -162,8 +213,21 @@ def main() -> int:
         if idx % 1000 == 0:
             print(f"  已处理 {idx}/{len(items)}")
 
+    if corrupt:
+        ratio = corrupt / max(1, len(items))
+        print(f"详情损坏 {corrupt} 条（{ratio:.2%}）")
+        if ratio > 0.01:
+            conn.close()
+            tmp_out.unlink(missing_ok=True)
+            print("损坏比例超过 1%，拒绝覆盖旧库（详情目录可能写坏了，请先排查/重抓）")
+            return 2
+
+    # `written` 统计的是 INSERT 次数，遇到重复标题（INSERT OR REPLACE）会比实际词条数多，
+    # 拿它写 meta 和跟旧库 COUNT(*) 比都会对不上，所以统一用新库自己的行数。
+    row = conn.execute("SELECT COUNT(*) FROM memes").fetchone()
+    new_count = int(row[0]) if row else 0
     conn.execute("INSERT OR REPLACE INTO meta VALUES ('built_at', ?)", (time.strftime("%Y-%m-%d %H:%M:%S"),))
-    conn.execute("INSERT OR REPLACE INTO meta VALUES ('count', ?)", (str(written),))
+    conn.execute("INSERT OR REPLACE INTO meta VALUES ('count', ?)", (str(new_count),))
     conn.commit()
     conn.execute("VACUUM")
     check = conn.execute("PRAGMA integrity_check").fetchone()
@@ -173,7 +237,7 @@ def main() -> int:
         print(f"新词库完整性检查失败：{check}")
         return 1
 
-    old_count = 0
+    old_count: int | None = None
     if out.exists():
         try:
             old = sqlite3.connect(_ro_uri(out), uri=True)
@@ -182,17 +246,23 @@ def main() -> int:
                 old_count = int(row[0]) if row else 0
             finally:
                 old.close()
-        except Exception:
-            old_count = 0
+        except Exception as exc:  # noqa: BLE001
+            # 1.7.3 这里把 old_count 直接当 0，等于把下面那道护栏悄悄关掉：
+            # 旧库读不出来（被占/损坏/路径不对）时，新库照样覆盖上去。
+            print(f"读旧库失败（{type(exc).__name__}: {exc}），本次跳过「新库不能更小」检查")
+            old_count = None
     # 正常的增量同步不应令词库骤减；疑似分页/API 截断时保留旧库。
-    if old_count and written < old_count:
+    if old_count is not None and new_count < old_count:
         tmp_out.unlink(missing_ok=True)
-        print(f"拒绝替换：新库仅 {written} 条，少于旧库 {old_count} 条")
+        print(f"拒绝替换：新库仅 {new_count} 条，少于旧库 {old_count} 条")
         return 2
 
     _replace_with_retry(tmp_out, out)
     size_mb = out.stat().st_size / 1048576
-    print(f"写入 {written} 条（其中 {missing} 条无详情，已用列表摘要兜底），db {size_mb:.1f} MB → {out}")
+    print(
+        f"写入 {new_count} 条（其中 {missing} 条无详情，已用列表摘要兜底；"
+        f"详情损坏 {corrupt} 条），db {size_mb:.1f} MB → {out}"
+    )
     return 0
 
 
