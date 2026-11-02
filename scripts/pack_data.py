@@ -24,6 +24,10 @@ import time
 import urllib.parse
 from pathlib import Path
 
+# 与 sync_memes.MAX_NAME_BYTES 保持一致：超过这个字节数的详情文件名，
+# 同步时就被有意跳过（不缓存），打包时应视为「没有详情」而不是损坏。
+MAX_NAME_BYTES = 240
+
 
 def _fs_path(path) -> str:
     r"""Windows 长路径加 `\\?\` 前缀；POSIX 原样返回。
@@ -169,22 +173,27 @@ def main() -> int:
             continue
         path = detail_dir / (urllib.parse.quote(slug, safe="") + ".json")
         item: dict = {}
-        # 1.7.3 把「没有详情」和「详情文件坏了」混成一个 except：详情目录被写坏
-        # （截断的 JSON、写到一半的 .tmp 覆盖上来）时，词条会静默退化成只有标题，
-        # 而且旧库照旧被覆盖。这里分开计数，坏得多了直接拒绝替换。
-        try:
-            with open(_fs_path(path), encoding="utf-8") as fh:
-                loaded = json.load(fh)
-            item = (loaded or {}).get("item") if isinstance(loaded, dict) else {}
-            if not isinstance(item, dict):
-                item = {}
-        except FileNotFoundError:
-            item = {}          # 详情还没抓到：正常情况
-        except (OSError, ValueError) as exc:
-            corrupt += 1
-            if corrupt <= 5:
-                print(f"  详情读取失败 {slug[:40]}：{type(exc).__name__} {exc}")
+        # sync_memes 会对编码后文件名超长的详情有意跳过（不缓存）。这是计划内的
+        # 缺失，按「没有详情」走列表摘要，不能记成损坏。
+        if len(path.name.encode("utf-8")) > MAX_NAME_BYTES:
             item = {}
+        else:
+            # 1.7.3 把「没有详情」和「详情文件坏了」混成一个 except：详情目录被写坏
+            # （截断的 JSON、写到一半的 .tmp 覆盖上来）时，词条会静默退化成只有标题，
+            # 而且旧库照旧被覆盖。这里分开计数，坏得多了直接拒绝替换。
+            try:
+                with open(_fs_path(path), encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                item = (loaded or {}).get("item") if isinstance(loaded, dict) else {}
+                if not isinstance(item, dict):
+                    item = {}
+            except FileNotFoundError:
+                item = {}          # 详情还没抓到：正常情况
+            except (OSError, ValueError) as exc:
+                corrupt += 1
+                if corrupt <= 5:
+                    print(f"  详情读取失败 {slug[:40]}：{type(exc).__name__} {exc}")
+                item = {}
         if item:
             body = html_to_text(item.get("content_html") or "") or (item.get("summary") or "")
             sec = split_sections(body)
@@ -247,10 +256,10 @@ def main() -> int:
             finally:
                 old.close()
         except Exception as exc:  # noqa: BLE001
-            # 1.7.3 这里把 old_count 直接当 0，等于把下面那道护栏悄悄关掉：
-            # 旧库读不出来（被占/损坏/路径不对）时，新库照样覆盖上去。
-            print(f"读旧库失败（{type(exc).__name__}: {exc}），本次跳过「新库不能更小」检查")
-            old_count = None
+            # 旧库读不出来时不能关闭防缩水护栏；保留旧文件，要求先排查/恢复。
+            tmp_out.unlink(missing_ok=True)
+            print(f"读旧库失败（{type(exc).__name__}: {exc}），拒绝覆盖旧库")
+            return 2
     # 正常的增量同步不应令词库骤减；疑似分页/API 截断时保留旧库。
     if old_count is not None and new_count < old_count:
         tmp_out.unlink(missing_ok=True)

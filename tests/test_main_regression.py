@@ -1,0 +1,220 @@
+"""Offline regression tests for real memewiki functions (no AstrBot import).
+
+Run from the plugin directory with:
+    python -m unittest discover -s tests -v
+Only standard-library dependencies are used; generated files live in system TEMP.
+"""
+from __future__ import annotations
+
+import ast
+import asyncio
+import contextlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+MAIN_PATH = ROOT / "main.py"
+SYNC_PATH = ROOT / "scripts" / "sync_memes.py"
+
+
+def _load_main_probes():
+    """Compile selected production functions/constants from main.py's AST."""
+    tree = ast.parse(MAIN_PATH.read_text(encoding="utf-8"), filename=str(MAIN_PATH))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MemeWiki")
+    wanted_methods = {
+        "_fs_path", "_replace_with_retry", "_write_text", "_ro_uri",
+        "_strip_mentions", "_clean_text", "_extract_meme_query", "_asked_term",
+        "_prefix_index", "_prefix_candidates", "_local_term_block", "_lookup_fast",
+    }
+    wanted_constants = {
+        "_EDGE_CHARS", "_AT_MENTION", "_WAKE_WORDS", "_ASK_PATTERN",
+        "_BARE_PATTERN", "_BARE_STRIP", "_ASK_ABOUT", "_TERM_MISS",
+        "_STOP_WORDS", "_PREFIX_SKIP", "_CHAT_EXACT", "_CHAT_PHRASES",
+        "_SENTQ_PATTERN", "_DEREF_PATTERN",
+    }
+    helpers = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted_methods]
+    body = []
+    for node in cls.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in wanted_methods:
+            body.append(node)
+        elif isinstance(node, ast.Assign):
+            names = {t.id for t in node.targets if isinstance(t, ast.Name)}
+            if names & wanted_constants:
+                body.append(node)
+    probe = ast.ClassDef(name="Probe", bases=[], keywords=[], body=body, decorator_list=[])
+    ast.fix_missing_locations(probe)
+    ns = {"os": os, "Path": Path, "contextlib": contextlib, "time": time,
+          "re": re, "sqlite3": sqlite3, "asyncio": asyncio, "logger": mock.Mock()}
+    exec(compile(ast.Module(body=helpers + [probe], type_ignores=[]), str(MAIN_PATH), "exec"), ns)
+    for helper in helpers:
+        setattr(ns["Probe"], helper.name, staticmethod(ns[helper.name]))
+    ns["Probe"]._prefix_cache = None
+    return ns["Probe"]
+
+
+Probe = _load_main_probes()
+
+
+def load_sync_module():
+    spec = importlib.util.spec_from_file_location("memewiki_sync_test", SYNC_PATH)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+class MainQueryTests(unittest.TestCase):
+    def test_extracts_real_query_functions_and_common_forms(self):
+        p = Probe()
+        p._titles = {}
+        p._title_exists = lambda value: value in {"阿一古", "已取餐"}
+        self.assertEqual(p._clean_text("@小明 ds阿一古"), "阿一古")
+        self.assertEqual(p._clean_text("dssq"), "dssq")
+        self.assertEqual(p._extract_meme_query("阿一古是什么意思"), "阿一古")
+        self.assertEqual(p._asked_term("阿一古是什么意思"), "阿一古")
+        self.assertIsNone(p._extract_meme_query("哈哈"))
+
+    def test_prefix_single_and_multiple_candidates(self):
+        p = Probe()
+        p._titles = {"杂鱼健身": "one", "杂鱼文学": "two", "猫猫": "three"}
+        p._db = lambda: None
+        self.assertEqual(p._prefix_candidates("杂鱼"), ["杂鱼健身", "杂鱼文学"])
+        self.assertEqual(p._prefix_candidates("猫"), [])
+        p._titles = {"杂鱼健身": "one"}
+        p._prefix_cache = None
+        self.assertEqual(p._prefix_candidates("杂鱼"), ["杂鱼健身"])
+
+    def test_lookup_fast_only_guesses_unique_prefix(self):
+        p = Probe()
+        p._lookup_slang = lambda query: None
+        p._find_user_term = lambda query: None
+        p._slang = {}
+        p._user_terms = {}
+        p._aliases = {}
+        p._titles = {"杂鱼健身": "one", "杂鱼文学": "two"}
+        p._db = lambda: None
+        async def local_lookup(title, strict=False):
+            return {"title": title} if title in p._titles else None
+        p._local_lookup = local_lookup
+        p._entry_text = lambda data, for_llm=True: "ENTRY:" + data["title"]
+        self.assertEqual(asyncio.run(p._lookup_fast("杂鱼")), "")
+        p._titles = {"杂鱼健身": "one"}
+        p._prefix_cache = None
+        self.assertIn("ENTRY:杂鱼健身", asyncio.run(p._lookup_fast("杂鱼")))
+
+    def test_local_term_block_preserves_user_slang_fallback(self):
+        p = Probe()
+        p._find_user_term = lambda text: ("猛攻区", {"meaning": "群里自定义术语"}) if text == "猛攻区" else None
+        p._lookup_slang = lambda text: "群内解释" if text == "群梗" else ""
+        self.assertIn("【群内黑话】猛攻区", p._local_term_block("猛攻区"))
+        self.assertIn("【群内梗】群梗", p._local_term_block("群梗"))
+        self.assertEqual(p._local_term_block("无匹配"), "")
+
+
+class MainPersistenceTests(unittest.TestCase):
+    def test_write_text_writes_utf8_lf_without_bom(self):
+        with tempfile.TemporaryDirectory(prefix="memewiki-write-") as tmp:
+            path = Path(tmp) / "nested" / "terms.json"
+            Probe._write_text(path, "中文\r\nsecond\n")
+            raw = path.read_bytes()
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+            self.assertEqual(raw, "中文\r\nsecond\n".encode("utf-8"))
+
+    def test_write_failure_preserves_old_file_and_cleans_temp(self):
+        with tempfile.TemporaryDirectory(prefix="memewiki-fail-") as tmp:
+            path = Path(tmp) / "terms.json"
+            path.write_bytes(b"old content")
+            with mock.patch("os.replace", side_effect=OSError("simulated replace failure")):
+                with self.assertRaisesRegex(OSError, "simulated replace failure"):
+                    Probe._write_text(path, "new content")
+            self.assertEqual(path.read_bytes(), b"old content")
+            self.assertFalse(path.with_name(path.name + ".tmp").exists())
+
+    def test_long_path_write_replace_and_cleanup(self):
+        # Exercise actual open/replace, not a mocked _fs_path. Build a long path
+        # from short components so Windows does not reject a single component.
+        tmp = tempfile.TemporaryDirectory(prefix="memewiki-long-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        parent = root
+        while len(str(parent / "x")) < 215:
+            parent = parent / ("d" * 38)
+            parent.mkdir()
+        path = parent / ("file-" + "n" * 75 + ".txt")
+        if os.name == "nt":
+            self.assertGreater(len(str(path)), 260)
+            self.assertTrue(Probe._fs_path(path).startswith("\\\\?\\"))
+        Probe._write_text(path, "long path ✓\n")
+        self.assertEqual(path.read_text(encoding="utf-8"), "long path ✓\n")
+        self.assertFalse(path.with_name(path.name + ".tmp").exists())
+        path.unlink()
+        if os.name == "nt":
+            # Remove the deepest directory using the same long-path helper.
+            while parent != root:
+                parent.rmdir()
+                parent = parent.parent
+
+    def test_read_only_uri_round_trips_unicode_space_and_hash(self):
+        with tempfile.TemporaryDirectory(prefix="mw uri 中文 # ") as tmp:
+            path = Path(tmp) / "词 库 #1.db"
+            with sqlite3.connect(path) as conn:
+                conn.execute("CREATE TABLE memes(title TEXT)")
+                conn.execute("INSERT INTO memes VALUES ('梗')")
+            uri = Probe._ro_uri(path)
+            self.assertIn("%23", uri)
+            self.assertIn("%20", uri)
+            conn = sqlite3.connect(uri, uri=True)
+            try:
+                self.assertEqual(conn.execute("SELECT title FROM memes").fetchone()[0], "梗")
+            finally:
+                conn.close()
+
+
+class SyncRefreshRegressionTests(unittest.TestCase):
+    def test_failed_updated_detail_is_retried_on_next_incremental_run(self):
+        """Regression: failed refresh must remain pending across sync executions."""
+        sync = load_sync_module()
+        with tempfile.TemporaryDirectory(prefix="memewiki-refresh-") as tmp:
+            data = Path(tmp)
+            (data / "details").mkdir()
+            slug = "item"
+            (data / "items.json").write_text(json.dumps({"items": [
+                {"slug": slug, "title": "梗", "updated_at": "old", "summary": "old"}
+            ]}), encoding="utf-8")
+            detail_path = data / "details" / "item.json"
+            detail_path.write_text(json.dumps({"item": {"title": "梗", "summary": "stale"}}), encoding="utf-8")
+            changed = {"slug": slug, "title": "梗", "updated_at": "new", "summary": "new"}
+            attempts = []
+            def failed_get(url, what):
+                attempts.append((url, what))
+                return None
+            argv = ["sync_memes.py", "--data-dir", str(data), "--sleep", "0"]
+            with mock.patch.object(sync, "fetch_list", return_value=([changed], {"pages": 1})), \
+                 mock.patch.object(sync, "api_get_retry", side_effect=failed_get), \
+                 mock.patch.object(sync.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")), \
+                 mock.patch.object(sync.sys, "argv", argv):
+                first_rc = sync.main()
+            self.assertEqual(first_rc, 0)
+            self.assertEqual(len(attempts), 1)
+            self.assertEqual(json.loads(detail_path.read_text(encoding="utf-8"))["item"]["summary"], "stale")
+
+            attempts.clear()
+            with mock.patch.object(sync, "fetch_list", return_value=([changed], {"pages": 1})), \
+                 mock.patch.object(sync, "api_get_retry", side_effect=failed_get), \
+                 mock.patch.object(sync.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")), \
+                 mock.patch.object(sync.sys, "argv", argv):
+                second_rc = sync.main()
+            self.assertEqual(second_rc, 0)
+            self.assertGreater(len(attempts), 0, "updated detail should be retried on the next run")
+
+
+if __name__ == "__main__":
+    unittest.main()

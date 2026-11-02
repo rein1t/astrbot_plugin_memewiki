@@ -30,6 +30,7 @@ PAGE_LIMIT = 30
 DEFAULT_SLEEP = 0.35
 MAX_RETRY = 3
 MAX_NAME_BYTES = 240   # ext4/xfs 单个文件名上限 255 字节，留点余量
+PENDING_FILE = "pending_details.json"   # 详情抓取失败/没抓完的重试队列
 
 
 def _fs_path(path) -> str:
@@ -289,6 +290,32 @@ def write_index(data_dir: Path, items: list[dict]) -> dict[str, str]:
     return titles
 
 
+def _load_pending(data_dir: Path) -> set[str]:
+    """上次没抓到/没抓完、仍需重试的 slug；队列文件坏了就当空。"""
+    path = data_dir / PENDING_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return set()
+    except Exception as exc:  # noqa: BLE001
+        log(f"待抓详情队列不可用（{type(exc).__name__}），本次忽略")
+        return set()
+    slugs = data.get("slugs") if isinstance(data, dict) else None
+    return {str(s) for s in slugs or [] if s}
+
+
+def _save_pending(data_dir: Path, slugs: set[str]) -> None:
+    """把还没成功的重试队列落盘；空集合时删除文件。"""
+    path = data_dir / PENDING_FILE
+    if not slugs:
+        try:
+            os.unlink(_fs_path(path))
+        except OSError:
+            pass
+        return
+    _write_text(path, json.dumps({"slugs": sorted(slugs)}, ensure_ascii=False))
+
+
 def _detail_name(slug: str) -> str | None:
     """slug → 详情文件名；整句当 slug 的极端词条会超过文件名上限，直接跳过缓存。"""
     name = urllib.parse.quote(slug, safe="") + ".json"
@@ -298,14 +325,16 @@ def _detail_name(slug: str) -> str | None:
 
 
 def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: int = 0,
-                  refresh: set[str] | None = None) -> int:
-    """抓详情。只抓「缺缓存」和「updated_at 变更」的词条；refresh 里的旧缓存会先删掉。
+                  refresh: set[str] | None = None) -> tuple[int, set[str]]:
+    """抓详情。只抓「缺缓存」和「updated_at 变更 / 上次没抓成」的词条；成功后原子覆盖。
 
-    返回待抓总数（含本次因 limit 没抓的），便于日志里说明还差多少。
+    返回 (待抓总数（含本次因 limit 没抓的）, 本次已了结、不用再重试的 slug 集合)。
+    文件名超限的词条永远抓不了，也算「已了结」，免得重试队列里越积越多。
     """
     detail_dir = data_dir / "details"
     detail_dir.mkdir(parents=True, exist_ok=True)
     refresh = refresh or set()
+    resolved: set[str] = set()
 
     pending: list[tuple[str, str]] = []
     too_long = 0
@@ -313,6 +342,7 @@ def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: i
         name = _detail_name(slug)
         if name is None:
             too_long += 1
+            resolved.add(slug)
             continue
         path = detail_dir / name
         # 1.7.3 是「先 unlink 旧缓存，再排队」：中途被打断/断网时，本来完好的缓存已经
@@ -326,7 +356,7 @@ def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: i
         log(f"跳过 {too_long} 条 slug 过长（文件名超限）的词条")
     if not total:
         log("详情已是最新，无需抓取")
-        return 0
+        return 0, resolved
     todo = pending[:limit] if limit else pending
     log(f"待抓详情 {total} 条" + (f"，本次抓 {len(todo)} 条（上限 {limit}）" if limit and len(todo) < total else ""))
 
@@ -345,13 +375,14 @@ def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: i
                 # 会把解析失败当成「这条没详情」，词条内容就静默丢了。
                 _write_text(detail_dir / name, json.dumps(data, ensure_ascii=False))
                 ok += 1
+                resolved.add(slug)
             except OSError as exc:
                 fail += 1
                 log(f"  写盘失败（{type(exc).__name__}）：{slug[:30]}")
         if idx % 100 == 0 or idx == len(todo):
             log(f"详情进度 {idx}/{len(todo)}  成功 {ok} 失败 {fail}")
         time.sleep(sleep)
-    return total
+    return total, resolved
 
 
 def main() -> int:
@@ -405,16 +436,21 @@ def main() -> int:
     if args.list_only:
         return 0
 
-    # updated_at 变过的词条要重新抓详情
+    # updated_at 变过的词条要重新抓详情；上次抓失败/没抓完的也并进重试队列，
+    # 否则新的 updated_at 已被 write_index 落盘，下一轮就再也看不出「该重抓」。
     prev_map = {str(it.get("slug")): _updated_at(it) for it in prev}
-    refresh = {
+    changed = {
         str(it.get("slug"))
         for it in items
         if str(it.get("slug")) in prev_map and prev_map[str(it.get("slug"))] != _updated_at(it)
     }
+    pending = _load_pending(data_dir) & set(titles.values())
+    refresh = changed | pending
     if refresh:
-        log(f"需刷新详情 {len(refresh)} 条（updated_at 已变更）")
-    remaining = fetch_details(data_dir, titles, args.sleep, args.limit, refresh)
+        log(f"需刷新详情 {len(refresh)} 条（updated_at 已变更 {len(changed)} 条，上次待重试 {len(pending)} 条）")
+        _save_pending(data_dir, refresh)
+    remaining, resolved = fetch_details(data_dir, titles, args.sleep, args.limit, refresh)
+    _save_pending(data_dir, refresh - resolved)
     if remaining and args.limit and remaining > args.limit:
         log(f"还剩 {remaining - args.limit} 条详情未抓，下次继续（增量队列）")
     write_index(data_dir, items)

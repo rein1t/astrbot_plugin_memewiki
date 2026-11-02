@@ -229,7 +229,7 @@ def _retry_after(value: str | None, default: float = 3.0) -> float:
     "astrbot_plugin_memewiki",
     "local",
     "遇到不懂的网络梗时查本地梗字典与 cnmeme.wiki",
-    "1.7.4",
+    "1.7.5",
 )
 class MemeWiki(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -702,19 +702,21 @@ class MemeWiki(Star):
         return self._session
 
     async def terminate(self):
-        task = self._sync_task
-        if task is not None and not task.done():
-            task.cancel()
-            try:
-                # 1.7.3 只 cancel 不 await：热载时同步循环还挂在旧实例上继续跑。
-                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5)
-            except Exception:  # noqa: BLE001
-                pass
+        # 先取出并终止子进程，再取消等待任务；否则取消 communicate() 会先进入
+        # _run_sync_process 的 finally 清空 _sync_proc，使热重载漏掉仍在运行的孩子。
         proc = self._sync_proc
         if proc is not None and proc.returncode is None:
             try:
                 proc.kill()
                 await asyncio.wait_for(proc.wait(), timeout=5)
+            except Exception:  # noqa: BLE001
+                pass
+        task = self._sync_task
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                # 取消后等待任务收尾，避免旧实例继续持有同步任务。
+                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5)
             except Exception:  # noqa: BLE001
                 pass
         # 词库连接不缓存（见 _db），这里没有需要收尾的句柄
