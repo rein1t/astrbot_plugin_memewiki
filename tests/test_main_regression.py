@@ -33,14 +33,23 @@ def _load_main_probes():
         "_fs_path", "_replace_with_retry", "_write_text", "_ro_uri",
         "_strip_mentions", "_clean_text", "_extract_meme_query", "_asked_term",
         "_prefix_index", "_prefix_candidates", "_local_term_block", "_lookup_fast",
+        "_alias_target", "_scoped_load", "_scoped_payload", "_valid_scope",
+        "_scope_of", "_ensure_v1_backup", "_cache_get", "_cache_put",
     }
     wanted_constants = {
         "_EDGE_CHARS", "_AT_MENTION", "_WAKE_WORDS", "_ASK_PATTERN",
         "_BARE_PATTERN", "_BARE_STRIP", "_ASK_ABOUT", "_TERM_MISS",
         "_STOP_WORDS", "_PREFIX_SKIP", "_CHAT_EXACT", "_CHAT_PHRASES",
-        "_SENTQ_PATTERN", "_DEREF_PATTERN",
+        "_SENTQ_PATTERN", "_DEREF_PATTERN", "_SCOPE_RE",
+        "CACHE_TTL", "CACHE_MAX",
     }
     helpers = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted_methods]
+    module_consts = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            names = {t.id for t in node.targets if isinstance(t, ast.Name)}
+            if names & wanted_constants:
+                module_consts.append(node)
     body = []
     for node in cls.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in wanted_methods:
@@ -52,8 +61,9 @@ def _load_main_probes():
     probe = ast.ClassDef(name="Probe", bases=[], keywords=[], body=body, decorator_list=[])
     ast.fix_missing_locations(probe)
     ns = {"os": os, "Path": Path, "contextlib": contextlib, "time": time,
-          "re": re, "sqlite3": sqlite3, "asyncio": asyncio, "logger": mock.Mock()}
-    exec(compile(ast.Module(body=helpers + [probe], type_ignores=[]), str(MAIN_PATH), "exec"), ns)
+          "re": re, "sqlite3": sqlite3, "asyncio": asyncio, "json": json,
+          "logger": mock.Mock()}
+    exec(compile(ast.Module(body=module_consts + helpers + [probe], type_ignores=[]), str(MAIN_PATH), "exec"), ns)
     for helper in helpers:
         setattr(ns["Probe"], helper.name, staticmethod(ns[helper.name]))
     ns["Probe"]._prefix_cache = None
@@ -94,11 +104,12 @@ class MainQueryTests(unittest.TestCase):
 
     def test_lookup_fast_only_guesses_unique_prefix(self):
         p = Probe()
-        p._lookup_slang = lambda query: None
-        p._find_user_term = lambda query: None
+        p._lookup_slang = lambda query, scope="": None
+        p._find_user_term = lambda query, scope="": None
         p._slang = {}
         p._user_terms = {}
         p._aliases = {}
+        p._aliases_groups = {}
         p._titles = {"杂鱼健身": "one", "杂鱼文学": "two"}
         p._db = lambda: None
         async def local_lookup(title, strict=False):
@@ -112,8 +123,8 @@ class MainQueryTests(unittest.TestCase):
 
     def test_local_term_block_preserves_user_slang_fallback(self):
         p = Probe()
-        p._find_user_term = lambda text: ("猛攻区", {"meaning": "群里自定义术语"}) if text == "猛攻区" else None
-        p._lookup_slang = lambda text: "群内解释" if text == "群梗" else ""
+        p._find_user_term = lambda text, scope="": ("猛攻区", {"meaning": "群里自定义术语"}) if text == "猛攻区" else None
+        p._lookup_slang = lambda text, scope="": "群内解释" if text == "群梗" else ""
         self.assertIn("【群内黑话】猛攻区", p._local_term_block("猛攻区"))
         self.assertIn("【群内梗】群梗", p._local_term_block("群梗"))
         self.assertEqual(p._local_term_block("无匹配"), "")

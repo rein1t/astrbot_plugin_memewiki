@@ -50,6 +50,46 @@ UA = "AstrBot-memewiki/1.0"
 # 的判断（改文案就静默失效），统一提取成常量并由 lookup() 复用。
 MISS_SENTINEL = "词库里没有收录"
 
+# ---------------- 2.0：群隔离（scope）与 v2 存储 ----------------
+# scope 直接取 AstrBot 的 unified_msg_origin（如 aiocqhttp:GroupMessage:123456），
+# 私聊/无法识别时统一为空串 ""（代表全局）。外部传入的 scope 只接受这套字符，
+# 避免把它拼进 SQL/文件名时出现意外字符。
+_SCOPE_RE = re.compile(r"^[A-Za-z0-9_:.\-]{0,128}$")
+
+
+def _valid_scope(scope: Any) -> str:
+    text = str(scope or "").strip()
+    if not text:
+        return ""
+    return text if _SCOPE_RE.match(text) else ""
+
+
+def _scoped_load(raw: Any) -> tuple[dict, dict]:
+    """把 v1 扁平表或 v2 分组表统一读成 (global, groups)。
+
+    v1 没有 version 字段，整份就是全局表；v2 的 groups 里只保留合法 scope。
+    读不懂的一律按空表处理，绝不让旧文件把插件启动搞挂。
+    """
+    if isinstance(raw, dict) and raw.get("version") == 2:
+        glob = raw.get("global")
+        groups = raw.get("groups")
+        if isinstance(glob, dict) and isinstance(groups, dict):
+            clean: dict[str, dict] = {}
+            for scope, table in groups.items():
+                key = _valid_scope(scope)
+                if key and isinstance(table, dict):
+                    clean[key] = table
+            return glob, clean
+    return (raw if isinstance(raw, dict) else {}), {}
+
+
+def _scoped_payload(glob: dict, groups: dict[str, dict]) -> dict:
+    return {
+        "version": 2,
+        "global": glob,
+        "groups": {scope: table for scope, table in groups.items() if table},
+    }
+
 # 渲染用字体：按顺序找第一个能用的（Linux Noto → Windows/macOS 常见字体）
 _FONT_CANDIDATES_REG = [
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
@@ -265,10 +305,13 @@ class MemeWiki(Star):
         self._cards_dir = self._data_dir / "cards"
         self._slang = self._load_slang()
         self._titles: dict[str, str] = {}
+        # 2.0：全局表 + 每群覆盖表（v2 格式）；查询时本群优先、同名覆盖全局。
+        self._aliases_groups: dict[str, dict[str, str]] = {}
         self._aliases: dict[str, str] = {}
         # 「前缀 → 标题列表」索引，懒构建（6684 条实测 ~45ms），换库时置空重建。
         self._prefix_cache: dict[str, list[str]] | None = None
         self._load_local_index()
+        self._user_terms_groups: dict[str, dict[str, dict]] = {}
         self._user_terms: dict[str, dict] = self._load_user_terms()
         self._terms_lock = asyncio.Lock()
         self._aliases_lock = asyncio.Lock()
@@ -281,6 +324,7 @@ class MemeWiki(Star):
 
     def _register_web_apis(self) -> None:
         routes = [
+            ("/astrbot_plugin_memewiki/scopes", self._api_scopes, ["GET"], "列出有数据的群与全局"),
             ("/astrbot_plugin_memewiki/terms", self._api_terms_list, ["GET"], "列出自定义黑话"),
             ("/astrbot_plugin_memewiki/terms/save", self._api_terms_save, ["POST"], "新增或更新自定义黑话"),
             ("/astrbot_plugin_memewiki/terms/delete", self._api_terms_delete, ["POST"], "删除自定义黑话"),
@@ -294,7 +338,7 @@ class MemeWiki(Star):
                 self.context.register_web_api(route, handler, methods, desc)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[memewiki] 注册接口 {route} 失败: {exc}")
-        logger.info("[memewiki] 已注册 WebUI 接口：terms / aliases / titles")
+        logger.info("[memewiki] 已注册 WebUI 接口：scopes / terms / aliases / titles")
 
     @staticmethod
     def _term_row(name: str, entry: dict) -> dict:
@@ -306,29 +350,50 @@ class MemeWiki(Star):
             "ts": str(entry.get("ts") or ""),
         }
 
-    async def _api_terms_list(self):
-        items = [
-            self._term_row(name, entry)
-            for name, entry in sorted(
-                self._user_terms.items(),
-                key=lambda kv: str(kv[1].get("ts") or ""),
-                reverse=True,
+    async def _api_scopes(self):
+        """给面板的 scope 选择器：全局 + 所有有群黑话/群别名的群。"""
+        items = [{"scope": "", "label": "全局", "count": len(self._user_terms)}]
+        scopes = set(self._user_terms_groups) | set(self._aliases_groups)
+        for scope in sorted(scopes):
+            if not scope:
+                continue
+            items.append(
+                {
+                    "scope": scope,
+                    "label": self._scope_label(scope),
+                    "count": len(self._user_terms_groups.get(scope) or {}),
+                }
             )
-        ]
         return jsonify({"status": "ok", "count": len(items), "items": items})
+
+    async def _api_terms_list(self):
+        scope = _valid_scope(str(request.args.get("scope") or ""))
+        bucket = (self._user_terms_groups.get(scope) or {}) if scope else self._user_terms
+        items = []
+        for name, entry in sorted(
+            bucket.items(),
+            key=lambda kv: str(kv[1].get("ts") or ""),
+            reverse=True,
+        ):
+            row = self._term_row(name, entry)
+            row["scope"] = scope
+            items.append(row)
+        return jsonify({"status": "ok", "scope": scope, "count": len(items), "items": items})
 
     async def _api_terms_save(self):
         data = (await request.get_json(silent=True)) or {}
         name = str(data.get("name") or "").strip()
         meaning = str(data.get("meaning") or "").strip()
+        scope = _valid_scope(str(data.get("scope") or ""))
         if not (1 < len(name) <= 16):
             return jsonify({"status": "error", "message": "名称要 2–16 个字"}), 400
         if not meaning or len(meaning) > 300:
             return jsonify({"status": "error", "message": "含义要 1–300 个字"}), 400
 
+        bucket = self._terms_bucket(scope)
         async with self._terms_lock:
-            existed = name in self._user_terms
-            self._user_terms[name] = {
+            existed = name in bucket
+            bucket[name] = {
                 "meaning": meaning,
                 "author": "webui",
                 "author_name": "WebUI",
@@ -336,34 +401,39 @@ class MemeWiki(Star):
             }
             await asyncio.to_thread(self._save_user_terms)
         self._invalidate_term_cache()
-        logger.info(f"[memewiki] WebUI {'更新' if existed else '新增'}黑话: {name}")
-        return jsonify({"status": "ok", "existed": existed, "count": len(self._user_terms)})
+        logger.info(f"[memewiki] WebUI {'更新' if existed else '新增'}黑话: {name} scope={scope or '-'}")
+        return jsonify({"status": "ok", "existed": existed, "scope": scope, "count": len(bucket)})
 
     async def _api_terms_delete(self):
         data = (await request.get_json(silent=True)) or {}
         name = str(data.get("name") or "").strip()
+        scope = _valid_scope(str(data.get("scope") or ""))
+        bucket = self._terms_bucket(scope)
         async with self._terms_lock:
-            if name not in self._user_terms:
+            if name not in bucket:
                 return jsonify({"status": "error", "message": f"没有「{name}」这条黑话"}), 404
-            self._user_terms.pop(name, None)
+            bucket.pop(name, None)
             await asyncio.to_thread(self._save_user_terms)
         self._invalidate_term_cache()
-        logger.info(f"[memewiki] WebUI 删除黑话: {name}")
-        return jsonify({"status": "ok", "count": len(self._user_terms)})
+        logger.info(f"[memewiki] WebUI 删除黑话: {name} scope={scope or '-'}")
+        return jsonify({"status": "ok", "scope": scope, "count": len(bucket)})
 
     # ---------------- WebUI：别名接口 ----------------
 
     async def _api_aliases_list(self):
+        scope = _valid_scope(str(request.args.get("scope") or ""))
+        bucket = (self._aliases_groups.get(scope) or {}) if scope else self._aliases
         items = [
-            {"alias": alias, "target": target}
-            for alias, target in sorted(self._aliases.items())
+            {"alias": alias, "target": target, "scope": scope}
+            for alias, target in sorted(bucket.items())
         ]
-        return jsonify({"status": "ok", "count": len(items), "items": items})
+        return jsonify({"status": "ok", "scope": scope, "count": len(items), "items": items})
 
     async def _api_aliases_save(self):
         data = (await request.get_json(silent=True)) or {}
         alias = str(data.get("alias") or "").strip()
         target = str(data.get("target") or "").strip()
+        scope = _valid_scope(str(data.get("scope") or ""))
         if not (1 < len(alias) <= 16):
             return jsonify({"status": "error", "message": "叫法要 2–16 个字"}), 400
         if not (1 <= len(target) <= 80):
@@ -378,26 +448,31 @@ class MemeWiki(Star):
                 "message": f"「{alias}」本身就是词库标题，直接说就能查到，不用加别名",
             }), 400
 
+        bucket = self._aliases_bucket(scope)
         async with self._aliases_lock:
-            existed = alias in self._aliases
-            self._aliases[alias] = target
+            existed = alias in bucket
+            bucket[alias] = target
             await asyncio.to_thread(self._save_aliases)
         # 别名只影响取词，清掉缓存让新别名立刻生效
         self._invalidate_term_cache()
-        logger.info(f"[memewiki] WebUI {'更新' if existed else '新增'}别名: {alias} → {target}")
-        return jsonify({"status": "ok", "existed": existed, "count": len(self._aliases)})
+        logger.info(
+            f"[memewiki] WebUI {'更新' if existed else '新增'}别名: {alias} → {target} scope={scope or '-'}"
+        )
+        return jsonify({"status": "ok", "existed": existed, "scope": scope, "count": len(bucket)})
 
     async def _api_aliases_delete(self):
         data = (await request.get_json(silent=True)) or {}
         alias = str(data.get("alias") or "").strip()
+        scope = _valid_scope(str(data.get("scope") or ""))
+        bucket = self._aliases_bucket(scope)
         async with self._aliases_lock:
-            if alias not in self._aliases:
+            if alias not in bucket:
                 return jsonify({"status": "error", "message": f"没有「{alias}」这条别名"}), 404
-            target = self._aliases.pop(alias, "")
+            target = bucket.pop(alias, "")
             await asyncio.to_thread(self._save_aliases)
         self._invalidate_term_cache()
-        logger.info(f"[memewiki] WebUI 删除别名: {alias}（原指向 {target}）")
-        return jsonify({"status": "ok", "count": len(self._aliases)})
+        logger.info(f"[memewiki] WebUI 删除别名: {alias}（原指向 {target}）scope={scope or '-'}")
+        return jsonify({"status": "ok", "scope": scope, "count": len(bucket)})
 
     async def _api_titles_search(self):
         """给前端挑「指向的标题」用：按包含关系捞库里的标题，最多 12 条。"""
@@ -600,12 +675,112 @@ class MemeWiki(Star):
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f"[memewiki] 迁移 {name} 失败: {exc}")
 
+    # ---------------- 2.0：scope 与 v2 存储 ----------------
+
+    @staticmethod
+    def _scope_of(event) -> str:
+        """群消息取 unified_msg_origin 做 scope；私聊/识别失败返回 ""（全局）。
+
+        AstrBot 的群消息 origin 形如 ``aiocqhttp:GroupMessage:123456``。
+        先看 get_group_id()，再看 origin 里的 GroupMessage，避免某些适配器
+        只提供其中一个。scope 只用于本插件的数据隔离，不写进任何对外文案。
+        """
+        try:
+            gid = event.get_group_id()
+        except Exception:  # noqa: BLE001
+            gid = None
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        if gid:
+            if ":GroupMessage:" in umo:
+                return _valid_scope(umo)
+            return _valid_scope(f"group:{gid}")
+        if ":GroupMessage:" in umo:
+            return _valid_scope(umo)
+        return ""
+
+    @staticmethod
+    def _scope_label(scope: str) -> str:
+        return "本群" if scope else "全局"
+
+    @staticmethod
+    def _backup_previous(path: Path) -> None:
+        """留一份上一版 .bak；写失败不影响主流程。"""
+        try:
+            if path.exists():
+                backup = path.with_name(path.name + ".bak")
+                backup.write_text(path.read_text(encoding="utf-8-sig"), encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 备份 {path.name} 失败: {exc}")
+
+    def _ensure_v1_backup(self, path: Path) -> None:
+        """首次从 v1 升 v2 前留一份 .v1.bak，之后永不覆盖。
+
+        注意：不能只在“文件存在”时备份——如果 .bak 已经被后续写入覆盖，
+        回滚 v1 就找不到原始扁平表了，所以单独留一个 .v1.bak。
+        """
+        try:
+            if not path.exists():
+                return
+            backup = path.with_name(path.name + ".v1.bak")
+            if backup.exists():
+                return
+            text = path.read_text(encoding="utf-8-sig")
+            try:
+                data = json.loads(text)
+            except Exception:  # noqa: BLE001
+                data = None
+            if isinstance(data, dict) and data.get("version") == 2:
+                return
+            _write_text(backup, text)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 备份 v1 文件 {path.name} 失败: {exc}")
+
+    def _terms_bucket(self, scope: str) -> dict[str, dict]:
+        """写黑话时落到哪个表：有 scope 写本群，否则写全局。"""
+        if scope:
+            return self._user_terms_groups.setdefault(scope, {})
+        return self._user_terms
+
+    def _aliases_bucket(self, scope: str) -> dict[str, str]:
+        if scope:
+            return self._aliases_groups.setdefault(scope, {})
+        return self._aliases
+
+    def _effective_terms(self, scope: str) -> dict[str, dict]:
+        table = dict(self._user_terms)
+        if scope:
+            table.update(self._user_terms_groups.get(scope) or {})
+        return table
+
+    def _effective_aliases(self, scope: str) -> dict[str, str]:
+        table = dict(self._aliases)
+        if scope:
+            table.update(self._aliases_groups.get(scope) or {})
+        return table
+
+    def _alias_target(self, alias: str, scope: str = "") -> str:
+        if scope:
+            target = (getattr(self, "_aliases_groups", {}).get(scope) or {}).get(alias)
+            if target:
+                return target
+        return self._aliases.get(alias) or ""
+
     def _load_user_terms(self) -> dict[str, dict]:
         try:
             data = json.loads(self._terms_path.read_text(encoding="utf-8-sig"))
-            if isinstance(data, dict):
-                logger.info(f"[memewiki] 载入自定义黑话 {len(data)} 条（{self._terms_path}）")
-                return {str(k): v for k, v in data.items() if isinstance(v, dict)}
+            glob, groups = _scoped_load(data)
+            self._user_terms_groups = {
+                scope: {str(k): v for k, v in table.items() if isinstance(v, dict)}
+                for scope, table in groups.items()
+            }
+            out = {str(k): v for k, v in glob.items() if isinstance(v, dict)}
+            group_count = sum(len(table) for table in self._user_terms_groups.values())
+            if out or group_count:
+                logger.info(
+                    f"[memewiki] 载入自定义黑话 {len(out)} 条全局 / {group_count} 条群"
+                    f"（{self._terms_path}）"
+                )
+            return out
         except FileNotFoundError:
             pass
         except Exception as exc:
@@ -613,45 +788,49 @@ class MemeWiki(Star):
         return {}
 
     def _save_user_terms(self) -> None:
-        # 留一份上一版备份，误删/覆盖时能捞回来
-        try:
-            if self._terms_path.exists():
-                backup = self._terms_path.with_name(self._terms_path.name + ".bak")
-                backup.write_text(self._terms_path.read_text(encoding="utf-8-sig"), encoding="utf-8")
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[memewiki] 备份黑话文件失败: {exc}")
-        _write_text(self._terms_path, json.dumps(self._user_terms, ensure_ascii=False, indent=2))
+        # 留一份上一版备份，误删/覆盖时能捞回来；再单独留一份升级前的 v1。
+        self._backup_previous(self._terms_path)
+        self._ensure_v1_backup(self._terms_path)
+        payload = _scoped_payload(self._user_terms, self._user_terms_groups)
+        _write_text(
+            self._terms_path,
+            json.dumps(payload, ensure_ascii=False, indent=2),
+        )
 
     def _invalidate_term_cache(self, name: str = "") -> None:
-        """黑话增删改后清掉相关缓存。
+        """黑话/别名增删改后清掉相关缓存。
 
-        _miss_cache 是"未命中"缓存（10 分钟），如果不清，刚加的黑话
-        在最长 10 分钟内仍然查不到——用户会以为没生效。
+        2.0 起缓存键是 (scope, query)，这里直接整表清空——写操作很少，
+        比起按 scope 精确删，整表清更不容易漏（漏一个就会串群）。
         """
         try:
-            if name:
-                self._cache.pop(name, None)
-                self._miss_cache.pop(name, None)
-            else:
-                self._cache.clear()
-                self._miss_cache.clear()
+            self._cache.clear()
+            self._miss_cache.clear()
         except Exception:  # noqa: BLE001
             pass
 
-    def _find_user_term(self, query: str) -> tuple[str, dict] | None:
-        """自定义黑话只认精确词，或"完整词出现在句子里"。"""
+    def _find_user_term(self, query: str, scope: str = "") -> tuple[str, dict] | None:
+        """自定义黑话只认精确词，或"完整词出现在句子里"；本群优先于全局。"""
         q = (query or "").strip()
-        if not q or not self._user_terms:
+        if not q:
             return None
-        if q in self._user_terms:
-            return q, self._user_terms[q]
-        best = None
-        for name in self._user_terms:
-            if len(name) >= 2 and name in q:
-                if best is None or len(name) > len(best):
-                    best = name
-        if best:
-            return best, self._user_terms[best]
+        tables = []
+        if scope:
+            group = self._user_terms_groups.get(scope) or {}
+            if group:
+                tables.append(group)
+        if self._user_terms:
+            tables.append(self._user_terms)
+        for table in tables:
+            if q in table:
+                return q, table[q]
+            best = None
+            for name in table:
+                if len(name) >= 2 and name in q:
+                    if best is None or len(name) > len(best):
+                        best = name
+            if best:
+                return best, table[best]
         return None
 
     @staticmethod
@@ -723,13 +902,13 @@ class MemeWiki(Star):
         if self._session and not self._session.closed:
             await self._session.close()
 
-    def _cache_get(self, key: str) -> str | None:
+    def _cache_get(self, key: tuple[str, str] | str) -> str | None:
         hit = self._cache.get(key)
         if hit and hit[0] > time.time():
             return hit[1]
         return None
 
-    def _cache_put(self, key: str, value: str):
+    def _cache_put(self, key: tuple[str, str] | str, value: str):
         if len(self._cache) >= CACHE_MAX:
             oldest = min(self._cache.items(), key=lambda kv: kv[1][0])[0]
             self._cache.pop(oldest, None)
@@ -748,10 +927,11 @@ class MemeWiki(Star):
 
     # ---------------- 本地群梗 ----------------
 
-    def _lookup_slang(self, query: str) -> str | None:
+    def _lookup_slang(self, query: str, scope: str = "") -> str | None:
         q = query.strip()
         if not q:
             return None
+        # 随包群梗表是全局只读数据（2.0 不按群拆），scope 参数只为统一签名。
         if q in self._slang:
             return self._slang[q]
         # 1.7.3 按字典序首个命中就返回：同一句里能命中多个词时结果不稳定。
@@ -959,6 +1139,7 @@ class MemeWiki(Star):
 
         和黑话表（user_terms.json）分开：黑话回答「这个词什么意思」，别名回答
         「这个词其实是哪个词条」。文件不存在就当没有，别名是可选功能。
+        2.0 兼容 v1 扁平表（视为全局）和 v2 分组表。
         """
         try:
             data = json.loads(self._aliases_path.read_text(encoding="utf-8-sig"))
@@ -970,28 +1151,33 @@ class MemeWiki(Star):
         if not isinstance(data, dict):
             logger.warning('[memewiki] 别名表格式不对，应为 {"叫法": "正式标题"} 的对象')
             return {}
-        out: dict[str, str] = {}
-        for alias, target in data.items():
-            alias = str(alias).strip()
-            target = str(target).strip()
-            if not alias or not target or alias == target:
-                continue
-            out[alias] = target
-        if out:
-            logger.info(f"[memewiki] 别名表 {len(out)} 条（{self._aliases_path}）")
+        glob, groups = _scoped_load(data)
+
+        def clean(table: dict) -> dict[str, str]:
+            out: dict[str, str] = {}
+            for alias, target in table.items():
+                alias = str(alias).strip()
+                target = str(target).strip()
+                if not alias or not target or alias == target:
+                    continue
+                out[alias] = target
+            return out
+
+        self._aliases_groups = {scope: clean(table) for scope, table in groups.items()}
+        out = clean(glob)
+        total = len(out) + sum(len(t) for t in self._aliases_groups.values())
+        if total:
+            logger.info(f"[memewiki] 别名表 {total} 条（{self._aliases_path}）")
         return out
 
     def _save_aliases(self) -> None:
-        """写回别名表：先留一份 .bak，再用临时文件原子替换（同黑话表的做法）。"""
-        try:
-            if self._aliases_path.exists():
-                backup = self._aliases_path.with_name(self._aliases_path.name + ".bak")
-                backup.write_text(self._aliases_path.read_text(encoding="utf-8-sig"), encoding="utf-8")
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[memewiki] 备份别名表失败: {exc}")
+        """写回别名表：先留 .bak / 升级前 .v1.bak，再原子替换（同黑话表）。"""
+        self._backup_previous(self._aliases_path)
+        self._ensure_v1_backup(self._aliases_path)
+        payload = _scoped_payload(self._aliases, self._aliases_groups)
         _write_text(
             self._aliases_path,
-            json.dumps(self._aliases, ensure_ascii=False, indent=2, sort_keys=True),
+            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True),
         )
 
     def _title_exists(self, query: str) -> bool:
@@ -1275,7 +1461,7 @@ class MemeWiki(Star):
         return MemeWiki._clip("\n".join(f"{i}. {row}" for i, row in enumerate(rows, 1)), limit)
 
     def _entry_data(self, item: dict, q: str, note: str = "",
-                    extra_titles: list[str] | None = None) -> dict[str, Any]:
+                    extra_titles: list[str] | None = None, scope: str = "") -> dict[str, Any]:
         body = self._html_to_text(item.get("content_html") or "") or (item.get("summary") or "")
         sections = self._split_sections(body)
         usage = sections.get("usage") or ""
@@ -1406,8 +1592,8 @@ class MemeWiki(Star):
         note = "" if title.strip() == query.strip() else f"（没有同名条目，这条标题是「{title}」）\n"
         return self._entry_data(item, query, note)
 
-    async def _find(self, query: str, strict: bool = False) -> dict | None:
-        hit = self._find_user_term(query)
+    async def _find(self, query: str, strict: bool = False, scope: str = "") -> dict | None:
+        hit = self._find_user_term(query, scope=scope)
         if hit:
             name, entry = hit
             return self._user_term_data(name, entry)
@@ -1441,37 +1627,37 @@ class MemeWiki(Star):
 
     # ---------------- 对外接口 ----------------
 
-    async def lookup(self, query: str, strict: bool = False) -> str:
+    async def lookup(self, query: str, strict: bool = False, scope: str = "") -> str:
         query = (query or "").strip()
         if not query:
             return "查询词为空。"
 
-        cached = self._cache_get(query)
+        cached = self._cache_get((scope, query))
         if cached:
             return cached
 
-        slang = self._lookup_slang(query)
+        slang = self._lookup_slang(query, scope=scope)
         if slang:
             text = f"【群内梗】{query}\n{slang}"
-            self._cache_put(query, text)
+            self._cache_put((scope, query), text)
             return text
 
         # 自定义黑话优先级最高（用户自己编的，比 wiki 更贴近群）
-        hit = self._find_user_term(query)
+        hit = self._find_user_term(query, scope=scope)
         if hit:
             name, entry = hit
             uid = str(entry.get("author") or "")
             nick = str(entry.get("author_name") or "")
             who = f"{uid} / {nick}" if (uid and nick) else (uid or nick or "群友")
             text = (f"【群内黑话】{name}\n{entry.get('meaning', '')}\n（由 {who} 定义）")
-            self._cache_put(query, text)
+            self._cache_put((scope, query), text)
             return text
 
         # 先查本地全量字典（毫秒级），未命中再走在线检索
-        data = await self._find(query, strict=strict)
+        data = await self._find(query, strict=strict, scope=scope)
         if data:
             text = self._entry_text(data, for_llm=True)
-            self._cache_put(query, text)
+            self._cache_put((scope, query), text)
             return text
 
         return f"{MISS_SENTINEL}「{query}」。这可能是刚出现的新梗、群内自造词，或者拼写不对。"
@@ -1494,7 +1680,7 @@ class MemeWiki(Star):
             query(string): 要查的梗或词语，尽量简短，例如"大水理论""寿来""狗东"。
         """
         try:
-            return await self.lookup(query)
+            return await self.lookup(query, scope=self._scope_of(event))
         except Exception as exc:
             logger.error(f"[memewiki] 查询异常: {exc}")
             return "梗词库暂时查不了，先按字面理解或说不知道。"
@@ -1511,7 +1697,7 @@ class MemeWiki(Star):
             yield event.plain_result("用法：/梗 <词>")
             return
 
-        data = await self._find(term)
+        data = await self._find(term, scope=self._scope_of(event))
         if not data:
             yield event.plain_result(f"词库里没有收录「{term}」。")
             return
@@ -1532,51 +1718,98 @@ class MemeWiki(Star):
 
     @filter.command("黑话")
     async def slang_cmd(self, event: AstrMessageEvent):
-        """新增/查看自定义黑话：/黑话 名称 含义 | /黑话 列表 | /黑话 删除 名称"""
+        """新增/查看自定义黑话：/黑话 名称 含义 | /黑话 列表 | /黑话 删除 名称
+
+        2.0 起默认写当前群；加 `全局` 前缀才写全局（需管理员）。
+        """
         raw = re.sub(r"^/?黑话\s*", "", (event.message_str or "").strip()).strip()
+        scope = self._scope_of(event)
         if not raw:
             yield event.plain_result(
                 "用法：\n"
-                "/黑话 <名称> <含义>   记一条群内黑话\n"
-                "/黑话 列表             看看都记了啥\n"
-                "/黑话 删除 <名称>      删掉一条（管理员）"
+                "/黑话 <名称> <含义>   记一条本群黑话\n"
+                "/黑话 列表             看本群 + 全局\n"
+                "/黑话 删除 <名称>      删掉一条（管理员）\n"
+                "/黑话 全局 <名称> <含义>  记到全局（管理员）\n"
+                "/黑话 删除 全局 <名称>    删全局（管理员）"
             )
             return
 
         if raw in ("列表", "list", "清单"):
-            if not self._user_terms:
+            lines: list[str] = []
+            group = (self._user_terms_groups.get(scope) or {}) if scope else {}
+            shown = 0
+            if group:
+                items = sorted(group.items(), key=lambda kv: kv[1].get("ts", ""), reverse=True)
+                lines.append(f"本群 {len(items)} 条黑话：")
+                for name, entry in items:
+                    if shown >= 40:
+                        break
+                    uid = str(entry.get("author") or "")
+                    nick = str(entry.get("author_name") or "")
+                    who = f"{uid} / {nick}" if (uid and nick) else (uid or nick or "群友")
+                    lines.append(f"· [群] {name}：{str(entry.get('meaning'))[:40]}（{who}）")
+                    shown += 1
+            if self._user_terms:
+                items = sorted(
+                    self._user_terms.items(), key=lambda kv: kv[1].get("ts", ""), reverse=True
+                )
+                lines.append(f"全局 {len(items)} 条黑话：")
+                for name, entry in items:
+                    if shown >= 40:
+                        break
+                    uid = str(entry.get("author") or "")
+                    nick = str(entry.get("author_name") or "")
+                    who = f"{uid} / {nick}" if (uid and nick) else (uid or nick or "群友")
+                    lines.append(f"· [全局] {name}：{str(entry.get('meaning'))[:40]}（{who}）")
+                    shown += 1
+            if not lines:
                 yield event.plain_result("还没人加过黑话。用 /黑话 <名称> <含义> 加一条。")
                 return
-            items = sorted(self._user_terms.items(), key=lambda kv: kv[1].get("ts", ""), reverse=True)
-            lines = [f"共 {len(items)} 条自定义黑话："]
-            for name, entry in items[:40]:
-                uid = str(entry.get("author") or "")
-                nick = str(entry.get("author_name") or "")
-                who = f"{uid} / {nick}" if (uid and nick) else (uid or nick or "群友")
-                lines.append(f"· {name}：{str(entry.get('meaning'))[:40]}（{who}）")
-            if len(items) > 40:
-                lines.append(f"…… 还有 {len(items) - 40} 条")
+            total = len(group) + len(self._user_terms)
+            if total > shown:
+                lines.append(f"…… 还有 {total - shown} 条")
             yield event.plain_result("\n".join(lines))
             return
 
         if raw.startswith("删除") or raw.startswith("删 "):
+            name = re.sub(r"^删除?\s*", "", raw).strip()
+            is_global = name.startswith("全局") and (name == "全局" or name[2:3].isspace())
+            if is_global:
+                name = name[2:].strip()
+            if not is_global and not scope:
+                is_global = True   # 私聊没有“本群”，只能操作全局
             if not event.is_admin():
                 yield event.plain_result("删除黑话只有管理员能用。")
                 return
-            name = re.sub(r"^删除?\s*", "", raw).strip()
+            bucket = self._user_terms if is_global else self._terms_bucket(scope)
             async with self._terms_lock:
-                existed = name in self._user_terms
+                existed = name in bucket
                 if existed:
-                    self._user_terms.pop(name, None)
+                    bucket.pop(name, None)
                     await asyncio.to_thread(self._save_user_terms)
             if not existed:
                 # yield 不能在锁里：生成器在 yield 处挂起，锁会一直被占着。
-                yield event.plain_result(f"没有「{name}」这条黑话。")
+                where = "全局" if is_global else "本群"
+                yield event.plain_result(f"{where}没有「{name}」这条黑话。")
                 return
-            # 1.7.3 删完不清缓存：删掉的词在 6 小时缓存里还能查到。
             self._invalidate_term_cache()
-            yield event.plain_result(f"已删除「{name}」。")
+            yield event.plain_result(
+                f"已删除{'全局' if is_global else '本群'}黑话「{name}」。"
+            )
             return
+
+        is_global = raw.startswith("全局") and (raw == "全局" or raw[2:3].isspace())
+        if is_global:
+            raw = raw[2:].strip()
+        if not raw:
+            yield event.plain_result("还差内容。格式：/黑话 [全局] <名称> <含义>")
+            return
+        if is_global and not event.is_admin():
+            yield event.plain_result("写全局黑话只有管理员能用。")
+            return
+        if not is_global and not scope:
+            is_global = True
 
         parts = raw.split(maxsplit=1)
         name = parts[0].strip().strip("：:，,")
@@ -1592,9 +1825,10 @@ class MemeWiki(Star):
             return
 
         uid, nick = self._sender_identity(event)
+        bucket = self._user_terms if is_global else self._terms_bucket(scope)
         async with self._terms_lock:
-            existed = name in self._user_terms
-            self._user_terms[name] = {
+            existed = name in bucket
+            bucket[name] = {
                 "meaning": meaning,
                 "author": uid,
                 "author_name": nick,
@@ -1603,10 +1837,14 @@ class MemeWiki(Star):
             await asyncio.to_thread(self._save_user_terms)
         self._invalidate_term_cache()
 
-        logger.info(f"[memewiki] {'更新' if existed else '新增'}黑话: {name} = {meaning[:40]} by {uid}({nick})")
+        logger.info(
+            f"[memewiki] {'更新' if existed else '新增'}黑话: {name} = {meaning[:40]}"
+            f" by {uid}({nick}) scope={scope or '-'}"
+        )
+        where = "全局" if is_global else "本群"
         yield event.plain_result(
-            f"已{'更新' if existed else '记下'}「{name}」：{meaning}\n"
-            f"记录人：{uid} / {nick}｜共 {len(self._user_terms)} 条自定义黑话。"
+            f"已{'更新' if existed else '记下'}{where}黑话「{name}」：{meaning}\n"
+            f"记录人：{uid} / {nick}｜{where}共 {len(bucket)} 条。"
         )
 
     # ---------------- 别名（另一个叫法 → 词库里的标题） ----------------
@@ -1615,47 +1853,81 @@ class MemeWiki(Star):
     async def alias_cmd(self, event: AstrMessageEvent):
         """别名管理：/别名 叫法 标题 | /别名 列表 | /别名 删除 叫法"""
         raw = re.sub(r"^/?别名\s*", "", (event.message_str or "").strip()).strip()
+        scope = self._scope_of(event)
         if not raw:
             yield event.plain_result(
                 "用法：\n"
                 "/别名 <叫法> <词库标题>   给已有的梗起个别名\n"
-                "/别名 列表                看看设了哪些\n"
+                "/别名 列表                看本群 + 全局\n"
                 "/别名 删除 <叫法>         删掉一条（管理员）\n"
+                "/别名 全局 <叫法> <标题>  记到全局（管理员）\n"
                 "例：/别名 mj MJ　｜　/别名 大电影 Absolute Cinema / 绝对电影感"
             )
             return
 
         if raw in ("列表", "list", "清单"):
-            if not self._aliases:
+            group = (self._aliases_groups.get(scope) or {}) if scope else {}
+            if not group and not self._aliases:
                 yield event.plain_result("还没设过别名。用 /别名 <叫法> <词库标题> 加一条。")
                 return
-            items = sorted(self._aliases.items())
-            lines = [f"共 {len(items)} 条别名："]
-            for alias, target in items[:40]:
-                lines.append(f"· {alias} → {target}")
-            if len(items) > 40:
-                lines.append(f"…… 还有 {len(items) - 40} 条")
+            lines: list[str] = []
+            shown = 0
+            if group:
+                lines.append(f"本群 {len(group)} 条别名：")
+                for alias, target in sorted(group.items()):
+                    if shown >= 40:
+                        break
+                    lines.append(f"· [群] {alias} → {target}")
+                    shown += 1
+            if self._aliases:
+                lines.append(f"全局 {len(self._aliases)} 条别名：")
+                for alias, target in sorted(self._aliases.items()):
+                    if shown >= 40:
+                        break
+                    lines.append(f"· [全局] {alias} → {target}")
+                    shown += 1
+            total = len(group) + len(self._aliases)
+            if total > shown:
+                lines.append(f"…… 还有 {total - shown} 条")
             yield event.plain_result("\n".join(lines))
             return
 
         if raw.startswith("删除") or raw.startswith("删 "):
+            alias = re.sub(r"^删除?\s*", "", raw).strip()
+            is_global = alias.startswith("全局") and (alias == "全局" or alias[2:3].isspace())
+            if is_global:
+                alias = alias[2:].strip()
+            if not is_global and not scope:
+                is_global = True
             if not event.is_admin():
                 yield event.plain_result("删除别名只有管理员能用。")
                 return
-            alias = re.sub(r"^删除?\s*", "", raw).strip()
+            bucket = self._aliases if is_global else self._aliases_bucket(scope)
             async with self._aliases_lock:
-                existed = alias in self._aliases
-                target = self._aliases.pop(alias, "") if existed else ""
+                existed = alias in bucket
+                target = bucket.pop(alias, "") if existed else ""
                 if existed:
                     await asyncio.to_thread(self._save_aliases)
             if not existed:
-                yield event.plain_result(f"没有「{alias}」这条别名。")
+                where = "全局" if is_global else "本群"
+                yield event.plain_result(f"{where}没有「{alias}」这条别名。")
                 return
             self._invalidate_term_cache()
-            logger.info(f"[memewiki] 删除别名: {alias}（原指向 {target}）")
-            yield event.plain_result(f"已删除别名「{alias}」（原来指向「{target}」）。")
+            logger.info(f"[memewiki] 删除别名: {alias}（原指向 {target}）scope={scope or '-'}")
+            yield event.plain_result(
+                f"已删除{'全局' if is_global else '本群'}别名「{alias}」（原来指向「{target}」）。"
+            )
             return
 
+        is_global = False
+        if raw.startswith("全局") and (raw == "全局" or raw[2:3].isspace()):
+            is_global = True
+            raw = raw[2:].strip()
+        elif not scope:
+            is_global = True
+        if not raw:
+            yield event.plain_result("还差叫法。格式：/别名 全局 <叫法> <词库标题>")
+            return
         parts = raw.split(maxsplit=1)
         alias = parts[0].strip().strip("：:，,")
         target = parts[1].strip() if len(parts) > 1 else ""
@@ -1678,16 +1950,25 @@ class MemeWiki(Star):
             yield event.plain_result(f"词库里没有「{target}」这个标题，别名就没法指过去。{hint}")
             return
 
+        if is_global and not event.is_admin():
+            yield event.plain_result("设置全局别名只有管理员能用。")
+            return
+
         uid, nick = self._sender_identity(event)
+        bucket = self._aliases if is_global else self._aliases_bucket(scope)
         async with self._aliases_lock:
-            existed = alias in self._aliases
-            self._aliases[alias] = target
+            existed = alias in bucket
+            bucket[alias] = target
             await asyncio.to_thread(self._save_aliases)
         self._invalidate_term_cache()
-        logger.info(f"[memewiki] {'更新' if existed else '新增'}别名: {alias} → {target} by {uid}({nick})")
+        where = "全局" if is_global else "本群"
+        logger.info(
+            f"[memewiki] {'更新' if existed else '新增'}别名: {alias} → {target} "
+            f"by {uid}({nick}) scope={scope or '-'} global={is_global}"
+        )
         yield event.plain_result(
-            f"已{'更新' if existed else '记下'}别名「{alias}」→「{target}」\n"
-            f"以后有人只说「{alias}」，就按「{target}」这条词条理解。共 {len(self._aliases)} 条别名。"
+            f"已{'更新' if existed else '记下'}{where}别名「{alias}」→「{target}」\n"
+            f"以后有人只说「{alias}」，就按「{target}」这条词条理解。共 {len(bucket)} 条{where}别名。"
         )
 
     # ---------------- 检索存档 ----------------
@@ -2323,9 +2604,9 @@ class MemeWiki(Star):
             "如果不确定它是什么意思：别硬解释、别编，最多反问一句「这什么梗」，或者顺着上下文别接这个点。"
         )
 
-    def _remember_hit(self, query: str, ref: str, now: float) -> None:
+    def _remember_hit(self, query: str, ref: str, now: float, scope: str = "") -> None:
         """记住这次的搜索结果：10 分钟内同一个词直接复用，不再联网。"""
-        self._hit_cache[query] = (now + self._HIT_TTL, ref)
+        self._hit_cache[(scope, query)] = (now + self._HIT_TTL, ref)
         # 1.7.3 只在 len>400 时「清已经过期的」，可缓存里的都还没过期——
         # 结果就是永远清不掉，上限形同虚设。这里补一步按过期时间硬淘汰。
         if len(self._hit_cache) > 400:
@@ -2677,7 +2958,7 @@ class MemeWiki(Star):
             return None
 
     async def _gate_llm(
-        self, raw: str, query: str, candidates: list[str] | None = None
+        self, raw: str, query: str, candidates: list[str] | None = None, scope: str = ""
     ) -> tuple[bool | None, str]:
         """LLM 守门人：这条消息值不值得查梗。
 
@@ -2691,7 +2972,7 @@ class MemeWiki(Star):
         # 1.7.3 把整段 raw[:120] 塞进 key：缓存键长度跟着消息走，一次刷屏就多出
         # 几百字的长键。用 sha1 折成定长。
         raw_key = hashlib.sha1((raw or "").encode("utf-8", "replace")).hexdigest()[:16]
-        key = f"{query}\x00{raw_key}\x00{'|'.join(cands)}"
+        key = f"{scope}\x00{query}\x00{raw_key}\x00{'|'.join(cands)}"
         now = time.time()
         cached = self._gate_cache.get(key)
         if cached and cached[0] > now:
@@ -2743,7 +3024,7 @@ class MemeWiki(Star):
         )
         return allow, term
 
-    def _local_term_block(self, *texts: str) -> str:
+    def _local_term_block(self, *texts: str, scope: str = "") -> str:
         """群内黑话/群梗兜底：闸门想拦，但本地其实认识这个词，就别拦。
 
         检查两处：`user_terms`（/黑话 记的）和 `slang`（随插件带的群梗表）。
@@ -2753,11 +3034,11 @@ class MemeWiki(Star):
         for text in texts:
             if not text:
                 continue
-            hit = self._find_user_term(text)
+            hit = self._find_user_term(text, scope=scope)
             if hit:
                 name, entry = hit
                 return f"【群内黑话】{name}\n{entry.get('meaning', '')}"
-            slang = self._lookup_slang(text)
+            slang = self._lookup_slang(text, scope=scope)
             if slang:
                 return f"【群内梗】{text}\n{slang}"
         return ""
@@ -2770,15 +3051,15 @@ class MemeWiki(Star):
             value = 6.0
         return max(0.0, value)
 
-    async def _lookup_fast(self, query: str) -> str:
+    async def _lookup_fast(self, query: str, scope: str = "") -> str:
         """只查本地：群内梗 / 自定义黑话 / 别名 / 内置词典。毫秒级，不联网。"""
         query = (query or "").strip()
         if not query:
             return ""
-        slang = self._lookup_slang(query)
+        slang = self._lookup_slang(query, scope=scope)
         if slang:
             return f"【群内梗】{query}\n{slang}"
-        hit = self._find_user_term(query)
+        hit = self._find_user_term(query, scope=scope)
         if hit:
             name, entry = hit
             uid = str(entry.get("author") or "")
@@ -2789,7 +3070,7 @@ class MemeWiki(Star):
         if data:
             return self._entry_text(data, for_llm=True)
         # 别名：群里叫「mj」，库里的标题是「MJ」。别名表坏了也不影响上面两条路。
-        target = self._aliases.get(query)
+        target = self._alias_target(query, scope)
         if target and target != query:
             data = await self._local_lookup(target, strict=True)
             if data:
@@ -2821,6 +3102,7 @@ class MemeWiki(Star):
     async def prefetch_meme(self, event: AstrMessageEvent, req):
         """消息像梗查询时，先查好注入上下文，避免模型硬猜；同时注入内置用法。"""
         try:
+            scope = self._scope_of(event)
             if self.config.get("inject_guidance", True):
                 if self._append_temp(req, self._guidance_text()):
                     logger.info("[memewiki] 已注入内置用法说明")
@@ -2851,7 +3133,7 @@ class MemeWiki(Star):
             # ① 先查本地（群内梗 / 黑话 / 内置词典）：毫秒级，命中就注入，
             #    不管联网开关是什么——这些数据本来就在磁盘上，不花钱。
             t_fast = time.time()
-            fast_text = await self._lookup_fast(query)
+            fast_text = await self._lookup_fast(query, scope=scope)
             fast_ms = (time.time() - t_fast) * 1000
             if fast_text:
                 if self._inject(req, self._dict_hint(query, fast_text), f"本地命中 {query}"):
@@ -2890,27 +3172,29 @@ class MemeWiki(Star):
             cands = [] if direct else self._prefix_candidates(query)
             verdict = self._worth_search(raw, query)
             if verdict is False:
-                local = self._local_term_block(query, raw)
+                local = self._local_term_block(query, raw, scope=scope)
                 if local:
                     if self._inject(req, self._dict_hint(query, local), f"黑话兜底 {query}"):
                         logger.info(f"[memewiki] 闸门想拦，但本地有这个词，直接用: {query}")
                     return
-                self._miss_cache[query] = now + self._MISS_TTL
+                self._miss_cache[(scope, query)] = now + self._MISS_TTL
                 logger.info(
                     f"[memewiki] 闸门拦下（规则），跳过联网: {query}（{len(raw)} 字）"
                 )
                 return
             if verdict is True or self._gate_mode() != "llm":
-                hint = await self._network_stage(event, query, mode, now)
+                hint = await self._network_stage(event, query, mode, now, scope=scope)
             else:
-                stage = asyncio.create_task(self._network_stage(event, query, mode, now))
-                allow, gate_term = await self._gate_llm(raw, query, cands or None)
+                stage = asyncio.create_task(
+                    self._network_stage(event, query, mode, now, scope=scope)
+                )
+                allow, gate_term = await self._gate_llm(raw, query, cands or None, scope=scope)
                 # 守门人从候选里挑了一条：说明「妈妈」指的是「妈妈契约」，直接注入。
                 if allow is True and gate_term and gate_term in cands:
                     stage.cancel()
                     with contextlib.suppress(BaseException):
                         await stage
-                    picked = await self._lookup_fast(gate_term)
+                    picked = await self._lookup_fast(gate_term, scope=scope)
                     if picked and self._inject(
                         req, self._dict_hint(gate_term, picked), f"候选中选 {gate_term}"
                     ):
@@ -2921,14 +3205,14 @@ class MemeWiki(Star):
                     stage.cancel()
                     with contextlib.suppress(BaseException):
                         await stage
-                    local = self._local_term_block(query, raw)
+                    local = self._local_term_block(query, raw, scope=scope)
                     if local:
                         if self._inject(req, self._dict_hint(query, local), f"黑话兜底 {query}"):
                             logger.info(
                                 f"[memewiki] 闸门想拦，但本地有这个词，直接用: {query}"
                             )
                         return
-                    self._miss_cache[query] = now + self._MISS_TTL
+                    self._miss_cache[(scope, query)] = now + self._MISS_TTL
                     logger.info(f"[memewiki] 闸门拦下（LLM），已取消联网: {query}")
                     return
                 else:
@@ -2956,7 +3240,9 @@ class MemeWiki(Star):
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 预查异常: {exc}")
 
-    async def _network_stage(self, event: AstrMessageEvent, query: str, mode: str, now: float) -> str:
+    async def _network_stage(
+        self, event: AstrMessageEvent, query: str, mode: str, now: float, scope: str = ""
+    ) -> str:
         """本地没收录时走一趟联网，返回要注入的文本（"" = 不注入）。
 
         命中就返回词条注入块；没命中按模式返回「可以自己搜」的提示或 ""。
@@ -2965,13 +3251,13 @@ class MemeWiki(Star):
         # ③ 10 分钟内的重复查询：搜到过就复用结果，没搜到就别再联网。
         #    群里连着刷「杂鱼」「杂鱼杂鱼」「666」时，这一段能省掉大半搜索。
         if self._allow_plugin_search(mode):
-            hit = self._hit_cache.get(query)
+            hit = self._hit_cache.get((scope, query))
             if hit and hit[0] > now:
                 logger.info(
                     f"[memewiki] 命中搜索缓存: {query}（还剩 {int(hit[0] - now)}s，0ms）"
                 )
                 return self._search_hint(query, hit[1])
-        if self._miss_cache.get(query, 0) > now:
+        if self._miss_cache.get((scope, query), 0) > now:
             logger.info(
                 f"[memewiki] 10 分钟内查过没结果，跳过重复联网: {query}（模式={mode}）"
             )
@@ -2994,16 +3280,18 @@ class MemeWiki(Star):
                 return ""
         t0 = time.time()
         try:
-            text = await asyncio.wait_for(self.lookup(query, strict=True), timeout=FAST_TIMEOUT)
+            text = await asyncio.wait_for(
+                self.lookup(query, strict=True, scope=scope), timeout=FAST_TIMEOUT
+            )
         except asyncio.TimeoutError:
-            self._miss_cache[query] = now + self._MISS_TTL
+            self._miss_cache[(scope, query)] = now + self._MISS_TTL
             # 这是正常的降级分支，不应作为面向用户的错误暴露。预查失败后
             # 主对话照常继续；10 分钟内同词也不会重复联网。
             logger.info(f"[memewiki] 预查网络较慢，已静默跳过（>{FAST_TIMEOUT}s）: {query}")
             return ""
         cost_ms = (time.time() - t0) * 1000
         if not text or text.startswith(MISS_SENTINEL):
-            self._miss_cache[query] = now + self._MISS_TTL
+            self._miss_cache[(scope, query)] = now + self._MISS_TTL
             if mode == "off":
                 logger.info(f"[memewiki] 预查未命中: {query}，不联网（模式={mode}）")
                 return self._no_search_hint(query)
@@ -3012,7 +3300,7 @@ class MemeWiki(Star):
                 return self._miss_hint(query)
             ref = await self._search_fallback(event, query)
             if ref:
-                self._remember_hit(query, ref, now)
+                self._remember_hit(query, ref, now, scope=scope)
                 if self._archive_hint_usable(query, ref):
                     self._archive_put(query, ref, "search")
                 else:
