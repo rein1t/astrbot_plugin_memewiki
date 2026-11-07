@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
+from collections import deque
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -422,6 +423,17 @@ class MemeWiki(Star):
         self._sync_task: asyncio.Task | None = None
         self._sync_proc: asyncio.subprocess.Process | None = None
         self._last_sync_day: str = ""
+        self._sync_lock = asyncio.Lock()
+        self._sync_manual_task: asyncio.Task | None = None
+        self._sync_state: dict[str, Any] = {
+            "running": False,
+            "started_at": 0.0,
+            "trigger": "",
+            "log": deque(maxlen=60),
+            "rc": None,
+            "finished_at": 0.0,
+            "error": "",
+        }
 
     # ---------------- WebUI 扩展页面接口 ----------------
 
@@ -438,6 +450,8 @@ class MemeWiki(Star):
             ("/astrbot_plugin_memewiki/blocked", self._api_blocked_list, ["GET"], "列出屏蔽词"),
             ("/astrbot_plugin_memewiki/blocked/add", self._api_blocked_add, ["POST"], "屏蔽一个词"),
             ("/astrbot_plugin_memewiki/blocked/remove", self._api_blocked_remove, ["POST"], "取消屏蔽"),
+            ("/astrbot_plugin_memewiki/sync", self._api_sync, ["POST"], "立即更新词库"),
+            ("/astrbot_plugin_memewiki/sync/status", self._api_sync_status, ["GET"], "更新进度"),
         ]
         for route, handler, methods, desc in routes:
             try:
@@ -612,7 +626,163 @@ class MemeWiki(Star):
         removed = await asyncio.to_thread(self._block_remove, scope, term)
         return jsonify({"status": "ok", "removed": removed, "scope": scope, "term": term})
 
-    # ---------------- 每天自动同步 ----------------
+    # ---------------- WebUI：一键更新 ----------------
+
+    async def _api_sync(self):
+        data = (await request.get_json(silent=True)) or {}
+        full = bool(data.get("full"))
+        if self._sync_lock.locked() or self._sync_state.get("running"):
+            return jsonify({"status": "busy"}), 409
+        # 用户点了按钮就立刻返回，后台继续跑；面板轮询 /sync/status。
+        self._sync_manual_task = asyncio.create_task(
+            self._run_sync(trigger="panel", full=full)
+        )
+        return jsonify({"status": "started", "full": full})
+
+    async def _api_sync_status(self):
+        db = {"count": 0, "mtime": 0, "size": 0, "bundled": False}
+        try:
+            path = await asyncio.to_thread(self._readable_db_path)
+            if path is not None:
+                stat = await asyncio.to_thread(path.stat)
+                db = {
+                    "count": await asyncio.to_thread(self._db_count, path),
+                    "mtime": stat.st_mtime,
+                    "size": stat.st_size,
+                    "bundled": path == self._bundled_db_path,
+                }
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[memewiki] 读取同步状态里的词库信息失败: {exc}")
+        state = self._sync_state
+        return jsonify(
+            {
+                "status": "ok",
+                "running": bool(state.get("running")),
+                "started_at": float(state.get("started_at") or 0),
+                "rc": state.get("rc"),
+                "log": list(state.get("log") or []),
+                "db": db,
+                "last_sync_at": self._state.get("last_sync_at"),
+                "last_sync_rc": self._state.get("last_sync_rc"),
+            }
+        )
+
+    # ---------------- 每天自动同步 / 手动更新 ----------------
+
+    def _sync_cmd(self, full: bool = False) -> list[str]:
+        try:
+            detail_limit = int(self.config.get("sync_detail_limit", 1000) or 0)
+        except (TypeError, ValueError):
+            detail_limit = 1000
+        cmd = [sys.executable, str(SYNC_SCRIPT), "--data-dir", str(self._data_dir)]
+        if detail_limit > 0:
+            cmd += ["--limit", str(detail_limit)]
+        if full:
+            cmd += ["--full"]
+        return cmd
+
+    def _sync_log_add(
+        self, started: float, finished: float, trigger: str, rc: int, summary: str
+    ) -> None:
+        conn = None
+        try:
+            conn = self._community()
+            with conn:
+                conn.execute(
+                    "INSERT INTO sync_log(started_at, finished_at, trigger, rc, summary) "
+                    "VALUES(?,?,?,?,?)",
+                    (started, finished, trigger, int(rc), summary[:2000]),
+                )
+                conn.execute(
+                    "DELETE FROM sync_log WHERE id NOT IN "
+                    "(SELECT id FROM sync_log ORDER BY id DESC LIMIT 200)"
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 写同步日志失败: {exc}")
+        finally:
+            if conn is not None:
+                conn.close()
+
+    async def _run_sync(self, trigger: str = "manual", full: bool = False) -> dict:
+        """串行执行一次 sync_memes.py；手动与自动共用这把锁。"""
+        if self._sync_lock.locked():
+            return {"status": "busy"}
+        async with self._sync_lock:
+            state = self._sync_state
+            started = time.time()
+            state.update(
+                {
+                    "running": True,
+                    "started_at": started,
+                    "trigger": trigger,
+                    "rc": None,
+                    "finished_at": 0.0,
+                    "error": "",
+                }
+            )
+            state["log"].clear()
+            state["log"].append(f"{time.strftime('%H:%M:%S')} 开始更新（{trigger}{' / full' if full else ''}）")
+            rc = -1
+            raw = ""
+            error = ""
+            try:
+                if not SYNC_SCRIPT.exists():
+                    raise FileNotFoundError(f"同步脚本不存在: {SYNC_SCRIPT}")
+                cmd = self._sync_cmd(full)
+                logger.info(f"[memewiki] 开始同步词库（{trigger}）：{' '.join(cmd)}")
+                env = dict(os.environ, PYTHONIOENCODING="utf-8")
+                rc, raw = await self._run_sync_process(cmd, env)
+            except Exception as exc:  # noqa: BLE001
+                error = str(exc)
+                logger.warning(f"[memewiki] 同步失败（{trigger}）: {exc}")
+            lines = [ln.strip() for ln in (raw or "").strip().splitlines() if ln.strip()]
+            for line in lines[-20:]:
+                state["log"].append(line[:300])
+            finished = time.time()
+            state["rc"] = rc
+            state["finished_at"] = finished
+            state["error"] = error
+            state["running"] = False
+            summary = ""
+            if rc == 0 and not error:
+                try:
+                    await asyncio.to_thread(self._reload_db)
+                    for table in (self._cache, self._miss_cache, self._gate_cache, self._hit_cache):
+                        table.clear()
+                    self._trie = None
+                    self._trie_ready = False
+                    self._scope_tries.clear()
+                    self._trie_building.clear()
+                    path = await asyncio.to_thread(self._readable_db_path)
+                    count = await asyncio.to_thread(self._db_count, path) if path else -1
+                    self._state["last_sync_at"] = time.strftime(
+                        "%Y-%m-%d %H:%M:%S", time.localtime(finished)
+                    )
+                    self._state["last_sync_rc"] = 0
+                    self._state["last_sync_count"] = count
+                    await asyncio.to_thread(self._save_state)
+                    self._last_sync_day = time.strftime("%Y-%m-%d")
+                    summary = f"成功：{count} 条，用时 {int(finished - started)}s"
+                    state["log"].append(summary)
+                except Exception as exc:  # noqa: BLE001
+                    error = f"换库失败: {exc}"
+                    state["error"] = error
+                    rc = -1
+                    state["rc"] = rc
+                    logger.warning(f"[memewiki] 同步完成但换库失败: {exc}")
+                    state["log"].append(error)
+            if rc != 0:
+                summary = f"失败 rc={rc}：{error or '见日志'}"
+                self._state["last_sync_rc"] = rc
+                try:
+                    await asyncio.to_thread(self._save_state)
+                except Exception:  # noqa: BLE001
+                    pass
+                state["log"].append(summary)
+            await asyncio.to_thread(
+                self._sync_log_add, started, finished, trigger, rc, summary
+            )
+            return {"status": "ok" if rc == 0 else "error", "rc": rc, "error": error}
 
     async def initialize(self):
         try:
@@ -674,30 +844,12 @@ class MemeWiki(Star):
         if not SYNC_SCRIPT.exists():
             logger.warning(f"[memewiki] 同步脚本不存在: {SYNC_SCRIPT}")
             return
-
-        self._last_sync_day = today   # 先占位防止 25 分钟轮询重入；失败要回滚
-        try:
-            detail_limit = int(self.config.get("sync_detail_limit", 1000) or 0)
-        except (TypeError, ValueError):
-            detail_limit = 1000
-        cmd = [sys.executable, str(SYNC_SCRIPT), "--data-dir", str(self._data_dir)]
-        if detail_limit > 0:
-            cmd += ["--limit", str(detail_limit)]
-        logger.info(f"[memewiki] 开始增量同步词库 → {self._data_dir}（详情上限 {detail_limit or '不限'}）")
-        started = time.time()
-        try:
-            # 简体中文 Windows 上，子进程 stdout 走管道时默认 cp936，而下面按
-            # UTF-8 解码并用中文关键字挑进度行；不显式指定编码会全是乱码。
-            env = dict(os.environ, PYTHONIOENCODING="utf-8")
-            rc, raw = await self._run_sync_process(cmd, env)
-            lines = [ln.strip() for ln in raw.strip().splitlines() if ln.strip()]
-            picks = [ln for ln in lines if ("列表翻页" in ln or "待抓详情" in ln or "写入" in ln)]
-            tail = picks[-3:] or lines[-3:]
-            logger.info(f"[memewiki] 同步结束 rc={rc} 用时 {int(time.time()-started)}s | " + " / ".join(tail))
-            self._reload_db()
-        except Exception as exc:  # noqa: BLE001
+        result = await self._run_sync(trigger="auto", full=False)
+        if result.get("status") == "busy":
+            logger.info("[memewiki] 已有同步在跑，自动同步本轮跳过")
+            return
+        if result.get("status") != "ok":
             self._last_sync_day = ""   # 回滚，下一轮 25 分钟后重试
-            logger.warning(f"[memewiki] 同步失败: {exc}")
 
     async def _run_sync_process(self, cmd: list[str], env: dict) -> tuple[int, str]:
         """跑同步脚本，返回 (返回码, 合并后的输出文本)。
@@ -1139,6 +1291,16 @@ class MemeWiki(Star):
                 await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5)
             except Exception:  # noqa: BLE001
                 pass
+        manual = getattr(self, "_sync_manual_task", None)
+        if manual is not None and not manual.done():
+            manual.cancel()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(
+                    asyncio.gather(manual, return_exceptions=True), timeout=5
+                )
+        state = getattr(self, "_sync_state", None)
+        if isinstance(state, dict):
+            state["running"] = False
         stats_task = getattr(self, "_stats_task", None)
         if stats_task is not None and not stats_task.done():
             stats_task.cancel()
@@ -3519,6 +3681,14 @@ class MemeWiki(Star):
                     last_ts REAL NOT NULL,
                     status TEXT NOT NULL DEFAULT 'new',
                     PRIMARY KEY (scope, word)
+                );
+                CREATE TABLE IF NOT EXISTS sync_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    started_at REAL NOT NULL,
+                    finished_at REAL NOT NULL,
+                    trigger TEXT NOT NULL DEFAULT '',
+                    rc INTEGER NOT NULL DEFAULT 0,
+                    summary TEXT NOT NULL DEFAULT ''
                 );
                 """
             )
