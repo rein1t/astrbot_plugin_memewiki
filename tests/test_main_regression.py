@@ -52,6 +52,7 @@ def _load_main_probes():
         "_style_of", "_fit_hint", "_budget_hint", "_guidance_text",
         "_miss_hint", "_dict_hint", "_entry_text", "_clip",
         "_scope_label", "_annual_data", "_annual_summary", "_archive_conn",
+        "_spec_to_text", "_render_doc", "_help_spec", "_rich",
     }
     wanted_constants = {
         "_EDGE_CHARS", "_AT_MENTION", "_WAKE_WORDS", "_ASK_PATTERN",
@@ -61,7 +62,7 @@ def _load_main_probes():
         "CACHE_TTL", "CACHE_MAX",
         "_CJK_RUN", "_ASCII_RUN", "_CANDIDATE_STOP", "_CANDIDATE_REPEAT",
         "_CANDIDATE_PUNCT",
-        "_STYLE_LABELS",
+        "_STYLE_LABELS", "_HELP_SECTIONS",
     }
     helpers = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted_methods]
     module_classes = [
@@ -83,9 +84,13 @@ def _load_main_probes():
                 body.append(node)
     probe = ast.ClassDef(name="Probe", bases=[], keywords=[], body=body, decorator_list=[])
     ast.fix_missing_locations(probe)
+    from PIL import Image, ImageDraw, ImageFont
     ns = {"os": os, "Path": Path, "contextlib": contextlib, "time": time,
           "re": re, "sqlite3": sqlite3, "asyncio": asyncio, "json": json,
-          "datetime": datetime, "logger": mock.Mock()}
+          "datetime": datetime, "logger": mock.Mock(),
+          "Image": Image, "ImageDraw": ImageDraw, "ImageFont": ImageFont,
+          "_font": lambda *a, **k: ImageFont.load_default(),
+          "_draw_text": lambda draw, xy, text, font=None, fill=None, bold=False: draw.text(xy, text, font=font, fill=fill)}
     exec(compile(ast.Module(body=module_consts + helpers + module_classes + [probe], type_ignores=[]), str(MAIN_PATH), "exec"), ns)
     for helper in helpers:
         setattr(ns["Probe"], helper.name, staticmethod(ns[helper.name]))

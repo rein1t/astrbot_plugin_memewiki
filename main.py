@@ -51,6 +51,62 @@ UA = "AstrBot-memewiki/1.0"
 # 的判断（改文案就静默失效），统一提取成常量并由 lookup() 复用。
 MISS_SENTINEL = "词库里没有收录"
 
+# 2.0 帮助表：命令、说明、是否管理指令。测试会拿它和 main.py 里的
+# @filter.command 名字对账，新增指令忘了写帮助会直接挂测试。
+_HELP_SECTIONS = (
+    ("查梗", (
+        ("/梗 <词>", "查词条，默认出卡片", False),
+        ("/梗百科帮助", "这张表（别名 /梗帮助）", False),
+    )),
+    ("群黑话", (
+        ("/黑话 <名称> <含义>", "记一条本群黑话", True),
+        ("/黑话 列表", "看本群 + 全局", False),
+        ("/黑话 删除 <名称>", "删一条", True),
+        ("/黑话 候选", "自动挖出的候选", True),
+        ("/黑话 采纳 <词> <含义>", "把候选收进本群词条", True),
+        ("/黑话 忽略 <词>", "忽略候选", True),
+        ("/黑话 全局 <名称> <含义>", "写全局黑话", True),
+    )),
+    ("别名", (
+        ("/别名 <叫法> <词条>", "给词条加个别名", True),
+        ("/别名 列表", "看本群 + 全局", False),
+        ("/别名 删除 <叫法>", "删一个别名", True),
+        ("/别名 全局 <叫法> <词条>", "写全局别名", True),
+    )),
+    ("榜单", (
+        ("/梗榜", "近 7 天", False),
+        ("/梗榜 月", "近 30 天", False),
+        ("/梗榜 总", "全部", False),
+    )),
+    ("屏蔽", (
+        ("/梗屏蔽 <词>", "屏蔽到本群", True),
+        ("/梗屏蔽 全局 <词>", "屏蔽到所有群", True),
+        ("/梗屏蔽 列表", "看已屏蔽的词", False),
+        ("/梗屏蔽 删除 <词>", "取消本群屏蔽", True),
+        ("/梗屏蔽 删除 全局 <词>", "取消全局屏蔽", True),
+    )),
+    ("风格", (
+        ("/梗风格", "查看本群接梗风格", False),
+        ("/梗风格 接梗|玩梗|不懂", "切换本群风格", True),
+    )),
+    ("年报", (
+        ("/梗年报 [年份]", "年度梗报告，默认今年", False),
+    )),
+    ("档案", (
+        ("/梗档案", "检索档案统计", False),
+        ("/梗档案 <词>", "看单条档案", False),
+        ("/梗档案 清空", "清空检索档案", True),
+    )),
+    ("联网", (
+        ("/网搜", "查看联网搜索状态", False),
+        ("/网搜 auto|plugin|model|off", "切换联网搜索模式", True),
+    )),
+    ("设置", (
+        ("/梗权限", "查看管理指令权限", True),
+        ("/梗权限 管理 管理员|所有人", "改本群管理权限", True),
+    )),
+)
+
 # ---------------- 2.0：群隔离（scope）与 v2 存储 ----------------
 # scope 直接取 AstrBot 的 unified_msg_origin（如 aiocqhttp:GroupMessage:123456），
 # 私聊/无法识别时统一为空串 ""（代表全局）。外部传入的 scope 只接受这套字符，
@@ -2219,40 +2275,54 @@ class MemeWiki(Star):
             return
 
         if raw in ("列表", "list", "清单"):
-            lines: list[str] = []
             group = (self._user_terms_groups.get(scope) or {}) if scope else {}
-            shown = 0
-            if group:
-                items = sorted(group.items(), key=lambda kv: kv[1].get("ts", ""), reverse=True)
-                lines.append(f"本群 {len(items)} 条黑话：")
-                for name, entry in items:
-                    if shown >= 40:
-                        break
-                    uid = str(entry.get("author") or "")
-                    nick = str(entry.get("author_name") or "")
-                    who = f"{uid} / {nick}" if (uid and nick) else (uid or nick or "群友")
-                    lines.append(f"· [群] {name}：{str(entry.get('meaning'))[:40]}（{who}）")
-                    shown += 1
-            if self._user_terms:
-                items = sorted(
-                    self._user_terms.items(), key=lambda kv: kv[1].get("ts", ""), reverse=True
-                )
-                lines.append(f"全局 {len(items)} 条黑话：")
-                for name, entry in items:
-                    if shown >= 40:
-                        break
-                    uid = str(entry.get("author") or "")
-                    nick = str(entry.get("author_name") or "")
-                    who = f"{uid} / {nick}" if (uid and nick) else (uid or nick or "群友")
-                    lines.append(f"· [全局] {name}：{str(entry.get('meaning'))[:40]}（{who}）")
-                    shown += 1
-            if not lines:
+            global_terms = self._user_terms or {}
+            if not group and not global_terms:
                 yield event.plain_result("还没人加过黑话。用 /黑话 <名称> <含义> 加一条。")
                 return
-            total = len(group) + len(self._user_terms)
+
+            def _row(name: str, entry: dict, where: str) -> dict:
+                uid = str(entry.get("author") or "")
+                nick = str(entry.get("author_name") or "")
+                who = f"{uid} / {nick}" if (uid and nick) else (uid or nick or "群友")
+                meaning = str(entry.get("meaning") or "")[:80]
+                return {"label": f"[{where}] {name}", "value": f"{meaning}（{who}）"}
+
+            sections: list[dict] = []
+            shown = 0
+            group_rows = [
+                _row(name, entry, "群")
+                for name, entry in sorted(
+                    group.items(), key=lambda kv: kv[1].get("ts", ""), reverse=True
+                )
+            ]
+            if group_rows:
+                sections.append({"type": "section", "title": f"本群 {len(group_rows)} 条"})
+                sections.append({"type": "list", "rows": group_rows[:40]})
+                shown += len(group_rows[:40])
+            global_rows = [
+                _row(name, entry, "全局")
+                for name, entry in sorted(
+                    global_terms.items(), key=lambda kv: kv[1].get("ts", ""), reverse=True
+                )
+            ]
+            if global_rows and shown < 40:
+                sections.append({"type": "section", "title": f"全局 {len(global_rows)} 条"})
+                sections.append({"type": "list", "rows": global_rows[: 40 - shown]})
+                shown += len(global_rows[: 40 - shown])
+            total = len(group_rows) + len(global_rows)
             if total > shown:
-                lines.append(f"…… 还有 {total - shown} 条")
-            yield event.plain_result("\n".join(lines))
+                sections.append({"type": "note", "text": f"还有 {total - shown} 条，发 /黑话 列表 查看全部。"})
+            spec = {
+                "title": "群黑话",
+                "subtitle": "本群优先；全局黑话所有群可用",
+                "sections": sections,
+                "footer": "梗百科 v2.0.0 · 黑话",
+                "max_rows": 40,
+            }
+            self._metric("lookup.cmd")
+            async for item in self._rich(event, spec, self._spec_to_text(spec), "slang"):
+                yield item
             return
 
         if raw in ("候选", "candidates", "候选词"):
@@ -2271,12 +2341,29 @@ class MemeWiki(Star):
                     "还没有浮出来的候选。多聊几天，同一个词出现够 6 次、跨 2 天，才会进这里。"
                 )
                 return
-            lines = ["本群梗候选（只在候选池，没进词库）："]
-            for idx, row in enumerate(rows[:20], 1):
-                lines.append(f"{idx}. {row['word']} · {row['count']} 次 / {row['days']} 天")
-            lines.append("采纳：/黑话 采纳 <词> <含义>")
-            lines.append("忽略：/黑话 忽略 <词>")
-            yield event.plain_result("\n".join(lines))
+            peak = max(int(r["count"]) for r in rows[:20]) or 1
+            spec = {
+                "title": "本群梗候选",
+                "subtitle": "只在候选池，没进词库",
+                "sections": [
+                    {
+                        "type": "list",
+                        "rows": [
+                            {
+                                "label": row["word"],
+                                "value": f"{row['count']} 次 / {row['days']} 天",
+                                "bar": int(row["count"]) / peak,
+                            }
+                            for row in rows[:20]
+                        ],
+                    },
+                    {"type": "note", "text": "采纳：/黑话 采纳 <词> <含义>；忽略：/黑话 忽略 <词>"},
+                ],
+                "footer": "梗百科 v2.0.0 · 候选",
+            }
+            self._metric("lookup.cmd")
+            async for item in self._rich(event, spec, self._spec_to_text(spec), "candidate"):
+                yield item
             return
 
         if raw.startswith("采纳") and (raw == "采纳" or raw[2:3].isspace()):
@@ -2437,26 +2524,45 @@ class MemeWiki(Star):
             if not group and not self._aliases:
                 yield event.plain_result("还没设过别名。用 /别名 <叫法> <词库标题> 加一条。")
                 return
-            lines: list[str] = []
+            sections: list[dict] = []
             shown = 0
             if group:
-                lines.append(f"本群 {len(group)} 条别名：")
-                for alias, target in sorted(group.items()):
-                    if shown >= 40:
-                        break
-                    lines.append(f"· [群] {alias} → {target}")
-                    shown += 1
-            if self._aliases:
-                lines.append(f"全局 {len(self._aliases)} 条别名：")
-                for alias, target in sorted(self._aliases.items()):
-                    if shown >= 40:
-                        break
-                    lines.append(f"· [全局] {alias} → {target}")
-                    shown += 1
+                sections.append({"type": "section", "title": f"本群 {len(group)} 条"})
+                sections.append(
+                    {
+                        "type": "list",
+                        "rows": [
+                            {"label": f"[群] {alias}", "value": f"→ {target}"}
+                            for alias, target in sorted(group.items())[:40]
+                        ],
+                    }
+                )
+                shown += min(40, len(group))
+            if self._aliases and shown < 40:
+                sections.append({"type": "section", "title": f"全局 {len(self._aliases)} 条"})
+                sections.append(
+                    {
+                        "type": "list",
+                        "rows": [
+                            {"label": f"[全局] {alias}", "value": f"→ {target}"}
+                            for alias, target in sorted(self._aliases.items())[: 40 - shown]
+                        ],
+                    }
+                )
+                shown += min(40 - shown, len(self._aliases))
             total = len(group) + len(self._aliases)
             if total > shown:
-                lines.append(f"…… 还有 {total - shown} 条")
-            yield event.plain_result("\n".join(lines))
+                sections.append({"type": "note", "text": f"还有 {total - shown} 条，发 /别名 列表 查看全部。"})
+            spec = {
+                "title": "群别名",
+                "subtitle": "本群别名优先；全局别名所有群可用",
+                "sections": sections,
+                "footer": "梗百科 v2.0.0 · 别名",
+                "max_rows": 40,
+            }
+            self._metric("lookup.cmd")
+            async for item in self._rich(event, spec, self._spec_to_text(spec), "alias"):
+                yield item
             return
 
         if raw.startswith("删除") or raw.startswith("删 "):
@@ -2612,19 +2718,32 @@ class MemeWiki(Star):
                 f"{self._archive_ttl() / 86400:.0f} 天）。"
             )
             return
-        lines = [
-            f"检索存档：{stats['total']} 条"
-            f"（有内容 {stats['ok']} / 搜过没结果 {stats['miss']}，累计复用 {stats['hits']} 次，"
-            f"{stats['size'] / 1024:.0f} KB）",
-        ]
-        if stats["recent"]:
-            lines.append("最近存/更新的：")
-            for row in stats["recent"]:
-                when = time.strftime("%m-%d %H:%M", time.localtime(row["updated_at"]))
-                tag = "（没结果）" if row["status"] == "miss" else f"（{row['chars']} 字）"
-                lines.append(f"· {row['term']}{tag} {when}，复用 {row['hits']} 次")
-        lines.append("用法：/梗档案 <词> 看单条；/梗档案 清空 全删（管理员）")
-        yield event.plain_result("\n".join(lines))
+        rows = []
+        for row in stats["recent"]:
+            when = time.strftime("%m-%d %H:%M", time.localtime(row["updated_at"]))
+            rows.append(
+                {
+                    "label": row["term"],
+                    "value": f"{when} · 复用 {row['hits']} 次",
+                    "badge": "没结果" if row["status"] == "miss" else f"{row['chars']} 字",
+                }
+            )
+        spec = {
+            "title": "检索存档",
+            "subtitle": (
+                f"{stats['total']} 条 · 有内容 {stats['ok']} / 没结果 {stats['miss']}"
+                f" · 累计复用 {stats['hits']} 次 · {stats['size'] / 1024:.0f} KB"
+            ),
+            "sections": [
+                {"type": "section", "title": "最近存/更新"},
+                {"type": "list", "rows": rows},
+                {"type": "note", "text": "用法：/梗档案 <词> 看单条；/梗档案 清空 全删（管理员）"},
+            ],
+            "footer": "梗百科 v2.0.0 · 检索存档",
+        }
+        self._metric("lookup.cmd")
+        async for item in self._rich(event, spec, self._spec_to_text(spec), "archive"):
+            yield item
 
     # ---------------- 2.0：屏蔽 / 权限指令 ----------------
 
@@ -2660,14 +2779,31 @@ class MemeWiki(Star):
             if not rows:
                 yield event.plain_result("本群和全局都还没有屏蔽词。")
                 return
-            lines = ["屏蔽词："]
-            for row in rows[:60]:
-                tag = "全局" if row["global"] else "本群"
-                lines.append(f"· [{tag}] {row['term']}")
-            if len(rows) > 60:
-                lines.append(f"…… 还有 {len(rows) - 60} 条")
-            lines.append("被屏蔽的词按「词库没收录」处理：不注入、不查询、不进榜单和候选。")
-            yield event.plain_result("\n".join(lines))
+            spec = {
+                "title": "屏蔽词",
+                "subtitle": f"本群 + 全局，共 {len(rows)} 个",
+                "sections": [
+                    {
+                        "type": "list",
+                        "rows": [
+                            {
+                                "label": f"[{'全局' if row['global'] else '本群'}] {row['term']}",
+                                "value": "",
+                            }
+                            for row in rows[:40]
+                        ],
+                    },
+                    {
+                        "type": "note",
+                        "text": "被屏蔽的词按「词库没收录」处理：不注入、不查询、不进榜单和候选。",
+                    },
+                ],
+                "footer": "梗百科 v2.0.0 · 屏蔽",
+                "max_rows": 40,
+            }
+            self._metric("lookup.cmd")
+            async for item in self._rich(event, spec, self._spec_to_text(spec), "blocked"):
+                yield item
             return
 
         if raw in ("确认", "confirm"):
@@ -4599,7 +4735,7 @@ class MemeWiki(Star):
         if not scope:
             yield event.plain_result("梗榜按群统计，私聊里看不到；去群里发 /梗榜。")
             return
-        raw = re.sub(r"^/?梗榜\\s*", "", (event.message_str or "").strip())
+        raw = re.sub(r"^/?梗榜\s*", "", (event.message_str or "").strip())
         arg = raw.strip()
         if arg in ("总", "全部", "all"):
             days, label = 0, "全部时间"
@@ -4611,14 +4747,30 @@ class MemeWiki(Star):
         if not rows:
             yield event.plain_result("这几天还没捕捉到梗，多聊点带梗的。")
             return
-        lines = [f"本群{label}梗榜"]
-        for idx, row in enumerate(rows, 1):
-            suffix = "（新）" if row.get("new") else ""
-            lines.append(f"{idx}. {row['term']} · {row['hits']} 次{suffix}")
-        lines.append("")
-        lines.append(f"共捕捉 {total} 次，涉及 {terms} 个梗。")
+        peak = max(int(r["hits"]) for r in rows) or 1
+        spec = {
+            "title": f"本群{label}梗榜",
+            "subtitle": f"共捕捉 {total} 次，涉及 {terms} 个梗",
+            "sections": [
+                {
+                    "type": "list",
+                    "rows": [
+                        {
+                            "label": f"{idx}. {row['term']}",
+                            "value": f"{row['hits']} 次",
+                            "bar": int(row["hits"]) / peak,
+                            "badge": "新" if row.get("new") else "",
+                        }
+                        for idx, row in enumerate(rows, 1)
+                    ],
+                },
+                {"type": "note", "text": "只统计词库已知梗，不记录聊天原文。"},
+            ],
+            "footer": "梗百科 v2.0.0 · 群梗榜",
+        }
         self._metric("lookup.cmd")
-        yield event.plain_result("\\n".join(lines))
+        async for item in self._rich(event, spec, self._spec_to_text(spec), "rank"):
+            yield item
 
     @filter.command("梗风格")
     async def style_cmd(self, event: AstrMessageEvent):
@@ -4652,6 +4804,286 @@ class MemeWiki(Star):
     def _want_image(self) -> bool:
         mode = str(self.config.get("reply_mode", "image") or "image").strip().lower()
         return mode.startswith("image") or mode.startswith("图片")
+
+    @staticmethod
+    def _spec_to_text(spec: dict) -> str:
+        """把卡片 spec 转成纯文字：图片模式失败时兜底，text 模式也用它。"""
+        lines: list[str] = []
+        if spec.get("title"):
+            lines.append(str(spec["title"]))
+        if spec.get("subtitle"):
+            lines.append(str(spec["subtitle"]))
+        for sec in spec.get("sections") or []:
+            typ = str(sec.get("type") or "")
+            if typ == "section":
+                if sec.get("title"):
+                    lines.append("")
+                    lines.append(str(sec["title"]))
+            elif typ == "list":
+                rows = sec.get("rows") or sec.get("items") or []
+                for i, row in enumerate(rows, 1):
+                    label = str(row.get("label") or "")
+                    badge = str(row.get("badge") or "")
+                    if badge:
+                        label += f"（{badge}）"
+                    value = str(row.get("value") or "")
+                    lines.append(f"{i}. {label}" + (f" · {value}" if value else ""))
+            elif typ == "kv":
+                rows = sec.get("rows") or sec.get("items") or []
+                for row in rows:
+                    lines.append(f"{row.get('key', '')}：{row.get('value', '')}")
+            elif typ in ("text", "note"):
+                text = sec.get("text") or sec.get("value") or ""
+                if text:
+                    lines.append(str(text))
+        return "\n".join(lines).strip()
+
+    def _render_doc(self, kind: str, spec: dict) -> Path:
+        """通用列表/说明卡片。命令输出尽量只维护一份 spec。"""
+        W, PAD = 900, 44
+        font_title = _font(42, bold=True)
+        font_sub = _font(20)
+        font_sec = _font(26, bold=True)
+        font_label = _font(22)
+        font_body = _font(21)
+        font_meta = _font(19)
+        font_small = _font(17)
+        accent = (37, 99, 235)
+        dark = (31, 41, 55)
+        gray = (107, 114, 128)
+        line_color = (229, 231, 235)
+        inner = W - PAD * 2
+
+        def line_h(font) -> int:
+            return int(getattr(font, "size", 16) * 1.5)
+
+        def wrap(text: str, font, width: int) -> list[str]:
+            out: list[str] = []
+            for para in str(text or "").split("\n"):
+                para = para.strip()
+                if not para:
+                    continue
+                cur = ""
+                for ch in para:
+                    if font.getlength(cur + ch) <= width:
+                        cur += ch
+                    else:
+                        if cur:
+                            out.append(cur)
+                        cur = ch
+                if cur:
+                    out.append(cur)
+            return out
+
+        def clip_px(text: str, font, width: int) -> str:
+            text = str(text or "")
+            if font.getlength(text) <= width:
+                return text
+            cur = ""
+            for ch in text:
+                if font.getlength(cur + ch + "…") > width:
+                    break
+                cur += ch
+            return (cur or text[:1]) + "…"
+
+        max_rows = int(spec.get("max_rows", 20) or 20)
+        sections = spec.get("sections") or []
+        total_rows = sum(
+            len(sec.get("rows") or sec.get("items") or [])
+            for sec in sections
+            if str(sec.get("type") or "") == "list"
+        )
+        shown_rows = 0
+
+        ops: list[tuple] = []
+        if spec.get("title"):
+            ops.append(("title", str(spec["title"])))
+        if spec.get("subtitle"):
+            ops.append(("sub", str(spec["subtitle"])))
+        ops.append(("hr", ""))
+        for sec in sections:
+            typ = str(sec.get("type") or "")
+            if typ == "section":
+                if sec.get("title"):
+                    ops.append(("section", str(sec["title"])))
+                continue
+            if typ == "list":
+                rows = sec.get("rows") or sec.get("items") or []
+                for row in rows:
+                    if shown_rows >= max_rows:
+                        continue
+                    shown_rows += 1
+                    ops.append(("list", row))
+                continue
+            if typ == "kv":
+                for row in sec.get("rows") or sec.get("items") or []:
+                    ops.append(("kv", row))
+            elif typ in ("text", "note"):
+                ops.append((typ, sec.get("text") or sec.get("value") or ""))
+        if total_rows > shown_rows:
+            ops.append(("note", f"还有 {total_rows - shown_rows} 条，发原指令查看全部。"))
+
+        def measure(op: tuple) -> int:
+            k = op[0]
+            if k == "title":
+                return line_h(font_title) + 26
+            if k == "sub":
+                return line_h(font_sub) + 10
+            if k == "hr":
+                return 16
+            if k == "section":
+                return line_h(font_sec) + 18
+            if k == "list":
+                row = op[1]
+                h = line_h(font_label)
+                if row.get("value"):
+                    h += line_h(font_meta)
+                if row.get("bar") is not None:
+                    h += 12
+                return h + 12
+            if k == "kv":
+                return line_h(font_body) + 8
+            if k == "note":
+                return line_h(font_small) * max(1, len(wrap(op[1], font_small, inner))) + 10
+            return line_h(font_body) * max(1, len(wrap(op[1], font_body, inner))) + 8
+
+        footer = str(spec.get("footer") or "梗百科 v2.0.0")
+        total_h = PAD + sum(measure(op) for op in ops) + 34 + PAD
+        img = Image.new("RGB", (W, total_h), (255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([0, 0, W, 8], fill=accent)
+
+        y = PAD
+        for op in ops:
+            k = op[0]
+            if k == "title":
+                _draw_text(draw, (PAD, y), clip_px(op[1], font_title, inner), font_title, (17, 24, 39), bold=True)
+                y += line_h(font_title)
+                draw.line([(PAD, y + 8), (W - PAD, y + 8)], fill=line_color, width=2)
+                y += 26
+            elif k == "sub":
+                _draw_text(draw, (PAD, y), clip_px(op[1], font_sub, inner), font_sub, gray)
+                y += line_h(font_sub) + 10
+            elif k == "hr":
+                y += 16
+            elif k == "section":
+                _draw_text(draw, (PAD, y), clip_px(op[1], font_sec, inner), font_sec, accent, bold=True)
+                y += line_h(font_sec) + 18
+            elif k == "list":
+                row = op[1]
+                label = str(row.get("label") or "")
+                badge = str(row.get("badge") or "")
+                badge_w = int(draw.textlength(f"（{badge}）", font=font_meta)) if badge else 0
+                label = clip_px(label, font_label, inner - badge_w - 12)
+                _draw_text(draw, (PAD, y), label, font_label, dark)
+                if badge:
+                    _draw_text(
+                        draw,
+                        (PAD + int(draw.textlength(label, font=font_label)) + 8, y + 3),
+                        f"（{badge}）",
+                        font_meta,
+                        accent if badge == "管理员" else gray,
+                    )
+                y += line_h(font_label)
+                if row.get("value"):
+                    _draw_text(
+                        draw,
+                        (PAD, y),
+                        clip_px(str(row["value"]), font_meta, inner),
+                        font_meta,
+                        gray,
+                    )
+                    y += line_h(font_meta)
+                if row.get("bar") is not None:
+                    try:
+                        ratio = max(0.0, min(1.0, float(row["bar"])))
+                    except (TypeError, ValueError):
+                        ratio = 0.0
+                    bar_w = max(8, int(620 * ratio))
+                    draw.rectangle([PAD, y + 3, PAD + bar_w, y + 7], fill=accent)
+                    y += 12
+                y += 12
+            elif k == "kv":
+                row = op[1]
+                text = f"{row.get('key', '')}：{row.get('value', '')}"
+                _draw_text(draw, (PAD, y), clip_px(text, font_body, inner), font_body, dark)
+                y += line_h(font_body) + 8
+            elif k == "note":
+                for line in wrap(op[1], font_small, inner):
+                    _draw_text(draw, (PAD, y), line, font_small, (156, 163, 175))
+                    y += line_h(font_small)
+                y += 10
+            else:
+                for line in wrap(op[1], font_body, inner):
+                    _draw_text(draw, (PAD, y), line, font_body, dark)
+                    y += line_h(font_body)
+                y += 8
+
+        draw.line([(PAD, total_h - PAD - 26), (W - PAD, total_h - PAD - 26)], fill=line_color, width=2)
+        _draw_text(draw, (PAD, total_h - PAD - 20), footer, font_small, (156, 163, 175))
+
+        self._cards_dir.mkdir(parents=True, exist_ok=True)
+        safe_kind = re.sub(r"[^A-Za-z0-9_-]+", "_", kind or "doc")[:24]
+        path = self._cards_dir / f"doc_{safe_kind}_{time.time_ns()}.png"
+        img.save(path)
+        try:
+            olds = [p for p in self._cards_dir.glob("doc_*.png") if p != path]
+            olds.sort(key=lambda p: p.name)
+            for p in olds[:-39]:
+                p.unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001
+            pass
+        return path
+
+    async def _rich(self, event: AstrMessageEvent, spec: dict, text: str, kind: str):
+        """只读列表/统计的统一出口：image 模式发图，其余发文字；渲染失败回退文字。"""
+        fallback = text or self._spec_to_text(spec)
+        if not self._want_image():
+            yield event.plain_result(fallback)
+            return
+        try:
+            path = await asyncio.to_thread(self._render_doc, kind, spec)
+            yield event.image_result(path.resolve().as_posix())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 卡片渲染失败，回退文字: {exc}")
+            yield event.plain_result(fallback)
+
+    def _help_spec(self) -> dict:
+        sections: list[dict] = []
+        for group, rows in _HELP_SECTIONS:
+            sections.append({"type": "section", "title": group})
+            sections.append(
+                {
+                    "type": "list",
+                    "rows": [
+                        {
+                            "label": cmd,
+                            "value": desc,
+                            "badge": "管理员" if admin else "所有人",
+                        }
+                        for cmd, desc, admin in rows
+                    ],
+                }
+            )
+        return {
+            "title": "梗百科指令帮助",
+            "subtitle": "v2.0.0 · 带「管理员」的指令受 /梗权限 控制",
+            "sections": sections,
+            "footer": "梗百科 v2.0.0",
+            "max_rows": 40,
+        }
+
+    @filter.command("梗百科帮助")
+    async def help_cmd(self, event: AstrMessageEvent):
+        spec = self._help_spec()
+        async for item in self._rich(event, spec, self._spec_to_text(spec), "help"):
+            yield item
+
+    @filter.command("梗帮助")
+    async def help_cmd_short(self, event: AstrMessageEvent):
+        spec = self._help_spec()
+        async for item in self._rich(event, spec, self._spec_to_text(spec), "help"):
+            yield item
 
     @filter.command("梗年报")
     async def annual_cmd(self, event: AstrMessageEvent):
