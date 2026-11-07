@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import unittest
 from types import SimpleNamespace
+import asyncio
+import time
 
 from test_main_regression import _load_main_probes
 
@@ -20,6 +22,7 @@ class _FakeProvider:
 class SearchSummaryTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.p = _load_main_probes()()
+        self.p._summary_tasks = {}
 
     async def test_summarize_accepts_source_and_usage(self):
         provider = _FakeProvider("来源：萌娘百科、B 站\n用法：表示惊讶或无语，常用于接梗；遇到离谱操作时也可以单独发这个梗。")
@@ -56,6 +59,24 @@ class SearchSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.p._summarize_search = empty_summary
         await self.p._archive_search_summary("词", "原始搜索摘要", "g1")
         self.assertEqual(captured, [("词", "原始搜索摘要", "search")])
+
+    async def test_schedule_returns_without_waiting_for_summary(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_summary(q, r, s):
+            started.set()
+            await release.wait()
+
+        self.p._archive_search_summary = slow_summary
+        t0 = time.monotonic()
+        self.p._schedule_search_summary("词", "原始", "g1")
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.1)
+        await asyncio.wait_for(started.wait(), timeout=1)
+        self.assertEqual(len(self.p._summary_tasks), 1)
+        release.set()
+        await asyncio.sleep(0)
 
     async def test_find_prefers_local_dictionary_over_online(self):
         online = []
