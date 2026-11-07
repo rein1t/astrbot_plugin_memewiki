@@ -48,6 +48,8 @@ def _load_main_probes():
         "_candidate_fragment_of_title", "_candidate_filtered", "_buffer_candidates",
         "_candidate_rows", "_candidate_accept_sync", "_candidate_ignore",
         "_candidate_cleanup",
+        "_style_of", "_fit_hint", "_budget_hint", "_guidance_text",
+        "_miss_hint", "_dict_hint", "_entry_text", "_clip",
     }
     wanted_constants = {
         "_EDGE_CHARS", "_AT_MENTION", "_WAKE_WORDS", "_ASK_PATTERN",
@@ -57,6 +59,7 @@ def _load_main_probes():
         "CACHE_TTL", "CACHE_MAX",
         "_CJK_RUN", "_ASCII_RUN", "_CANDIDATE_STOP", "_CANDIDATE_REPEAT",
         "_CANDIDATE_PUNCT",
+        "_STYLE_LABELS",
     }
     helpers = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted_methods]
     module_classes = [
@@ -139,7 +142,7 @@ class MainQueryTests(unittest.TestCase):
         async def local_lookup(title, strict=False, scope=""):
             return {"title": title} if title in p._titles else None
         p._local_lookup = local_lookup
-        p._entry_text = lambda data, for_llm=True: "ENTRY:" + data["title"]
+        p._entry_text = lambda data, for_llm=True, lite=False: "ENTRY:" + data["title"]
         self.assertEqual(asyncio.run(p._lookup_fast("杂鱼")), "")
         p._titles = {"杂鱼健身": "one"}
         p._prefix_cache = None

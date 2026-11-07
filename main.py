@@ -1952,7 +1952,15 @@ class MemeWiki(Star):
             "slug": str(item.get("slug") or ""),
         }
 
-    def _entry_text(self, data: dict, for_llm: bool = True) -> str:
+    def _entry_text(self, data: dict, for_llm: bool = True, lite: bool = False) -> str:
+        if lite and for_llm:
+            # 预算吃紧时的轻量条目：只留标题、用法前 120 字、标签。
+            lines = [f"【梗百科】{data['title']}"]
+            if data["tags"]:
+                lines.append("标签：" + "、".join(data["tags"]))
+            if data["usage"]:
+                lines.append("【怎么用 / 怎么接】\\n" + self._clip(data["usage"], 120))
+            return "\\n".join(lines)
         lines = [f"【梗百科】{data['title']}"]
         if data["note"]:
             lines.append(data["note"])
@@ -3095,12 +3103,49 @@ class MemeWiki(Star):
             )
         return ok
 
-    def _guidance_text(self) -> str:
+    _STYLE_LABELS = {"joke": "接梗优先", "meme": "玩梗优先", "plain": "不懂梗"}
+
+    def _style_of(self, scope: str = "") -> str:
+        raw = str(self._setting(scope, "reply_style", "joke") or "joke").strip().lower()
+        raw = {"接梗": "joke", "玩梗": "meme", "不懂": "plain"}.get(raw, raw)
+        return raw if raw in self._STYLE_LABELS else "joke"
+
+    @staticmethod
+    def _fit_hint(hint: str, limit: int) -> str:
+        if limit <= 0:
+            return ""
+        if len(hint) <= limit:
+            return hint
+        cut = hint.rfind("\n", 0, max(1, limit - 1))
+        if cut < limit // 2:
+            cut = limit
+        return hint[:cut].rstrip() + "\n…（内容过长已省略）"
+
+    def _budget_hint(self, hint: str, remaining: int | None) -> str:
+        """按剩余预算裁剪；None = 不限。"""
+        if remaining is None:
+            return hint
+        if remaining <= 0:
+            self._metric("inject.skipped")
+            return ""
+        fitted = self._fit_hint(hint, remaining)
+        if len(fitted) < len(hint):
+            self._metric("inject.trimmed")
+        return fitted
+
+    def _guidance_text(self, scope: str = "") -> str:
         """内置使用规则：不依赖用户改人设。"""
         custom = str(self.config.get("guidance_text") or "").strip()
         if custom:
             return custom
-        return (
+        style = self._style_of(scope)
+        if style == "plain":
+            return (
+                "[梗百科·内置用法，长期有效]\n"
+                "你不熟悉网络梗，也不要假装懂。用户没明确问梗时不要主动解释或玩梗；\n"
+                "被问到时只按资料回答，资料没有就说不知道。不要编，也不要把两个不相干的梗拼一起。"
+            )
+        base = (
             "[梗百科·内置用法，长期有效]\n"
             "1. 看到你没有十足把握的网络新词、梗、缩写、黑话，先调 `search_meme_wiki` 查，别硬猜、别编；\n"
             "2. 查到之后**先接梗、别科普**：照着词条里的【怎么用/怎么接】用一句，像本来就会；\n"
@@ -3108,9 +3153,18 @@ class MemeWiki(Star):
             "4. 查不到就说不知道，不要把两个不相干的梗拼一起；\n"
             "5. 说话用短句，别用「首先/其次/希望对你有帮助」这类客服腔。"
         )
+        if style == "meme":
+            base += "\n6. 可以主动抛一个相关梗或接龙，最多两句；拿不准的梗别硬编。"
+        return base
 
-    def _miss_hint(self, query: str) -> str:
+    def _miss_hint(self, query: str, scope: str = "") -> str:
         """词库没收录时的兜底提示：让模型用 AstrBot 自带的搜索工具去查。"""
+        if self._style_of(scope) == "plain":
+            return (
+                f"[梗百科] 词库里没有收录「{query}」。\n"
+                "只按资料回答；没有资料就说不知道，不要玩梗、不要编。\n"
+                "如果对方明确在问这个词，可以用可用的网页搜索工具查一下；搜不到就直说。"
+            )
         return (
             f"[梗百科] 词库里没有收录「{query}」。\n"
             "如果这个词看起来像网络梗/缩写/黑话，而你也不确定它的意思：\n"
@@ -4304,6 +4358,35 @@ class MemeWiki(Star):
         self._metric("lookup.cmd")
         yield event.plain_result("\\n".join(lines))
 
+    @filter.command("梗风格")
+    async def style_cmd(self, event: AstrMessageEvent):
+        scope = self._scope_of(event)
+        if not scope:
+            yield event.plain_result("这个设置请在群里用；私聊里不写全局覆盖。")
+            return
+        raw = re.sub(r"^/?梗风格\s*", "", (event.message_str or "").strip()).strip()
+        current = self._style_of(scope)
+        if not raw:
+            yield event.plain_result(
+                f"本群当前接梗风格：{self._STYLE_LABELS[current]}（{current}）\n"
+                "切换：/梗风格 接梗|玩梗|不懂"
+            )
+            return
+        mapping = {"接梗": "joke", "玩梗": "meme", "不懂": "plain"}
+        target = mapping.get(raw)
+        if not target:
+            yield event.plain_result("用法：/梗风格（查看）或 /梗风格 接梗|玩梗|不懂")
+            return
+        if not self._may_manage(event, scope):
+            yield event.plain_result(self._refuse_manage())
+            return
+        self._set_group_setting(scope, "reply_style", target)
+        await asyncio.to_thread(self._save_state)
+        yield event.plain_result(
+            f"已把本群接梗风格改成「{self._STYLE_LABELS[target]}」。"
+            + self._actor_suffix(event, scope)
+        )
+
     @staticmethod
     def _is_self(event) -> bool:
         try:
@@ -4554,7 +4637,42 @@ class MemeWiki(Star):
             value = 6.0
         return max(0.0, value)
 
-    async def _lookup_fast(self, query: str, scope: str = "") -> str:
+    def _related_titles(self, tags: list, exclude: str, scope: str = "") -> list[str]:
+        """meme 风格：从标签里找最多 2 个其它标题，只给标题省预算。"""
+        if not tags:
+            return []
+        conn = self._db()
+        if conn is None:
+            return []
+        out: list[str] = []
+        try:
+            for tag in tags[:4]:
+                tag = str(tag or "").strip()
+                if not tag or tag == "群内黑话" or len(tag) > 20:
+                    continue
+                try:
+                    rows = conn.execute(
+                        "SELECT title FROM memes WHERE tags LIKE ? AND title <> ? LIMIT 4",
+                        (f"%{tag}%", exclude),
+                    ).fetchall()
+                except Exception:  # noqa: BLE001
+                    break
+                for row in rows:
+                    title = str(row[0])
+                    if title == exclude or title in out:
+                        continue
+                    if self._is_blocked(title, scope):
+                        continue
+                    out.append(title)
+                    if len(out) >= 2:
+                        return out
+        finally:
+            conn.close()
+        return out
+
+    async def _lookup_fast(
+        self, query: str, scope: str = "", lite: bool = False
+    ) -> str:
         """只查本地：群内梗 / 自定义黑话 / 别名 / 内置词典。毫秒级，不联网。"""
         query = (query or "").strip()
         if not query:
@@ -4571,14 +4689,21 @@ class MemeWiki(Star):
             return f"【群内黑话】{name}\n{entry.get('meaning', '')}\n（由 {who} 定义）"
         data = await self._local_lookup(query, strict=True, scope=scope)
         if data:
-            return self._entry_text(data, for_llm=True)
+            text = self._entry_text(data, for_llm=True, lite=lite)
+            if not lite and self._style_of(scope) == "meme":
+                rel = await asyncio.to_thread(
+                    self._related_titles, data.get("tags") or [], query, scope
+                )
+                if rel:
+                    text += "\n相关梗（只给标题）：" + "、".join(rel)
+            return text
         # 别名：群里叫「mj」，库里的标题是「MJ」。别名表坏了也不影响上面两条路。
         target = self._alias_target(query, scope)
         if target and target != query and not self._is_blocked(target, scope):
             data = await self._local_lookup(target, strict=True, scope=scope)
             if data:
                 return f"（「{query}」是「{target}」的别名）\n" + self._entry_text(
-                    data, for_llm=True
+                    data, for_llm=True, lite=lite
                 )
         # 唯一前缀候选：说「杂鱼」其实指的是「杂鱼健身」。只在只有一个候选时才猜，
         # 两个以上交给守门人挑（见 prefetch_meme），免得把不相干的条目塞进去。
@@ -4588,16 +4713,21 @@ class MemeWiki(Star):
             if data:
                 return (
                     f"（词库里没有「{query}」这个条目，最接近的是「{cands[0]}」）\n"
-                    + self._entry_text(data, for_llm=True)
+                    + self._entry_text(data, for_llm=True, lite=lite)
                 )
         return ""
 
-    def _dict_hint(self, query: str, text: str) -> str:
+    def _dict_hint(self, query: str, text: str, scope: str = "") -> str:
+        style = self._style_of(scope)
+        prefix = {
+            "joke": "优先接梗、不要解释典故，除非用户明确问出处。",
+            "meme": "可以顺着这个梗接一句，并主动带出相关梗；别科普。",
+            "plain": "只按资料回答，不要玩梗，不要编。",
+        }[style]
         return (
             "[梗词库内部资料·仅用于理解，禁止原样输出]\n"
-            f"这是「{query}」的资料。**优先用这个词接梗**：照着【怎么用 / 怎么接】里的说法、"
-            "动作或句式，用你自己的口气回一句；对方没明确问含义时，**不要主动解释典故**。"
-            "只有在对方明确问「这是什么梗/啥意思」，或者实在接不上时，才用一两句解释出处。"
+            f"这是「{query}」的资料。{prefix}\n"
+            "照着资料里的说法、动作或句式，用你自己的口气回一句；"
             "不要复述标题、标签、来源，不要整段照抄，也不要说\"我查了一下\"。\n\n" + text
         )
 
@@ -4607,9 +4737,6 @@ class MemeWiki(Star):
         try:
             scope = self._scope_of(event)
             self._metric("prefetch.total")
-            if self.config.get("inject_guidance", True):
-                if self._append_temp(req, self._guidance_text()):
-                    logger.info("[memewiki] 已注入内置用法说明")
             raw = getattr(event, "message_str", "") or ""
             # ① 标题直通旁路：整句（或去掉 @/唤醒词后）正好是库里的标题就直接查，
             #    不再过形状判断。线上 702/6683 条标题因为太长/带标点/带空格被
@@ -4622,6 +4749,18 @@ class MemeWiki(Star):
                     direct = cand
                     break
             query = direct or self._extract_meme_query(raw)
+            style = self._style_of(scope)
+            # plain（不懂梗）：只有整句正好是标题、或明确在问梗时才查；闲聊不注入。
+            if style == "plain" and not (direct or self._asked_term(raw)):
+                self._metric("prefetch.plain_skip")
+                logger.info(f"[memewiki] 不懂梗模式，跳过预查: {raw[:40]!r}")
+                return
+            guidance_len = 0
+            if self.config.get("inject_guidance", True):
+                guidance = self._guidance_text(scope)
+                if self._append_temp(req, guidance):
+                    guidance_len = len(guidance)
+                    logger.info("[memewiki] 已注入内置用法说明")
             if not query:
                 # 原来这里是 debug，线上根本看不见，导致「为什么没触发」无从排查。
                 logger.info(
@@ -4636,19 +4775,29 @@ class MemeWiki(Star):
             mode = self._search_mode()
             now = time.time()
             self._cache_sweep(now)
+            try:
+                budget = int(self.config.get("inject_budget_chars", 1200) or 0)
+            except (TypeError, ValueError):
+                budget = 1200
+            remaining: int | None = None if budget <= 0 else max(0, budget - guidance_len)
 
             # ① 先查本地（群内梗 / 黑话 / 内置词典）：毫秒级，命中就注入，
             #    不管联网开关是什么——这些数据本来就在磁盘上，不花钱。
             t_fast = time.time()
-            fast_text = await self._lookup_fast(query, scope=scope)
+            fast_text = await self._lookup_fast(
+                query, scope=scope, lite=(remaining is not None and remaining < 400)
+            )
             fast_ms = (time.time() - t_fast) * 1000
             if fast_text:
-                if self._inject(req, self._dict_hint(query, fast_text), f"本地命中 {query}"):
+                hint = self._budget_hint(
+                    self._dict_hint(query, fast_text, scope=scope), remaining
+                )
+                if hint and self._inject(req, hint, f"本地命中 {query}"):
                     self._metric("prefetch.local")
-                    self._metric("inject.chars", len(fast_text))
+                    self._metric("inject.chars", len(hint))
                     logger.info(
                         f"[memewiki] 预查命中并注入: {query}"
-                        f" ({len(fast_text)} 字, 本地 {fast_ms:.0f}ms)"
+                        f" ({len(hint)} 字, 本地 {fast_ms:.0f}ms)"
                     )
                 return
 
@@ -4658,18 +4807,20 @@ class MemeWiki(Star):
                 arch = self._archive_get(query, self._archive_ttl())
                 if arch and arch["status"] == "ok" and arch["hint"]:
                     self._archive_touch(query)
-                    injected = self._inject(
-                        req,
+                    hint = self._budget_hint(
                         self._archive_hint(query, arch["hint"], arch["age"], arch["source"]),
-                        f"存档命中 {query}",
+                        remaining,
                     )
+                    if not hint:
+                        return
+                    injected = self._inject(req, hint, f"存档命中 {query}")
                     if not injected:
                         return
                     self._metric("prefetch.archive")
-                    self._metric("inject.chars", len(arch["hint"]))
+                    self._metric("inject.chars", len(hint))
                     logger.info(
                         f"[memewiki] 档案命中，跳过联网: {query}"
-                        f"（{arch['age'] / 86400:.0f} 天前，{len(arch['hint'])} 字，"
+                        f"（{arch['age'] / 86400:.0f} 天前，{len(hint)} 字，"
                         f"第 {arch['hits'] + 1} 次复用）"
                     )
                     return
@@ -4685,7 +4836,10 @@ class MemeWiki(Star):
             if verdict is False:
                 local = self._local_term_block(query, raw, scope=scope)
                 if local:
-                    if self._inject(req, self._dict_hint(query, local), f"黑话兜底 {query}"):
+                    hint = self._budget_hint(
+                        self._dict_hint(query, local, scope=scope), remaining
+                    )
+                    if hint and self._inject(req, hint, f"黑话兜底 {query}"):
                         logger.info(f"[memewiki] 闸门想拦，但本地有这个词，直接用: {query}")
                     return
                 self._miss_cache[(scope, query)] = now + self._MISS_TTL
@@ -4707,11 +4861,15 @@ class MemeWiki(Star):
                     with contextlib.suppress(BaseException):
                         await stage
                     picked = await self._lookup_fast(gate_term, scope=scope)
-                    if picked and self._inject(
-                        req, self._dict_hint(gate_term, picked), f"候选中选 {gate_term}"
-                    ):
-                        logger.info(f"[memewiki] 守门人从候选里选了「{gate_term}」: {query}")
-                        return
+                    if picked:
+                        hint = self._budget_hint(
+                            self._dict_hint(gate_term, picked, scope=scope), remaining
+                        )
+                        if hint and self._inject(req, hint, f"候选中选 {gate_term}"):
+                            logger.info(
+                                f"[memewiki] 守门人从候选里选了「{gate_term}」: {query}"
+                            )
+                            return
                     hint = ""
                 elif allow is False:
                     stage.cancel()
@@ -4719,7 +4877,10 @@ class MemeWiki(Star):
                         await stage
                     local = self._local_term_block(query, raw, scope=scope)
                     if local:
-                        if self._inject(req, self._dict_hint(query, local), f"黑话兜底 {query}"):
+                        hint = self._budget_hint(
+                            self._dict_hint(query, local, scope=scope), remaining
+                        )
+                        if hint and self._inject(req, hint, f"黑话兜底 {query}"):
                             logger.info(
                                 f"[memewiki] 闸门想拦，但本地有这个词，直接用: {query}"
                             )
@@ -4745,6 +4906,9 @@ class MemeWiki(Star):
                     logger.info(
                         f"[memewiki] 预查耗时 {spent:.1f}s 超过 {deadline:.0f}s，丢弃过期注入: {query}"
                     )
+                    return
+                hint = self._budget_hint(hint, remaining)
+                if not hint:
                     return
                 if self._inject(req, hint, f"联网结果 {query}"):
                     self._metric("inject.chars", len(hint))
@@ -4778,7 +4942,7 @@ class MemeWiki(Star):
             if mode == "off":
                 return self._no_search_hint(query)
             if self._allow_model_hint(mode):
-                return self._miss_hint(query)
+                return self._miss_hint(query, scope=scope)
             return ""
         # ③.5 存档里记过「搜过没结果」：短期内不再重复搜，省一次网络请求。
         if self._archive_enabled() and self._archive_miss_ttl() > 0:
@@ -4790,7 +4954,7 @@ class MemeWiki(Star):
                 if mode == "off":
                     return self._no_search_hint(query)
                 if self._allow_model_hint(mode):
-                    return self._miss_hint(query)
+                    return self._miss_hint(query, scope=scope)
                 return ""
         t0 = time.time()
         try:
@@ -4812,7 +4976,7 @@ class MemeWiki(Star):
                 return self._no_search_hint(query)
             if mode == "model":
                 logger.info(f"[memewiki] 预查未命中: {query}，交给模型自己搜")
-                return self._miss_hint(query)
+                return self._miss_hint(query, scope=scope)
             ref = await self._search_fallback(event, query)
             if ref:
                 self._remember_hit(query, ref, now, scope=scope)
@@ -4838,7 +5002,7 @@ class MemeWiki(Star):
                 logger.info(
                     f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)，搜索也没结果，提示模型自己搜"
                 )
-                return self._miss_hint(query)
+                return self._miss_hint(query, scope=scope)
             logger.info(
                 f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)，搜索没结果（模式={mode}，不提示）"
             )
@@ -4846,4 +5010,4 @@ class MemeWiki(Star):
         logger.info(f"[memewiki] 预查命中: {query} ({len(text)} 字, {cost_ms:.0f}ms)")
         self._metric("prefetch.online")
         self._archive_put(query, text, "dict")
-        return self._dict_hint(query, text)
+        return self._dict_hint(query, text, scope=scope)
