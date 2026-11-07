@@ -53,7 +53,9 @@ def _load_main_probes():
         "_miss_hint", "_dict_hint", "_entry_text", "_clip",
         "_scope_label", "_annual_data", "_annual_summary", "_archive_conn",
         "_spec_to_text", "_render_doc", "_help_spec", "_rich",
-        "_archive_page",
+        "_archive_page", "_archive_search_summary", "_summarize_search",
+        "_schedule_search_summary", "_find", "_local_lookup", "_search_online",
+        "_pick_gate_provider",
     }
     wanted_constants = {
         "_EDGE_CHARS", "_AT_MENTION", "_WAKE_WORDS", "_ASK_PATTERN",

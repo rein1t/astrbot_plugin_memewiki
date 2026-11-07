@@ -474,6 +474,7 @@ class MemeWiki(Star):
         self._trie_building: set[str] = set()
         self._stats_task: asyncio.Task | None = None
         self._stats_flushing = False
+        self._summary_tasks: dict[tuple[str, str], asyncio.Task] = {}
         self._state: dict = {}
         self._load_state()
         self._migrate_legacy_data()
@@ -1874,6 +1875,16 @@ class MemeWiki(Star):
         state = getattr(self, "_sync_state", None)
         if isinstance(state, dict):
             state["running"] = False
+        summary_tasks = list(getattr(self, "_summary_tasks", {}).values())
+        for t in summary_tasks:
+            if not t.done():
+                t.cancel()
+        if summary_tasks:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(
+                    asyncio.gather(*summary_tasks, return_exceptions=True), timeout=5
+                )
+        self._summary_tasks = {}
         stats_task = getattr(self, "_stats_task", None)
         if stats_task is not None and not stats_task.done():
             stats_task.cancel()
@@ -4267,6 +4278,75 @@ class MemeWiki(Star):
             return False
         return True
 
+    def _schedule_search_summary(self, query: str, ref: str, scope: str) -> None:
+        """后台把联网搜索结果整理成来源+用法，不阻塞当前回复。"""
+        key = (scope, query)
+        existing = self._summary_tasks.get(key)
+        if existing is not None and not existing.done():
+            return
+        task = asyncio.create_task(self._archive_search_summary(query, ref, scope))
+
+        def _done(t: asyncio.Task) -> None:
+            if self._summary_tasks.get(key) is t:
+                self._summary_tasks.pop(key, None)
+            with contextlib.suppress(Exception):
+                t.exception()
+
+        self._summary_tasks[key] = task
+        task.add_done_callback(_done)
+
+    async def _summarize_search(self, query: str, ref: str) -> str:
+        """用当前 provider 把搜索结果压成「来源 + 用法」；失败返回空串。"""
+        provider = self._pick_gate_provider()
+        if provider is None:
+            return ""
+        prompt = (
+            f"词条：{query}\n"
+            "下面是联网搜索结果。请整理成给群聊机器人用的资料，只保留与该词条直接相关的内容：\n"
+            "来源：2-4 个来源名称或站点（不要堆 URL）\n"
+            "用法：这个梗是什么意思、通常在什么语境下用（100-200 字）\n"
+            "要求：不要编造；搜索里没有明确出处的，写「未找到明确出处」；总字数不超过 500。\n\n"
+            f"搜索结果：\n{ref[:4000]}"
+        )
+        try:
+            resp = await asyncio.wait_for(
+                provider.text_chat(
+                    prompt=prompt,
+                    contexts=[],
+                    system_prompt="你是梗百科的资料整理助手，只做摘要，不回答用户。",
+                    extra_user_content_parts=[],
+                ),
+                timeout=20.0,
+            )
+        except asyncio.TimeoutError:
+            logger.info(f"[memewiki] 联网档案摘要超时，保留原始摘要: {query}")
+            return ""
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[memewiki] 联网档案摘要失败: {exc}")
+            return ""
+        text = (getattr(resp, "completion_text", "") or "").strip()
+        text = re.sub(r"^```[a-zA-Z]*\s*|```$", "", text).strip()
+        if "来源" not in text or "用法" not in text or len(text) < 40:
+            return ""
+        return text[:1200]
+
+    async def _archive_search_summary(self, query: str, ref: str, scope: str) -> None:
+        try:
+            summary = await self._summarize_search(query, ref)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[memewiki] 联网档案后台任务异常: {exc}")
+            summary = ""
+        hint = summary or ref
+        if not self._archive_hint_usable(query, hint):
+            return
+        try:
+            await asyncio.to_thread(self._archive_put, query, hint, "search")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 联网档案后台写入失败: {exc}")
+            return
+        if summary:
+            logger.info(f"[memewiki] 联网档案已整理: {query} ({len(summary)} 字)")
+
     def _archive_touch(self, query: str) -> None:
         """记一次复用（只加计数，不动 updated_at，免得「多少天前」越用越新）。"""
         key = self._normalize_query(query)
@@ -6223,7 +6303,7 @@ class MemeWiki(Star):
             if ref:
                 self._remember_hit(query, ref, now, scope=scope)
                 if self._archive_hint_usable(query, ref):
-                    self._archive_put(query, ref, "search")
+                    self._schedule_search_summary(query, ref, scope)
                 else:
                     logger.info(f"[memewiki] 搜索结果像另一件事，不入档: {query}")
                 logger.info(f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)，搜索兜底命中")
