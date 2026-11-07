@@ -55,6 +55,7 @@
   }
   select:focus, input:focus, textarea:focus { border-color: var(--accent); }
   textarea { resize: vertical; min-height: 72px; width: 100%; }
+  .edit-input { width: 100%; box-sizing: border-box; }
   button {
     font: inherit; padding: 7px 13px; border-radius: 8px; border: 1px solid var(--border);
     background: var(--panel); color: var(--text); cursor: pointer;
@@ -196,7 +197,7 @@
         <button id="termReload">刷新</button>
       </div>
       <div class="tableWrap">
-        <table><thead><tr><th style="width:150px">名称</th><th>含义</th><th style="width:180px">记录人</th><th style="width:70px"></th></tr></thead>
+        <table><thead><tr><th style="width:150px">名称</th><th>含义</th><th style="width:180px">记录人</th><th style="width:120px"></th></tr></thead>
         <tbody id="termBody"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody></table>
       </div>
     </div>
@@ -220,7 +221,7 @@
         <button id="aliasReload">刷新</button>
       </div>
       <div class="tableWrap">
-        <table><thead><tr><th style="width:200px">叫法</th><th>指向的标题</th><th style="width:70px"></th></tr></thead>
+        <table><thead><tr><th style="width:200px">叫法</th><th>指向的标题</th><th style="width:120px"></th></tr></thead>
         <tbody id="aliasBody"><tr><td colspan="3" class="empty">加载中…</td></tr></tbody></table>
       </div>
     </div>
@@ -232,7 +233,7 @@
       <h2>自动挖出的候选 <span class="badge" id="candCount">0</span></h2>
       <div class="hint" id="candHint">候选只在群里统计；默认关闭，需要先在配置里开启「黑话自动候选」。</div>
       <div class="tableWrap">
-        <table><thead><tr><th style="width:120px">词</th><th style="width:90px">次数</th><th style="width:90px">天数</th><th>含义</th><th style="width:150px"></th></tr></thead>
+        <table><thead><tr><th style="width:120px">词</th><th style="width:90px">次数</th><th style="width:90px">天数</th><th>含义</th><th style="width:230px"></th></tr></thead>
         <tbody id="candBody"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody></table>
       </div>
       <div class="status" id="candStatus"></div>
@@ -328,6 +329,11 @@
   <div class="view" id="view-settings">
     <div class="panel">
       <h2>本群设置</h2>
+      <div class="row">
+        <div class="field" style="flex:1 1 320px;"><label for="groupName">本群显示名（面板 / 年报）</label><input id="groupName" type="text" maxlength="32" placeholder="例：摸鱼小群" /></div>
+        <div class="field" style="flex:0 0 auto;"><button class="primary" id="groupNameSave">保存群名</button></div>
+      </div>
+      <div class="hint">只改插件里显示的名字，不改 QQ 群名；群管理员也可用 /梗群名 设置。</div>
       <div class="row">
         <div class="field" style="flex:0 0 220px;"><label for="styleSel">接梗风格</label><select id="styleSel"><option value="joke">接梗优先</option><option value="meme">玩梗优先</option><option value="plain">不懂梗</option></select></div>
       </div>
@@ -564,20 +570,57 @@
 
   /* ---------------- 黑话 ---------------- */
 
+  var termItems = [];
+
   async function loadTerms() {
     try {
       $("termBody").innerHTML = '<tr><td colspan="4" class="empty">加载中…</td></tr>';
       var payload = unwrap(await api("GET", withScope("terms")));
       var items = (payload && payload.items) || [];
+      termItems = items;
       $("termCount").textContent = items.length;
       $("termBody").innerHTML = items.length ? items.map(function (it) {
         var who = it.author ? (it.author + (it.author_name ? " / " + it.author_name : "")) : (it.author_name || "–");
         return '<tr><td class="name">' + esc(it.name) + '</td><td>' + esc(it.meaning) + '</td>' +
-          '<td class="meta">' + esc(who) + '</td><td><button class="del" data-name="' + esc(it.name) + '">删除</button></td></tr>';
+          '<td class="meta">' + esc(who) + '</td><td><button class="mini term-edit" data-name="' + esc(it.name) + '">编辑</button> ' +
+          '<button class="del" data-name="' + esc(it.name) + '">删除</button></td></tr>';
       }).join("") : '<tr><td colspan="4" class="empty">还没有黑话</td></tr>';
     } catch (e) {
       $("termBody").innerHTML = '<tr><td colspan="4" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
     }
+  }
+
+  function openTermEdit(name, tr) {
+    var item = null;
+    for (var i = 0; i < termItems.length; i++) if (termItems[i].name === name) { item = termItems[i]; break; }
+    if (!item) return;
+    var next = tr.nextElementSibling;
+    if (next && next.classList.contains("term-edit-row")) { next.remove(); return; }
+    var who = item.author ? (item.author + (item.author_name ? " / " + item.author_name : "")) : (item.author_name || "–");
+    var row = document.createElement("tr");
+    row.className = "term-edit-row";
+    row.innerHTML = '<td class="name">' + esc(name) + '</td>' +
+      '<td><input class="edit-input" type="text" maxlength="300" value="' + esc(item.meaning) + '"></td>' +
+      '<td class="meta">' + esc(who) + '</td>' +
+      '<td><div style="display:flex;gap:6px;"><button class="mini primary term-save">保存</button>' +
+      '<button class="mini term-cancel">取消</button></div></td>';
+    tr.parentNode.insertBefore(row, tr.nextSibling);
+    row.querySelector(".term-cancel").addEventListener("click", function () { row.remove(); });
+    row.querySelector(".term-save").addEventListener("click", async function () {
+      var meaning = row.querySelector("input").value.trim();
+      if (!meaning) return setStatus($("termStatus"), "含义不能为空", "err");
+      this.disabled = true;
+      setStatus($("termStatus"), "保存中…");
+      try {
+        var p = unwrap(await api("POST", "terms/save", { scope: scope, name: name, meaning: meaning }));
+        if (p && p.status === "error") throw new Error(p.message || "保存失败");
+        setStatus($("termStatus"), "已更新「" + name + "」", "ok");
+        await loadTerms();
+      } catch (e) {
+        setStatus($("termStatus"), "保存失败：" + (e.message || e), "err");
+        this.disabled = false;
+      }
+    });
   }
 
   $("termSave").addEventListener("click", async function () {
@@ -601,6 +644,11 @@
   });
   $("termReload").addEventListener("click", loadTerms);
   $("termBody").addEventListener("click", function (ev) {
+    var edit = ev.target.closest("button.term-edit");
+    if (edit) {
+      openTermEdit(edit.getAttribute("data-name"), edit.closest("tr"));
+      return;
+    }
     var btn = ev.target.closest("button.del");
     if (!btn) return;
     var name = btn.getAttribute("data-name");
@@ -619,19 +667,54 @@
 
   /* ---------------- 别名 ---------------- */
 
+  var aliasItems = [];
+
   async function loadAliases() {
     try {
       $("aliasBody").innerHTML = '<tr><td colspan="3" class="empty">加载中…</td></tr>';
       var payload = unwrap(await api("GET", withScope("aliases")));
       var items = (payload && payload.items) || [];
+      aliasItems = items;
       $("aliasCount").textContent = items.length;
       $("aliasBody").innerHTML = items.length ? items.map(function (it) {
         return '<tr><td class="name">' + esc(it.alias) + '</td><td>→ ' + esc(it.target) + '</td>' +
-          '<td><button class="del" data-alias="' + esc(it.alias) + '">删除</button></td></tr>';
+          '<td><button class="mini alias-edit" data-alias="' + esc(it.alias) + '">编辑</button> ' +
+          '<button class="del" data-alias="' + esc(it.alias) + '">删除</button></td></tr>';
       }).join("") : '<tr><td colspan="3" class="empty">还没有别名</td></tr>';
     } catch (e) {
       $("aliasBody").innerHTML = '<tr><td colspan="3" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
     }
+  }
+
+  function openAliasEdit(alias, tr) {
+    var item = null;
+    for (var i = 0; i < aliasItems.length; i++) if (aliasItems[i].alias === alias) { item = aliasItems[i]; break; }
+    if (!item) return;
+    var next = tr.nextElementSibling;
+    if (next && next.classList.contains("alias-edit-row")) { next.remove(); return; }
+    var row = document.createElement("tr");
+    row.className = "alias-edit-row";
+    row.innerHTML = '<td class="name">' + esc(alias) + '</td>' +
+      '<td><input class="edit-input" type="text" maxlength="80" value="' + esc(item.target) + '"></td>' +
+      '<td><div style="display:flex;gap:6px;"><button class="mini primary alias-save">保存</button>' +
+      '<button class="mini alias-cancel">取消</button></div></td>';
+    tr.parentNode.insertBefore(row, tr.nextSibling);
+    row.querySelector(".alias-cancel").addEventListener("click", function () { row.remove(); });
+    row.querySelector(".alias-save").addEventListener("click", async function () {
+      var target = row.querySelector("input").value.trim();
+      if (!target) return setStatus($("aliasStatus"), "要填词库标题", "err");
+      this.disabled = true;
+      setStatus($("aliasStatus"), "保存中…");
+      try {
+        var p = unwrap(await api("POST", "aliases/save", { scope: scope, alias: alias, target: target }));
+        if (p && p.status === "error") throw new Error(p.message || "保存失败");
+        setStatus($("aliasStatus"), "已更新「" + alias + "」→「" + target + "」", "ok");
+        await loadAliases();
+      } catch (e) {
+        setStatus($("aliasStatus"), "保存失败：" + (e.message || e), "err");
+        this.disabled = false;
+      }
+    });
   }
 
   var titleTimer = null;
@@ -670,6 +753,11 @@
   });
   $("aliasReload").addEventListener("click", loadAliases);
   $("aliasBody").addEventListener("click", function (ev) {
+    var edit = ev.target.closest("button.alias-edit");
+    if (edit) {
+      openAliasEdit(edit.getAttribute("data-alias"), edit.closest("tr"));
+      return;
+    }
     var btn = ev.target.closest("button.del");
     if (!btn) return;
     var alias = btn.getAttribute("data-alias");
@@ -688,6 +776,8 @@
 
   /* ---------------- 候选 ---------------- */
 
+  var candItems = [];
+
   async function loadCandidates() {
     if (!isGroup()) {
       $("candBody").innerHTML = '<tr><td colspan="5" class="empty">请先在顶部选一个群</td></tr>';
@@ -698,18 +788,56 @@
       $("candBody").innerHTML = '<tr><td colspan="5" class="empty">加载中…</td></tr>';
       var payload = unwrap(await api("GET", withScope("candidates")));
       var items = (payload && payload.items) || [];
+      candItems = items;
       $("candCount").textContent = items.length;
       $("candBody").innerHTML = items.length ? items.map(function (it) {
         return '<tr><td class="name">' + esc(it.word) + '</td><td>' + (it.count || 0) + '</td><td>' + (it.days || 0) + '</td>' +
           '<td><input type="text" maxlength="300" class="cand-meaning" data-word="' + esc(it.word) + '" placeholder="填含义后点采纳" /></td>' +
-          '<td><button class="mini primary cand-accept" data-word="' + esc(it.word) + '">采纳</button> ' +
+          '<td><button class="mini cand-edit" data-word="' + esc(it.word) + '">改词</button> ' +
+          '<button class="mini primary cand-accept" data-word="' + esc(it.word) + '">采纳</button> ' +
           '<button class="mini del cand-ignore" data-word="' + esc(it.word) + '">忽略</button></td></tr>';
       }).join("") : '<tr><td colspan="5" class="empty">还没有达到门槛的候选</td></tr>';
     } catch (e) {
       $("candBody").innerHTML = '<tr><td colspan="5" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
     }
   }
+
+  function openCandidateEdit(word, tr) {
+    var item = null;
+    for (var i = 0; i < candItems.length; i++) if (candItems[i].word === word) { item = candItems[i]; break; }
+    if (!item) return;
+    var next = tr.nextElementSibling;
+    if (next && next.classList.contains("cand-edit-row")) { next.remove(); return; }
+    var row = document.createElement("tr");
+    row.className = "cand-edit-row";
+    row.innerHTML = '<td colspan="5"><div style="display:flex;gap:8px;align-items:center;">' +
+      '<span class="hint">改成：</span><input class="edit-input" type="text" maxlength="16" value="' + esc(word) + '">' +
+      '<button class="mini primary cand-save">保存</button><button class="mini cand-cancel">取消</button>' +
+      '<span class="hint">只改词，次数和天数保留。</span></div></td>';
+    tr.parentNode.insertBefore(row, tr.nextSibling);
+    row.querySelector(".cand-cancel").addEventListener("click", function () { row.remove(); });
+    row.querySelector(".cand-save").addEventListener("click", async function () {
+      var newWord = row.querySelector("input").value.trim();
+      if (newWord.length < 2) return setStatus($("candStatus"), "词至少 2 个字", "err");
+      this.disabled = true;
+      try {
+        var p = unwrap(await api("POST", "candidates/save", { scope: scope, word: word, new_word: newWord }));
+        if (p && p.status === "error") throw new Error(p.message || "保存失败");
+        setStatus($("candStatus"), "已改成「" + newWord + "」", "ok");
+        await loadCandidates();
+      } catch (e) {
+        setStatus($("candStatus"), "保存失败：" + (e.message || e), "err");
+        this.disabled = false;
+      }
+    });
+  }
+
   $("candBody").addEventListener("click", function (ev) {
+    var edit = ev.target.closest("button.cand-edit");
+    if (edit) {
+      openCandidateEdit(edit.getAttribute("data-word"), edit.closest("tr"));
+      return;
+    }
     var accept = ev.target.closest("button.cand-accept");
     var ignore = ev.target.closest("button.cand-ignore");
     if (accept) {
@@ -974,6 +1102,9 @@
     try {
       var payload = unwrap(await api("GET", withScope("stats?days=7")));
       var s = payload.settings || {};
+      $("groupName").value = isGroup() ? (payload.group_name || "") : "";
+      $("groupName").disabled = !isGroup();
+      $("groupNameSave").disabled = !isGroup();
       $("styleSel").value = s.reply_style || "joke";
       $("setRanking").checked = !!s.ranking;
       $("setCandidate").checked = !!s.candidate;
@@ -992,6 +1123,21 @@
         setStatus($("setStatus"), "保存失败：" + (e.message || e), "err");
       });
   }
+  $("groupNameSave").addEventListener("click", async function () {
+    if (!isGroup()) return setStatus($("setStatus"), "群名只能设置到具体群", "err");
+    var label = $("groupName").value.trim();
+    this.disabled = true;
+    setStatus($("setStatus"), "保存群名中…");
+    try {
+      var p = unwrap(await api("POST", "group-name", { scope: scope, label: label }));
+      if (p && p.status === "error") throw new Error(p.message || "保存失败");
+      $("groupName").value = p.group_name || "";
+      await loadScopes();
+      setStatus($("setStatus"), "群名已保存", "ok");
+    } catch (e) {
+      setStatus($("setStatus"), "群名保存失败：" + (e.message || e), "err");
+    } finally { this.disabled = false; }
+  });
   $("styleSel").addEventListener("change", function () { saveSetting("reply_style", this.value); });
   $("setRanking").addEventListener("change", function () { saveSetting("ranking", this.checked); });
   $("setCandidate").addEventListener("change", function () { saveSetting("candidate", this.checked); });

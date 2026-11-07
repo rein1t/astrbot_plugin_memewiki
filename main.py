@@ -105,6 +105,7 @@ _HELP_SECTIONS = (
     ("设置", (
         ("/梗权限", "查看管理指令权限", True),
         ("/梗权限 管理 管理员|所有人", "改本群管理权限", True),
+        ("/梗群名 [名称|清除]", "设置本群在面板里的显示名", True),
     )),
 )
 
@@ -541,9 +542,11 @@ class MemeWiki(Star):
             ("/astrbot_plugin_memewiki/candidates", self._api_candidates, ["GET"], "黑话候选"),
             ("/astrbot_plugin_memewiki/candidates/accept", self._api_candidate_accept, ["POST"], "采纳候选"),
             ("/astrbot_plugin_memewiki/candidates/ignore", self._api_candidate_ignore, ["POST"], "忽略候选"),
+            ("/astrbot_plugin_memewiki/candidates/save", self._api_candidate_save, ["POST"], "修改候选词"),
             ("/astrbot_plugin_memewiki/report", self._api_report, ["POST"], "年度报告图片"),
             ("/astrbot_plugin_memewiki/style", self._api_style, ["POST"], "切换接梗风格"),
             ("/astrbot_plugin_memewiki/group-settings", self._api_group_settings, ["POST"], "群级设置"),
+            ("/astrbot_plugin_memewiki/group-name", self._api_group_name, ["POST"], "设置本群显示名"),
             ("/astrbot_plugin_memewiki/archive", self._api_archive, ["GET"], "检索档案"),
             ("/astrbot_plugin_memewiki/archive/save", self._api_archive_save, ["POST"], "编辑档案"),
             ("/astrbot_plugin_memewiki/archive/delete", self._api_archive_delete, ["POST"], "删除档案"),
@@ -582,6 +585,12 @@ class MemeWiki(Star):
                         "msg_count": int(row["msg_count"] or 0),
                         "count": 0,
                     }
+            for row in conn.execute("SELECT scope, label FROM group_labels").fetchall():
+                key = str(row["scope"] or "")
+                if key and row["label"]:
+                    out.setdefault(
+                        key, {"label": "", "last_seen": 0.0, "msg_count": 0, "count": 0}
+                    )["label"] = str(row["label"])[:32]
             for row in conn.execute("SELECT DISTINCT scope FROM blocked").fetchall():
                 key = str(row["scope"] or "")
                 if key and key not in out:
@@ -646,12 +655,18 @@ class MemeWiki(Star):
         bucket = self._terms_bucket(scope)
         async with self._terms_lock:
             existed = name in bucket
-            bucket[name] = {
-                "meaning": meaning,
-                "author": "webui",
-                "author_name": "WebUI",
-                "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
-            }
+            if existed:
+                entry = dict(bucket.get(name) or {})
+                entry["meaning"] = meaning
+                entry["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                bucket[name] = entry
+            else:
+                bucket[name] = {
+                    "meaning": meaning,
+                    "author": "webui",
+                    "author_name": "WebUI",
+                    "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                }
             await asyncio.to_thread(self._save_user_terms)
         self._invalidate_term_cache()
         logger.info(f"[memewiki] WebUI {'更新' if existed else '新增'}黑话: {name} scope={scope or '-'}")
@@ -910,6 +925,8 @@ class MemeWiki(Star):
             {
                 "status": "ok",
                 "scope": scope,
+                "label": await asyncio.to_thread(self._group_label, scope),
+                "group_name": await asyncio.to_thread(self._custom_group_label, scope),
                 "days": days,
                 "db": db,
                 "archive": archive,
@@ -992,6 +1009,38 @@ class MemeWiki(Star):
         if not changed:
             return jsonify({"status": "error", "message": f"没有「{word}」这个候选"}), 404
         return jsonify({"status": "ok", "scope": scope, "word": word, "ignored": not undo})
+
+    async def _api_candidate_save(self):
+        data = (await request.get_json(silent=True)) or {}
+        scope = _valid_scope(str(data.get("scope") or ""))
+        word = str(data.get("word") or "").strip()
+        new_word = str(data.get("new_word") or "").strip()
+        if not scope:
+            return jsonify({"status": "error", "message": "候选属于某个群，请先选群"}), 400
+        if not (1 < len(word) <= 16) or not (1 < len(new_word) <= 16):
+            return jsonify({"status": "error", "message": "词要 2–16 个字"}), 400
+        result = await asyncio.to_thread(self._candidate_rename, scope, word, new_word)
+        if result is None:
+            return jsonify({"status": "error", "message": f"没有「{word}」这个候选"}), 404
+        if not result:
+            return jsonify({"status": "error", "message": f"已经有「{new_word}」这个候选了"}), 409
+        logger.info(f"[memewiki] WebUI 修改候选: {word} → {new_word} scope={scope}")
+        return jsonify({"status": "ok", "scope": scope, "word": new_word})
+
+    async def _api_group_name(self):
+        data = (await request.get_json(silent=True)) or {}
+        scope = _valid_scope(str(data.get("scope") or ""))
+        if not scope:
+            return jsonify({"status": "error", "message": "群名只能设置到具体群"}), 400
+        label = re.sub(r"[\x00-\x1f\x7f]", "", str(data.get("label") or "")).strip()[:32]
+        saved = await asyncio.to_thread(self._set_group_label, scope, label)
+        logger.info(f"[memewiki] WebUI 设置群名: {saved or '(清除)'} scope={scope}")
+        return jsonify({
+            "status": "ok",
+            "scope": scope,
+            "group_name": saved,
+            "label": saved or self._scope_label(scope),
+        })
 
     async def _api_report(self):
         data = (await request.get_json(silent=True)) or {}
@@ -1499,6 +1548,75 @@ class MemeWiki(Star):
             return "全局"
         tail = scope.rsplit(":", 1)[-1] if ":" in scope else scope
         return f"群 {tail}" if tail else "本群"
+
+    def _group_label(self, scope: str) -> str:
+        # 管理员自定义群名优先，其次群消息里抓到的群名，最后才是群号。
+        if not scope:
+            return "全局"
+        conn = None
+        try:
+            conn = self._community()
+            row = conn.execute(
+                "SELECT label FROM group_labels WHERE scope = ?", (scope,)
+            ).fetchone()
+            label = str(row["label"]).strip() if row and row["label"] else ""
+            if label:
+                return label[:32]
+            row = conn.execute(
+                "SELECT label FROM group_meta WHERE scope = ?", (scope,)
+            ).fetchone()
+            label = str(row["label"]).strip() if row and row["label"] else ""
+            if label:
+                return label[:32]
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[memewiki] 读取群名失败: {exc}")
+        finally:
+            if conn is not None:
+                conn.close()
+        return self._scope_label(scope)
+
+    def _custom_group_label(self, scope: str) -> str:
+        if not scope:
+            return ""
+        conn = None
+        try:
+            conn = self._community()
+            row = conn.execute(
+                "SELECT label FROM group_labels WHERE scope = ?", (scope,)
+            ).fetchone()
+            return str(row["label"]).strip()[:32] if row and row["label"] else ""
+        except Exception:  # noqa: BLE001
+            return ""
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def _set_group_label(self, scope: str, label: str) -> str:
+        # 设置/清除本群在面板和年报里显示的名字；只写本地库，不改 QQ 群名。
+        if not scope:
+            raise ValueError("群名只能设置到具体群")
+        text = re.sub(r"[\x00-\x1f\x7f]", "", str(label or "")).strip()[:32]
+        conn = self._community()
+        try:
+            now = time.time()
+            conn.execute(
+                "INSERT INTO group_meta(scope, label, first_seen, last_seen, msg_count)"
+                " VALUES(?, '', ?, ?, 0) ON CONFLICT(scope) DO NOTHING",
+                (scope, now, now),
+            )
+            if text:
+                conn.execute(
+                    "INSERT INTO group_labels(scope, label, updated_at) VALUES(?, ?, ?)"
+                    " ON CONFLICT(scope) DO UPDATE SET label = excluded.label,"
+                    " updated_at = excluded.updated_at",
+                    (scope, text, now),
+                )
+            else:
+                conn.execute("DELETE FROM group_labels WHERE scope = ?", (scope,))
+            conn.commit()
+        finally:
+            conn.close()
+        return text
 
     @staticmethod
     def _backup_previous(path: Path) -> None:
@@ -3461,6 +3579,42 @@ class MemeWiki(Star):
             return
         yield event.plain_result("用法：/梗权限 管理 管理员|所有人")
 
+    @filter.command("梗群名")
+    async def group_name_cmd(self, event: AstrMessageEvent):
+        """给本群设置一个插件读得到的显示名；只认管理员。"""
+        scope = self._scope_of(event)
+        if not scope:
+            yield event.plain_result("群名只能在群里设置。")
+            return
+        try:
+            is_admin = bool(event.is_admin())
+        except Exception:  # noqa: BLE001
+            is_admin = False
+        if not is_admin:
+            yield event.plain_result("只有管理员能给本群起名。")
+            return
+        raw = re.sub(r"^/?梗群名\s*", "", (event.message_str or "").strip()).strip()
+        if not raw:
+            current = await asyncio.to_thread(self._group_label, scope)
+            yield event.plain_result(
+                f"本群显示名：{current}\n"
+                "设置：/梗群名 <名称>\n"
+                "清除：/梗群名 清除"
+            )
+            return
+        if raw in ("清除", "删除", "清空", "reset"):
+            await asyncio.to_thread(self._set_group_label, scope, "")
+            logger.info(f"[memewiki] 清除群名 by {self._actor_label(event)} scope={scope}")
+            yield event.plain_result("已清除本群显示名，面板会显示群号。")
+            return
+        label = re.sub(r"[\x00-\x1f\x7f]", "", raw).strip()[:32]
+        if not label:
+            yield event.plain_result("群名不能为空。")
+            return
+        saved = await asyncio.to_thread(self._set_group_label, scope, label)
+        logger.info(f"[memewiki] 设置群名: {saved} by {self._actor_label(event)} scope={scope}")
+        yield event.plain_result(f"本群显示名已设为「{saved}」。")
+
     # ---------------- 词条卡片渲染 ----------------
 
     def _render_card(self, data: dict) -> Path:
@@ -4424,7 +4578,7 @@ class MemeWiki(Star):
         data: dict[str, Any] = {
             "scope": scope,
             "year": year,
-            "label": self._scope_label(scope),
+            "label": self._group_label(scope),
             "mentions": 0,
             "terms": 0,
             "msg_count": 0,
@@ -4443,7 +4597,6 @@ class MemeWiki(Star):
                 "SELECT label, msg_count FROM group_meta WHERE scope = ?", (scope,)
             ).fetchone()
             if row:
-                data["label"] = str(row["label"] or "") or data["label"]
                 data["msg_count"] = int(row["msg_count"] or 0)
             total = conn.execute(
                 "SELECT COALESCE(SUM(hits), 0), COUNT(DISTINCT term) FROM term_daily"
@@ -4695,6 +4848,11 @@ class MemeWiki(Star):
                     first_seen REAL NOT NULL DEFAULT 0,
                     last_seen REAL NOT NULL DEFAULT 0,
                     msg_count INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS group_labels (
+                    scope TEXT PRIMARY KEY,
+                    label TEXT NOT NULL,
+                    updated_at REAL NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS term_daily (
                     scope TEXT NOT NULL,
@@ -5111,6 +5269,35 @@ class MemeWiki(Star):
                     ("new" if undo else "ignored", scope, (word or "").strip().lower()),
                 )
                 return cur.rowcount > 0
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def _candidate_rename(self, scope: str, word: str, new_word: str):
+        """改候选词；True=成功，False=新词已存在，None=原词不存在。"""
+        if not scope or not word or not new_word:
+            return None
+        if word == new_word:
+            return True
+        conn = None
+        try:
+            conn = self._community()
+            old = conn.execute(
+                "SELECT 1 FROM candidates WHERE scope = ? AND word = ?", (scope, word)
+            ).fetchone()
+            if not old:
+                return None
+            exists = conn.execute(
+                "SELECT 1 FROM candidates WHERE scope = ? AND word = ?", (scope, new_word)
+            ).fetchone()
+            if exists:
+                return False
+            conn.execute(
+                "UPDATE candidates SET word = ? WHERE scope = ? AND word = ?",
+                (new_word, scope, word),
+            )
+            conn.commit()
+            return True
         finally:
             if conn is not None:
                 conn.close()

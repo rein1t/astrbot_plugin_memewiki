@@ -55,7 +55,7 @@ def _load_main_probes():
         "_spec_to_text", "_render_doc", "_help_spec", "_rich",
         "_archive_page", "_archive_search_summary", "_summarize_search",
         "_schedule_search_summary", "_find", "_local_lookup", "_search_online",
-        "_pick_gate_provider",
+        "_pick_gate_provider", "_group_label", "_set_group_label", "_candidate_rename", "_scope_overview",
     }
     wanted_constants = {
         "_EDGE_CHARS", "_AT_MENTION", "_WAKE_WORDS", "_ASK_PATTERN",
