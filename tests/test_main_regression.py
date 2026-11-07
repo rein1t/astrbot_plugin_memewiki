@@ -18,6 +18,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from datetime import datetime
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,6 +51,7 @@ def _load_main_probes():
         "_candidate_cleanup",
         "_style_of", "_fit_hint", "_budget_hint", "_guidance_text",
         "_miss_hint", "_dict_hint", "_entry_text", "_clip",
+        "_scope_label", "_annual_data", "_annual_summary", "_archive_conn",
     }
     wanted_constants = {
         "_EDGE_CHARS", "_AT_MENTION", "_WAKE_WORDS", "_ASK_PATTERN",
@@ -83,7 +85,7 @@ def _load_main_probes():
     ast.fix_missing_locations(probe)
     ns = {"os": os, "Path": Path, "contextlib": contextlib, "time": time,
           "re": re, "sqlite3": sqlite3, "asyncio": asyncio, "json": json,
-          "logger": mock.Mock()}
+          "datetime": datetime, "logger": mock.Mock()}
     exec(compile(ast.Module(body=module_consts + helpers + module_classes + [probe], type_ignores=[]), str(MAIN_PATH), "exec"), ns)
     for helper in helpers:
         setattr(ns["Probe"], helper.name, staticmethod(ns[helper.name]))

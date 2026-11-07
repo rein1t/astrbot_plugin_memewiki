@@ -378,6 +378,7 @@ class MemeWiki(Star):
         self._community_path = self._data_dir / "community.db"
         self._blocked_cache: dict[str, dict[str, float]] = {}
         self._pending_confirm: dict[str, tuple[float, str]] = {}
+        self._report_cache: dict[tuple[str, int], tuple[float, Path]] = {}
         # 2.0 榜单/指标/群活跃度：先写内存，5 秒批量落 community.db。
         # 群消息旁路绝不能碰数据库，否则一条消息卡住整个事件循环。
         self._rank_buffer: dict[tuple[str, str, str], int] = {}
@@ -3515,6 +3516,16 @@ class MemeWiki(Star):
             " updated_at REAL NOT NULL,"
             " hits INTEGER NOT NULL DEFAULT 0)"
         )
+        # 2.0 年报要统计「最想问却没查到」：老库没有 searches 列，幂等补上。
+        try:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(archive)")}
+            if "searches" not in cols:
+                conn.execute(
+                    "ALTER TABLE archive ADD COLUMN searches INTEGER NOT NULL DEFAULT 0"
+                )
+                conn.commit()
+        except sqlite3.Error as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 档案表迁移失败（按旧结构继续）: {exc}")
         return conn
 
     def _archive_get(self, query: str, max_age: float | None = None) -> dict | None:
@@ -3528,7 +3539,7 @@ class MemeWiki(Star):
             # 连接（Windows 上还会把 db 文件锁住）。外层 closing 负责关。
             with contextlib.closing(self._archive_conn()) as conn, conn:
                 row = conn.execute(
-                    "SELECT term, hint, source, status, created_at, updated_at, hits"
+                    "SELECT term, hint, source, status, created_at, updated_at, hits, searches"
                     " FROM archive WHERE term = ?",
                     (key,),
                 ).fetchone()
@@ -3546,6 +3557,7 @@ class MemeWiki(Star):
             "created_at": float(row[4] or 0),
             "updated_at": stamp,
             "hits": int(row[6] or 0),
+            "searches": int(row[7] or 0),
             "age": max(0.0, time.time() - stamp),
         }
         if max_age is not None and data["age"] > max_age:
@@ -3590,12 +3602,13 @@ class MemeWiki(Star):
             # 连接（Windows 上还会把 db 文件锁住）。外层 closing 负责关。
             with contextlib.closing(self._archive_conn()) as conn, conn:
                 conn.execute(
-                    "INSERT INTO archive (term, hint, source, status, created_at, updated_at, hits)"
-                    " VALUES (?, ?, ?, ?, ?, ?, 0)"
+                    "INSERT INTO archive (term, hint, source, status, created_at, updated_at, hits, searches)"
+                    " VALUES (?, ?, ?, ?, ?, ?, 0, ?)"
                     " ON CONFLICT(term) DO UPDATE SET"
                     " hint = excluded.hint, source = excluded.source,"
-                    " status = excluded.status, updated_at = excluded.updated_at",
-                    (key, body, source, status, now, now),
+                    " status = excluded.status, updated_at = excluded.updated_at,"
+                    " searches = searches + CASE WHEN excluded.status = 'miss' THEN 1 ELSE 0 END",
+                    (key, body, source, status, now, now, 1 if status == "miss" else 0),
                 )
         except sqlite3.Error as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 写入档案失败: {exc}")
@@ -3672,6 +3685,255 @@ class MemeWiki(Star):
             "要求：用这些信息理解并接梗，**不要照抄**、不要说\"我查了一下\"；"
             "如果内容和眼前的对话对不上，就别硬套，当作没查到。"
         )
+
+    # ---------------- 2.0：年度报告 ----------------
+
+    def _annual_data(self, scope: str, year: int) -> dict:
+        data: dict[str, Any] = {
+            "scope": scope,
+            "year": year,
+            "label": self._scope_label(scope),
+            "mentions": 0,
+            "terms": 0,
+            "msg_count": 0,
+            "ranking": [],
+            "new_terms": [],
+            "months": [0] * 12,
+            "misses": [],
+        }
+        y0, y1 = f"{year:04d}-01-01", f"{year:04d}-12-31"
+        start = datetime(year, 1, 1).timestamp()
+        end = datetime(year + 1, 1, 1).timestamp()
+        conn = None
+        try:
+            conn = self._community()
+            row = conn.execute(
+                "SELECT label, msg_count FROM group_meta WHERE scope = ?", (scope,)
+            ).fetchone()
+            if row:
+                data["label"] = str(row["label"] or "") or data["label"]
+                data["msg_count"] = int(row["msg_count"] or 0)
+            total = conn.execute(
+                "SELECT COALESCE(SUM(hits), 0), COUNT(DISTINCT term) FROM term_daily"
+                " WHERE scope = ? AND day >= ? AND day <= ?",
+                (scope, y0, y1),
+            ).fetchone()
+            data["mentions"] = int(total[0] or 0)
+            data["terms"] = int(total[1] or 0)
+            rows = conn.execute(
+                "SELECT term, SUM(hits) AS hits FROM term_daily"
+                " WHERE scope = ? AND day >= ? AND day <= ? GROUP BY term"
+                " ORDER BY hits DESC, term ASC LIMIT 10",
+                (scope, y0, y1),
+            ).fetchall()
+            data["ranking"] = [
+                {"term": str(r["term"]), "hits": int(r["hits"] or 0)} for r in rows
+            ]
+            rows = conn.execute(
+                "SELECT term, total FROM term_meta WHERE scope = ?"
+                " AND first_ts >= ? AND first_ts < ? ORDER BY total DESC LIMIT 5",
+                (scope, start, end),
+            ).fetchall()
+            data["new_terms"] = [
+                {"term": str(r["term"]), "hits": int(r["total"] or 0)} for r in rows
+            ]
+            for r in conn.execute(
+                "SELECT substr(day, 6, 2) AS m, SUM(hits) AS hits FROM term_daily"
+                " WHERE scope = ? AND day >= ? AND day <= ? GROUP BY m",
+                (scope, y0, y1),
+            ):
+                try:
+                    idx = int(r["m"]) - 1
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= idx < 12:
+                    data["months"][idx] = int(r["hits"] or 0)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 年度报告数据失败: {exc}")
+        finally:
+            if conn is not None:
+                conn.close()
+
+        # 档案在另一个库；单独开连接，失败不影响榜单部分。
+        try:
+            if self._archive_path.exists():
+                aconn = self._archive_conn()
+                try:
+                    rows = aconn.execute(
+                        "SELECT term, searches FROM archive WHERE status = 'miss'"
+                        " AND created_at >= ? AND created_at < ?"
+                        " ORDER BY searches DESC, updated_at DESC LIMIT 3",
+                        (start, end),
+                    ).fetchall()
+                    data["misses"] = [
+                        {"term": str(r[0]), "searches": int(r[1] or 0)} for r in rows
+                    ]
+                finally:
+                    aconn.close()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 年度报告档案统计失败: {exc}")
+        return data
+
+    def _annual_summary(self, scope: str, year: int) -> str:
+        data = self._annual_data(scope, year)
+        lines = [f"{data['label']} · {year} 年度梗报告"]
+        if data["mentions"] <= 0:
+            lines.append("这一年群里还没捕捉到梗，多聊点带梗的，明年再来看看。")
+            return "\n".join(lines)
+        lines.append(f"全年提到梗 {data['mentions']} 次，涉及 {data['terms']} 个梗。")
+        if data["ranking"]:
+            top = data["ranking"][0]
+            lines.append(f"最常出现：{top['term']}（{top['hits']} 次）。")
+        if data["msg_count"]:
+            lines.append(f"群消息累计约 {data['msg_count']} 条。")
+        if data["new_terms"]:
+            lines.append("年度新梗：" + "、".join(x["term"] for x in data["new_terms"]))
+        if data["misses"]:
+            lines.append("最想问没查到：" + "、".join(x["term"] for x in data["misses"]))
+        lines.append("只统计词库已知梗，不记录聊天原文。")
+        return "\n".join(lines)
+
+    def _render_annual_report(self, scope: str, year: int) -> Path:
+        minutes = int(self.config.get("report_cache_minutes", 10) or 0)
+        cached = self._report_cache.get((scope, year))
+        if (
+            cached
+            and cached[1].exists()
+            and (minutes <= 0 or time.time() - cached[0] < minutes * 60)
+        ):
+            return cached[1]
+
+        data = self._annual_data(scope, year)
+        W, PAD = 900, 44
+        font_title = _font(42, bold=True)
+        font_sec = _font(26, bold=True)
+        font_body = _font(22)
+        font_meta = _font(20)
+        font_small = _font(18)
+        inner = W - PAD * 2
+
+        def line_h(font) -> int:
+            return int(getattr(font, "size", 16) * 1.5)
+
+        items: list[tuple] = []
+        items.append(("title", f"{year} 年度梗报告"))
+        items.append(("sub", f"{data['label']} · 数据只含词库已知梗"))
+        items.append(("hr", ""))
+        items.append(("section", "全年概览"))
+        items.append(
+            (
+                "text",
+                f"提到梗 {data['mentions']} 次 · 涉及 {data['terms']} 个梗"
+                f" · 群消息约 {data['msg_count']} 条",
+            )
+        )
+        if data["ranking"]:
+            items.append(("section", "本群 Top 10"))
+            max_hits = max(x["hits"] for x in data["ranking"]) or 1
+            for i, row in enumerate(data["ranking"], 1):
+                items.append(("rank", (i, row["term"], row["hits"], row["hits"] / max_hits)))
+        if data["new_terms"]:
+            items.append(("section", "年度新梗 Top 5"))
+            for i, row in enumerate(data["new_terms"], 1):
+                items.append(("text", f"{i}. {row['term']} · {row['hits']} 次"))
+        if any(data["months"]):
+            items.append(("section", "12 个月趋势"))
+            items.append(("trend", data["months"]))
+        if data["misses"]:
+            items.append(("section", "最想问没查到"))
+            for row in data["misses"]:
+                items.append(("text", f"{row['term']} · 被问 {row['searches']} 次"))
+        items.append(("note", "只统计词库已知梗，不记录聊天原文。"))
+
+        def item_h(item: tuple) -> int:
+            kind = item[0]
+            if kind == "title":
+                return line_h(font_title) + 26
+            if kind == "sub":
+                return line_h(font_meta) + 8
+            if kind == "hr":
+                return 18
+            if kind == "section":
+                return line_h(font_sec) + 18
+            if kind == "text":
+                return line_h(font_body) + 8
+            if kind == "rank":
+                return 54
+            if kind == "trend":
+                return 120
+            return line_h(font_small) + 12
+
+        total = PAD + sum(item_h(it) for it in items) + 34 + PAD
+        total = max(1100, total)
+        img = Image.new("RGB", (W, total), (255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([0, 0, W, 8], fill=(37, 99, 235))
+
+        y = PAD
+        for item in items:
+            kind = item[0]
+            if kind == "title":
+                _draw_text(draw, (PAD, y), item[1], font_title, (17, 24, 39), bold=True)
+                y += line_h(font_title)
+                draw.line([(PAD, y + 8), (W - PAD, y + 8)], fill=(229, 231, 235), width=2)
+                y += 26
+            elif kind == "sub":
+                _draw_text(draw, (PAD, y), item[1], font_meta, (107, 114, 128))
+                y += line_h(font_meta) + 8
+            elif kind == "hr":
+                y += 18
+            elif kind == "section":
+                _draw_text(draw, (PAD, y), item[1], font_sec, (37, 99, 235), bold=True)
+                y += line_h(font_sec) + 18
+            elif kind == "text":
+                _draw_text(draw, (PAD, y), self._clip(item[1], 64), font_body, (31, 41, 55))
+                y += line_h(font_body) + 8
+            elif kind == "rank":
+                idx, term, hits, ratio = item[1]
+                label = f"{idx}. {self._clip(term, 24)}"
+                _draw_text(draw, (PAD, y), label, font_body, (31, 41, 55))
+                value = f"{hits} 次"
+                tw = draw.textlength(value, font=font_meta)
+                _draw_text(draw, (W - PAD - tw, y + 2), value, font_meta, (107, 114, 128))
+                bar_w = max(8, int(620 * max(0.0, min(1.0, ratio))))
+                draw.rectangle(
+                    [PAD, y + 32, PAD + bar_w, y + 36], fill=(37, 99, 235)
+                )
+                y += 54
+            elif kind == "trend":
+                months = item[1]
+                peak = max(months) or 1
+                base = y + 90
+                for i, val in enumerate(months):
+                    x = PAD + i * 66
+                    h = int(70 * val / peak) if val else 0
+                    draw.rectangle(
+                        [x, base - h, x + 44, base], fill=(37, 99, 235) if val else (229, 231, 235)
+                    )
+                    _draw_text(draw, (x + 14, base + 6), f"{i + 1}月", font_small, (107, 114, 128))
+                y += 120
+            elif kind == "note":
+                _draw_text(draw, (PAD, y), item[1], font_small, (156, 163, 175))
+                y += line_h(font_small) + 12
+
+        draw.line([(PAD, total - PAD - 26), (W - PAD, total - PAD - 26)], fill=(229, 231, 235), width=2)
+        footer = "梗百科 v2.0.0 · 年度报告"
+        _draw_text(draw, (PAD, total - PAD - 20), footer, font_small, (156, 163, 175))
+
+        self._cards_dir.mkdir(parents=True, exist_ok=True)
+        tag = hashlib.sha1((scope or "global").encode("utf-8")).hexdigest()[:8]
+        path = self._cards_dir / f"annual_{tag}_{year}.png"
+        img.save(path)
+        try:
+            olds = [p for p in self._cards_dir.glob("annual_*.png") if p != path]
+            olds.sort(key=lambda p: p.name)
+            for p in olds[:-9]:
+                p.unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001
+            pass
+        if minutes > 0:
+            self._report_cache[(scope, year)] = (time.time(), path)
+        return path
 
     # ---------------- 2.0：community.db / 屏蔽梗 ----------------
 
@@ -4386,6 +4648,38 @@ class MemeWiki(Star):
             f"已把本群接梗风格改成「{self._STYLE_LABELS[target]}」。"
             + self._actor_suffix(event, scope)
         )
+
+    def _want_image(self) -> bool:
+        mode = str(self.config.get("reply_mode", "image") or "image").strip().lower()
+        return mode.startswith("image") or mode.startswith("图片")
+
+    @filter.command("梗年报")
+    async def annual_cmd(self, event: AstrMessageEvent):
+        scope = self._scope_of(event)
+        if not scope:
+            yield event.plain_result("年度报告要看群里的数据，请在群里发 /梗年报。")
+            return
+        raw = (event.message_str or "").strip()
+        match = re.search(r"梗年报\s*(\d{4})", raw)
+        year = int(match.group(1)) if match else time.localtime().tm_year
+        if year < 2000 or year > 2100:
+            yield event.plain_result("年份看起来不对，用 /梗年报 2025 这样写。")
+            return
+        data = await asyncio.to_thread(self._annual_data, scope, year)
+        if data["mentions"] <= 0 and not data["misses"]:
+            yield event.plain_result(
+                f"{year} 年群里还没捕捉到梗，多聊点带梗的，明年再来看看。"
+            )
+            return
+        self._metric("report.generated")
+        if self._want_image():
+            try:
+                path = await asyncio.to_thread(self._render_annual_report, scope, year)
+                yield event.image_result(path.resolve().as_posix())
+                return
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[memewiki] 年报图片渲染失败，回退文字: {exc}")
+        yield event.plain_result(self._annual_summary(scope, year))
 
     @staticmethod
     def _is_self(event) -> bool:
