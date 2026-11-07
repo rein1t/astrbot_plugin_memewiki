@@ -409,9 +409,9 @@ def _retry_after(value: str | None, default: float = 3.0) -> float:
 
 @register(
     "astrbot_plugin_memewiki",
-    "local",
+    "in1t",
     "遇到不懂的网络梗时查本地梗字典与 cnmeme.wiki",
-    "1.7.5",
+    "2.0.0",
 )
 class MemeWiki(Star):
     def __init__(self, context: Context, config: dict | None = None):
