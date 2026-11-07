@@ -39,7 +39,7 @@ def _load_main_probes():
         "_scope_of", "_ensure_v1_backup", "_cache_get", "_cache_put",
         "_community", "_load_blocked_cache", "_blocklist_on", "_blocked_terms",
         "_is_blocked", "_block_add", "_block_remove", "_blocked_rows",
-        "_truthy", "_group_settings", "_group_setting", "_setting", "_flat_config", "_cfg", "_set_setting",
+        "_truthy", "_group_settings", "_group_setting", "_setting", "_flat_config", "_cfg", "_set_setting", "_migrate_flat_config",
         "_set_group_setting", "_manage_only", "_may_manage", "_refuse_manage",
         "_actor_label", "_actor_suffix",
         "_ranking_on", "_candidate_on", "_note_group_seen", "_trie_terms_for",
@@ -63,7 +63,7 @@ def _load_main_probes():
         "CACHE_TTL", "CACHE_MAX",
         "_CJK_RUN", "_ASCII_RUN", "_CANDIDATE_STOP", "_CANDIDATE_REPEAT",
         "_CANDIDATE_PUNCT",
-        "_STYLE_LABELS", "_HELP_SECTIONS",
+        "_STYLE_LABELS", "_HELP_SECTIONS", "_LEGACY_CONFIG", "_LEGACY_MISSING",
     }
     helpers = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted_methods]
     module_classes = [

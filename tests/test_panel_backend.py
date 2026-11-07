@@ -3,6 +3,7 @@
 import sqlite3
 import tempfile
 import unittest
+import asyncio
 from pathlib import Path
 
 from test_main_regression import Probe
@@ -13,9 +14,25 @@ class CfgCompatTests(unittest.TestCase):
         self.p = Probe()
         self.p.config = {}
 
-    def test_flat_legacy_config_still_wins(self):
+    def test_grouped_value_wins_over_flat_legacy(self):
         self.p.config = {"reply_mode": "text", "basic": {"reply_mode": "image"}}
+        self.assertEqual(self.p._cfg("reply_mode"), "image")
+
+    def test_flat_legacy_value_is_fallback_when_group_missing(self):
+        self.p.config = {"reply_mode": "text"}
         self.assertEqual(self.p._cfg("reply_mode"), "text")
+
+    def test_migrate_flat_config_moves_nondefault_and_clears_old(self):
+        self.p.config = {
+            "auto_sync_enable": True,
+            "auto_sync_hour": 4,
+            "sync": {"auto_sync_enable": False, "auto_sync_hour": 9},
+        }
+        asyncio.run(self.p._migrate_flat_config())
+        self.assertTrue(self.p.config["sync"]["auto_sync_enable"])
+        self.assertFalse(self.p.config["auto_sync_enable"])
+        self.assertEqual(self.p.config["sync"]["auto_sync_hour"], 9)
+        self.assertEqual(self.p.config["auto_sync_hour"], 4)
 
     def test_grouped_config_is_flattened(self):
         self.p.config = {

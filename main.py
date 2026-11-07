@@ -112,6 +112,31 @@ _HELP_SECTIONS = (
 # scope 直接取 AstrBot 的 unified_msg_origin（如 aiocqhttp:GroupMessage:123456），
 # 私聊/无法识别时统一为空串 ""（代表全局）。外部传入的 scope 只接受这套字符，
 # 避免把它拼进 SQL/文件名时出现意外字符。
+# 1.7.5 的扁平配置键。2.0 的分组 schema 会让 AstrBot 在加载时按新 schema 重建配置，
+# 这些不可见的顶层键先保住旧值，initialize() 再把非默认值搬进对应分组并清空。
+_LEGACY_CONFIG = {
+    "reply_mode": ("basic", "image"),
+    "inject_guidance": ("basic", True),
+    "guidance_text": ("basic", ""),
+    "inject_budget_chars": ("basic", 1200),
+    "inject_deadline": ("basic", 6.0),
+    "reply_style": ("basic", "joke"),
+    "auto_sync_enable": ("sync", False),
+    "auto_sync_hour": ("sync", 4),
+    "sync_detail_limit": ("sync", 1000),
+    "search_mode": ("search", "auto"),
+    "search_max_chars": ("search", 10),
+    "search_timeout": ("search", 6.0),
+    "gate_mode": ("search", "llm"),
+    "gate_provider_id": ("search", ""),
+    "gate_timeout": ("search", 1.2),
+    "gate_cache_ttl": ("search", 600),
+    "archive_enable": ("archive", True),
+    "archive_ttl_days": ("archive", 90),
+    "archive_miss_ttl_days": ("archive", 3),
+}
+_LEGACY_MISSING = object()
+
 _SCOPE_RE = re.compile(r"^[A-Za-z0-9_:.\-]{0,128}$")
 
 
@@ -1259,6 +1284,10 @@ class MemeWiki(Star):
 
     async def initialize(self):
         try:
+            await self._migrate_flat_config()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 迁移旧配置失败，按默认处理: {exc}")
+        try:
             await asyncio.to_thread(self._load_blocked_cache)
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 载入屏蔽缓存失败，按空处理: {exc}")
@@ -1566,21 +1595,55 @@ class MemeWiki(Star):
         def walk(node: Any) -> None:
             if not isinstance(node, dict):
                 return
-            for key, value in node.items():
+            # 先铺开所有分组，再收当前层的标量键；这样分组值永远压过顶层旧键。
+            for value in node.values():
                 if isinstance(value, dict):
                     walk(value)
-                else:
-                    out[key] = value
+            for key, value in node.items():
+                if not isinstance(value, dict):
+                    out.setdefault(key, value)
 
         walk(cfg)
         return out
 
     def _cfg(self, key: str, default: Any = None) -> Any:
-        """读配置：优先顶层旧键，其次分组内新键。"""
+        """读配置：分组内新键优先，顶层旧键兜底（旧配置在迁移前也能用）。"""
         cfg = self.config if isinstance(self.config, dict) else {}
-        if key in cfg:
-            return cfg[key]
         return self._flat_config(cfg).get(key, default)
+
+    async def _migrate_flat_config(self) -> None:
+        """把 1.7.5 的扁平配置搬进 2.0 分组；只在值非默认且目标仍是默认时搬。"""
+        cfg = self.config
+        if not isinstance(cfg, dict):
+            return
+        moved: list[str] = []
+        for key, (group, default) in _LEGACY_CONFIG.items():
+            old = cfg.get(key, _LEGACY_MISSING)
+            if old is _LEGACY_MISSING:
+                continue
+            bucket = cfg.get(group)
+            if not isinstance(bucket, dict):
+                continue
+            if old != default and bucket.get(key, default) == default:
+                bucket[key] = old
+                moved.append(key)
+            # 旧键清回默认，避免下次重载又把旧值搬回来。
+            if old != default:
+                cfg[key] = default
+        if not moved:
+            return
+        try:
+            saver = getattr(cfg, "save_config_async", None)
+            if callable(saver):
+                await saver()
+            else:
+                saver = getattr(cfg, "save_config", None)
+                if callable(saver):
+                    await asyncio.to_thread(saver)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 保存迁移后的配置失败: {exc}")
+            return
+        logger.info(f"[memewiki] 已迁移旧扁平配置 {len(moved)} 项: {', '.join(moved)}")
 
     def _setting(self, scope: str, key: str, default: Any = None) -> Any:
         """群覆盖 → 全局状态文件根键 → 插件配置，三级取值。"""

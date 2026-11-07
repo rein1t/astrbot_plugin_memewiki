@@ -242,5 +242,90 @@
         "hint": "查过硬是没搜到结果的词，这么多天内不再重复联网（默认 3 天）。设 0 = 不记这种空结果，避免新梗被旧结论挡住。"
       }
     }
+  },
+  "reply_mode": {
+    "type": "string",
+    "default": "image",
+    "invisible": true
+  },
+  "auto_sync_enable": {
+    "type": "bool",
+    "default": false,
+    "invisible": true
+  },
+  "auto_sync_hour": {
+    "type": "int",
+    "default": 4,
+    "invisible": true
+  },
+  "sync_detail_limit": {
+    "type": "int",
+    "default": 1000,
+    "invisible": true
+  },
+  "inject_guidance": {
+    "type": "bool",
+    "default": true,
+    "invisible": true
+  },
+  "guidance_text": {
+    "type": "text",
+    "default": "",
+    "invisible": true
+  },
+  "search_mode": {
+    "type": "string",
+    "default": "auto",
+    "invisible": true
+  },
+  "search_max_chars": {
+    "type": "int",
+    "default": 10,
+    "invisible": true
+  },
+  "gate_mode": {
+    "type": "string",
+    "default": "llm",
+    "invisible": true
+  },
+  "gate_provider_id": {
+    "type": "string",
+    "default": "",
+    "invisible": true
+  },
+  "gate_timeout": {
+    "type": "float",
+    "default": 1.2,
+    "invisible": true
+  },
+  "gate_cache_ttl": {
+    "type": "int",
+    "default": 600,
+    "invisible": true
+  },
+  "search_timeout": {
+    "type": "float",
+    "default": 6.0,
+    "invisible": true
+  },
+  "archive_enable": {
+    "type": "bool",
+    "default": true,
+    "invisible": true
+  },
+  "archive_ttl_days": {
+    "type": "int",
+    "default": 90,
+    "invisible": true
+  },
+  "archive_miss_ttl_days": {
+    "type": "int",
+    "default": 3,
+    "invisible": true
+  },
+  "inject_deadline": {
+    "type": "float",
+    "default": 6.0,
+    "invisible": true
   }
 }
