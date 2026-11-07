@@ -4,7 +4,6 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>梗百科</title>
-<!-- 服务端会把这里的 src 替换成带 asset_token 的真实地址 -->
 <script src="/api/plugin/page/bridge-sdk.js"></script>
 <style>
   :root {
@@ -16,6 +15,7 @@
     --accent: #2563eb;
     --danger: #dc2626;
     --ok: #059669;
+    --warn: #d97706;
   }
   @media (prefers-color-scheme: dark) {
     :root {
@@ -27,199 +27,381 @@
       --accent: #60a5fa;
       --danger: #f87171;
       --ok: #34d399;
+      --warn: #fbbf24;
     }
   }
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    padding: 20px;
+    padding: 18px;
     background: var(--bg);
     color: var(--text);
-    font: 14px/1.6 -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+    font: 14px/1.55 -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
   }
-  .wrap { max-width: 880px; margin: 0 auto; }
+  .wrap { max-width: 1080px; margin: 0 auto; }
   h1 { font-size: 20px; margin: 0 0 4px; }
-  h2 { font-size: 15px; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
-  h2 .tag {
-    font-size: 11px;
-    font-weight: 400;
-    color: var(--muted);
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    padding: 1px 8px;
+  h2 { font-size: 16px; margin: 0 0 12px; }
+  h3 { font-size: 13px; margin: 18px 0 8px; color: var(--muted); font-weight: 600; }
+  .sub { color: var(--muted); font-size: 13px; margin-bottom: 14px; }
+  .topbar {
+    display: flex; gap: 12px; align-items: flex-end; justify-content: space-between;
+    flex-wrap: wrap; margin-bottom: 12px;
   }
-  .sub { color: var(--muted); font-size: 13px; margin-bottom: 18px; }
-  .panel {
-    background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 16px;
-    margin-bottom: 16px;
+  .scopeBox { display: flex; gap: 8px; align-items: center; }
+  .scopeBox label { font-size: 12px; color: var(--muted); }
+  select, input[type="text"], input[type="number"], textarea {
+    font: inherit; padding: 8px 10px; border: 1px solid var(--border);
+    border-radius: 8px; background: var(--panel); color: var(--text); outline: none;
   }
-  .row { display: flex; gap: 10px; flex-wrap: wrap; }
-  .row > .field { flex: 1 1 180px; }
-  input, textarea, button { font: inherit; }
-  input[type="text"], textarea {
-    width: 100%;
-    padding: 9px 11px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: transparent;
-    color: var(--text);
-    outline: none;
-  }
-  input[type="text"]:focus, textarea:focus { border-color: var(--accent); }
-  textarea { resize: vertical; min-height: 70px; }
-  .field { margin-bottom: 10px; }
-  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  select:focus, input:focus, textarea:focus { border-color: var(--accent); }
+  textarea { resize: vertical; min-height: 72px; width: 100%; }
   button {
-    padding: 8px 16px;
-    border-radius: 8px;
-    border: 1px solid var(--border);
-    background: var(--panel);
-    color: var(--text);
-    cursor: pointer;
+    font: inherit; padding: 7px 13px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--panel); color: var(--text); cursor: pointer;
   }
   button:hover { border-color: var(--accent); }
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
   button.primary:disabled { opacity: .55; cursor: default; }
-  button.del { padding: 4px 10px; font-size: 12px; color: var(--danger); border-color: var(--border); }
-  button.del.armed {
-    background: var(--danger);
-    border-color: var(--danger);
-    color: #fff;
-    font-weight: 600;
+  button.del { padding: 4px 9px; font-size: 12px; color: var(--danger); }
+  button.del.armed { background: var(--danger); border-color: var(--danger); color: #fff; font-weight: 600; }
+  button.mini { padding: 4px 9px; font-size: 12px; }
+  .tabs {
+    display: flex; gap: 4px; overflow-x: auto; padding-bottom: 8px; margin-bottom: 14px;
+    border-bottom: 1px solid var(--border); -webkit-overflow-scrolling: touch;
   }
-  table { width: 100%; border-collapse: collapse; }
-  th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
-  th { font-size: 12px; color: var(--muted); font-weight: 600; }
-  td.name { font-weight: 600; white-space: nowrap; }
-  td.meta { color: var(--muted); font-size: 12px; white-space: nowrap; }
-  .status { margin-top: 10px; font-size: 13px; min-height: 18px; }
+  .tabs button {
+    border: 0; border-radius: 8px 8px 0 0; background: transparent;
+    padding: 8px 12px; white-space: nowrap; color: var(--muted);
+  }
+  .tabs button.active { background: var(--panel); color: var(--text); font-weight: 600; box-shadow: 0 -2px 0 var(--accent) inset; }
+  .view { display: none; }
+  .view.active { display: block; }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin-bottom: 14px; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; }
+  .field { flex: 1 1 200px; margin-bottom: 8px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
+  .card .k { color: var(--muted); font-size: 12px; }
+  .card .v { font-size: 22px; font-weight: 700; margin-top: 3px; }
+  .card .h { color: var(--muted); font-size: 11px; margin-top: 2px; }
+  .status { margin-top: 8px; font-size: 13px; min-height: 18px; }
   .status.ok { color: var(--ok); }
   .status.err { color: var(--danger); }
-  .empty { color: var(--muted); text-align: center; padding: 24px 0; }
+  .status.warn { color: var(--warn); }
   .hint { color: var(--muted); font-size: 12px; margin-top: 6px; }
-  .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
-  .chip {
-    font-size: 12px;
-    padding: 3px 9px;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    background: transparent;
-    color: var(--text);
-    cursor: pointer;
+  .empty { color: var(--muted); text-align: center; padding: 20px 0; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 8px 7px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { font-size: 12px; color: var(--muted); font-weight: 600; white-space: nowrap; }
+  td.name { font-weight: 600; }
+  td.meta { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .tableWrap { overflow-x: auto; }
+  .badge { display: inline-block; font-size: 11px; border-radius: 999px; padding: 1px 7px; border: 1px solid var(--border); color: var(--muted); }
+  .badge.ok { color: var(--ok); border-color: var(--ok); }
+  .badge.miss { color: var(--danger); border-color: var(--danger); }
+  .badge.admin { color: var(--warn); border-color: var(--warn); }
+  .bar { height: 4px; background: var(--border); border-radius: 999px; overflow: hidden; min-width: 80px; }
+  .bar > i { display: block; height: 100%; background: var(--accent); }
+  .trend { display: flex; align-items: flex-end; gap: 5px; height: 120px; padding-top: 8px; }
+  .trend .col { flex: 1; min-width: 8px; display: flex; flex-direction: column; justify-content: flex-end; height: 100%; }
+  .trend .col i { display: block; background: var(--accent); border-radius: 3px 3px 0 0; min-height: 2px; }
+  .trend .col span { font-size: 9px; color: var(--muted); text-align: center; margin-top: 3px; white-space: nowrap; }
+  .log { background: rgba(127,127,127,.10); border-radius: 8px; padding: 10px; white-space: pre-wrap; font: 12px/1.5 ui-monospace, Consolas, monospace; max-height: 240px; overflow: auto; }
+  .pager { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+  .pager span { color: var(--muted); font-size: 12px; }
+  .switch { display: flex; align-items: center; gap: 8px; margin: 10px 0; }
+  .switch input { width: 16px; height: 16px; }
+  .reportImg { max-width: 100%; border: 1px solid var(--border); border-radius: 8px; margin-top: 10px; }
+  .flash { position: fixed; right: 16px; bottom: 16px; background: var(--panel); border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: 8px; padding: 10px 14px; box-shadow: 0 8px 24px rgba(0,0,0,.16); display: none; max-width: 360px; z-index: 20; }
+  .flash.show { display: block; }
+  .flash.err { border-left-color: var(--danger); }
+  .flash.ok { border-left-color: var(--ok); }
+  @media (max-width: 620px) {
+    body { padding: 12px; }
+    th, td { padding: 7px 5px; }
+    .card .v { font-size: 19px; }
   }
-  .chip:hover { border-color: var(--accent); color: var(--accent); }
-  .arrow { color: var(--muted); }
-  code { background: rgba(127,127,127,.14); padding: 1px 5px; border-radius: 4px; font-size: 12px; }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>梗百科</h1>
-  <div class="sub">这里管两份表：<strong>别名</strong>告诉机器人「这个词其实是哪个词条」，<strong>黑话</strong>告诉它「这个词在群里是什么意思」。两份表独立于 wiki 词库，改完立即生效。</div>
+  <div class="topbar">
+    <div>
+      <h1>梗百科</h1>
+      <div class="sub">群隔离词条、梗榜、候选、屏蔽、检索档案与常用设置，都在这里。</div>
+    </div>
+    <div class="scopeBox">
+      <label for="scope">作用域</label>
+      <select id="scope"></select>
+    </div>
+  </div>
 
-  <!-- ============ 别名 ============ -->
-  <div class="panel">
-    <h2>别名 <span class="tag">叫法 → 词条</span></h2>
-    <div class="row">
-      <div class="field">
-        <label for="alias">群里的叫法（2–16 字）</label>
-        <input id="alias" type="text" placeholder="例：mj / 飞八分钱 / 康神" maxlength="16" />
+  <div class="tabs" id="tabs">
+    <button data-tab="dashboard" class="active">仪表盘</button>
+    <button data-tab="terms">黑话</button>
+    <button data-tab="aliases">别名</button>
+    <button data-tab="candidates">候选</button>
+    <button data-tab="blocked">屏蔽</button>
+    <button data-tab="ranking">梗榜</button>
+    <button data-tab="archive">档案</button>
+    <button data-tab="sync">同步</button>
+    <button data-tab="settings">设置</button>
+  </div>
+
+  <!-- 仪表盘 -->
+  <div class="view active" id="view-dashboard">
+    <div id="dashWarn" class="hint"></div>
+    <div class="cards" id="dashCards">
+      <div class="card"><div class="k">词库条目</div><div class="v" id="dbCount">–</div><div class="h" id="dbHint">读取中</div></div>
+      <div class="card"><div class="k">检索档案</div><div class="v" id="arcTotal">–</div><div class="h" id="arcHint">ok / miss</div></div>
+      <div class="card"><div class="k">今日预查</div><div class="v" id="todayPrefetch">–</div><div class="h" id="todayBreak">本地 / 联网</div></div>
+      <div class="card"><div class="k">今日未收录</div><div class="v" id="todayMiss">–</div><div class="h">闸门拦截 <span id="todayGate">0</span></div></div>
+      <div class="card"><div class="k">今日注入字数</div><div class="v" id="todayChars">–</div><div class="h">按注入块累计</div></div>
+      <div class="card"><div class="k">待审候选</div><div class="v" id="dashCandidates">–</div><div class="h">需管理员采纳</div></div>
+    </div>
+    <div class="panel" style="margin-top:14px;">
+      <h2>近 14 天预查趋势</h2>
+      <div class="trend" id="trend"></div>
+      <div class="hint">蓝柱 = 预查次数（含本地命中与联网），悬停看每天明细。</div>
+    </div>
+    <div class="row" style="gap:14px;">
+      <div class="panel" style="flex:1 1 460px;">
+        <h2>本群梗榜 <span class="badge" id="dashRankPeriod">近 7 天</span></h2>
+        <div id="dashRank"></div>
       </div>
-      <div class="field">
-        <label for="target">指向的词库标题（必须是已有词条）</label>
-        <input id="target" type="text" placeholder="例：MJ / 飞八分钱" maxlength="80" list="titleHints" autocomplete="off" />
+      <div class="panel" style="flex:1 1 300px;">
+        <h2>同步状态</h2>
+        <div id="dashSync" class="hint">读取中…</div>
+        <div class="hint">词库更新会自动热加载，不需要重启。</div>
       </div>
     </div>
-    <datalist id="titleHints"></datalist>
-    <div class="chips" id="titlePick"></div>
-    <div class="row" style="margin-top: 10px;">
-      <button class="primary" id="aliasSave">保存别名</button>
-      <button id="aliasReset">清空</button>
-    </div>
-    <div class="status" id="aliasStatus"></div>
-    <div class="hint">只在「叫法」和词库标题不完全一样时才有用。输入指向的标题时，下面会边打边列出库里相近的条目，点一下就能填。<br>QQ 里也能设：<code>/别名 叫法 标题</code>；查看 <code>/别名 列表</code>；删除 <code>/别名 删除 叫法</code>（管理员）。</div>
   </div>
 
-  <div class="panel">
-    <div class="row" style="justify-content: space-between; align-items: center; margin-bottom: 8px;">
-      <strong>已有别名 <span id="aliasCount">0</span> 条</strong>
-      <button id="aliasReload">刷新</button>
+  <!-- 黑话 -->
+  <div class="view" id="view-terms">
+    <div class="panel">
+      <h2>新增 / 更新黑话</h2>
+      <div class="row">
+        <div class="field"><label for="termName">名称（2–16 字）</label><input id="termName" type="text" maxlength="16" placeholder="例：狗东" /></div>
+        <div class="field" style="flex:2 1 320px;"><label for="termMeaning">含义（1–300 字）</label><input id="termMeaning" type="text" maxlength="300" placeholder="例：京东，群友调侃用" /></div>
+        <div class="field" style="flex:0 0 auto;"><button class="primary" id="termSave">保存</button></div>
+      </div>
+      <div class="status" id="termStatus"></div>
+      <div class="hint" id="termScopeHint"></div>
     </div>
-    <table>
-      <thead>
-        <tr><th style="width:200px">叫法</th><th>指向的标题</th><th style="width:76px"></th></tr>
-      </thead>
-      <tbody id="aliasBody">
-        <tr><td colspan="3" class="empty">加载中…</td></tr>
-      </tbody>
-    </table>
+    <div class="panel">
+      <div class="row" style="justify-content:space-between;">
+        <h2 style="margin:0;">已有黑话 <span class="badge" id="termCount">0</span></h2>
+        <button id="termReload">刷新</button>
+      </div>
+      <div class="tableWrap">
+        <table><thead><tr><th style="width:150px">名称</th><th>含义</th><th style="width:180px">记录人</th><th style="width:70px"></th></tr></thead>
+        <tbody id="termBody"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody></table>
+      </div>
+    </div>
   </div>
 
-  <!-- ============ 黑话 ============ -->
-  <div class="panel">
-    <h2>黑话 <span class="tag">词 → 含义</span></h2>
-    <div class="field">
-      <label for="name">黑话名称（2–16 字）</label>
-      <input id="name" type="text" placeholder="例：狗东" maxlength="16" />
+  <!-- 别名 -->
+  <div class="view" id="view-aliases">
+    <div class="panel">
+      <h2>新增 / 更新别名</h2>
+      <div class="row">
+        <div class="field"><label for="aliasName">叫法（2–16 字）</label><input id="aliasName" type="text" maxlength="16" placeholder="例：mj" /></div>
+        <div class="field" style="flex:2 1 320px;"><label for="aliasTarget">指向的词库标题</label><input id="aliasTarget" type="text" maxlength="80" placeholder="例：MJ" list="titleHints" autocomplete="off" /><datalist id="titleHints"></datalist></div>
+        <div class="field" style="flex:0 0 auto;"><button class="primary" id="aliasSave">保存</button></div>
+      </div>
+      <div class="status" id="aliasStatus"></div>
+      <div class="hint" id="aliasScopeHint"></div>
     </div>
-    <div class="field">
-      <label for="meaning">含义（1–300 字）</label>
-      <textarea id="meaning" placeholder="例：京东，群友调侃用" maxlength="300"></textarea>
+    <div class="panel">
+      <div class="row" style="justify-content:space-between;">
+        <h2 style="margin:0;">已有别名 <span class="badge" id="aliasCount">0</span></h2>
+        <button id="aliasReload">刷新</button>
+      </div>
+      <div class="tableWrap">
+        <table><thead><tr><th style="width:200px">叫法</th><th>指向的标题</th><th style="width:70px"></th></tr></thead>
+        <tbody id="aliasBody"><tr><td colspan="3" class="empty">加载中…</td></tr></tbody></table>
+      </div>
     </div>
-    <div class="row">
-      <button class="primary" id="save">保存黑话</button>
-      <button id="reset">清空</button>
-    </div>
-    <div class="status" id="status"></div>
-    <div class="hint">黑话会作为「群内黑话」注入上下文，回答的是「这个词什么意思」；别名只是换个叫法去查词条。</div>
   </div>
 
-  <div class="panel">
-    <div class="row" style="justify-content: space-between; align-items: center; margin-bottom: 8px;">
-      <strong>已有黑话 <span id="count">0</span> 条</strong>
-      <button id="reload">刷新</button>
+  <!-- 候选 -->
+  <div class="view" id="view-candidates">
+    <div class="panel">
+      <h2>自动挖出的候选 <span class="badge" id="candCount">0</span></h2>
+      <div class="hint" id="candHint">候选只在群里统计；默认关闭，需要先在配置里开启「黑话自动候选」。</div>
+      <div class="tableWrap">
+        <table><thead><tr><th style="width:120px">词</th><th style="width:90px">次数</th><th style="width:90px">天数</th><th>含义</th><th style="width:150px"></th></tr></thead>
+        <tbody id="candBody"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody></table>
+      </div>
+      <div class="status" id="candStatus"></div>
     </div>
-    <table>
-      <thead>
-        <tr><th style="width:130px">名称</th><th>含义</th><th style="width:150px">记录人</th><th style="width:76px"></th></tr>
-      </thead>
-      <tbody id="tbody">
-        <tr><td colspan="4" class="empty">加载中…</td></tr>
-      </tbody>
-    </table>
-    <div class="hint">QQ 里也能加：<code>/黑话 名称 含义</code>；删除指令 <code>/黑话 删除 名称</code>（管理员）。</div>
+  </div>
+
+  <!-- 屏蔽 -->
+  <div class="view" id="view-blocked">
+    <div class="panel">
+      <h2>屏蔽一个词</h2>
+      <div class="row">
+        <div class="field"><label for="blockTerm">词（1–40 字）</label><input id="blockTerm" type="text" maxlength="40" placeholder="例：股票代码" /></div>
+        <div class="field" style="flex:0 0 auto;"><button class="primary" id="blockAdd">屏蔽</button></div>
+      </div>
+      <div class="status" id="blockStatus"></div>
+      <div class="hint">屏蔽 = 当作词库没收录：不注入、不查询、不联想、不计数、不挖候选、不进年报。</div>
+    </div>
+    <div class="panel">
+      <div class="row" style="justify-content:space-between;">
+        <h2 style="margin:0;">已屏蔽 <span class="badge" id="blockCount">0</span></h2>
+        <button id="blockReload">刷新</button>
+      </div>
+      <div class="tableWrap">
+        <table><thead><tr><th style="width:180px">词</th><th style="width:100px">范围</th><th style="width:180px">时间</th><th style="width:70px"></th></tr></thead>
+        <tbody id="blockBody"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody></table>
+      </div>
+    </div>
+  </div>
+
+  <!-- 梗榜 -->
+  <div class="view" id="view-ranking">
+    <div class="panel">
+      <div class="row" style="justify-content:space-between;">
+        <h2 style="margin:0;">群梗榜</h2>
+        <div class="row" style="gap:6px;">
+          <button class="mini" data-period="week">近 7 天</button>
+          <button class="mini" data-period="month">近 30 天</button>
+          <button class="mini" data-period="all">全部</button>
+        </div>
+      </div>
+      <div class="hint" id="rankHint"></div>
+      <div class="tableWrap" style="margin-top:10px;">
+        <table><thead><tr><th style="width:52px">#</th><th style="width:190px">词</th><th>次数</th><th style="width:100px">标记</th></tr></thead>
+        <tbody id="rankBody"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody></table>
+      </div>
+      <div class="status" id="rankStatus"></div>
+    </div>
+  </div>
+
+  <!-- 档案 -->
+  <div class="view" id="view-archive">
+    <div class="panel">
+      <h2>检索档案</h2>
+      <div class="row">
+        <div class="field" style="flex:2 1 340px;"><label for="arcQ">搜索词或内容</label><input id="arcQ" type="text" placeholder="留空看全部" /></div>
+        <div class="field" style="flex:0 0 auto;"><button class="primary" id="arcSearch">搜索</button></div>
+        <div class="field" style="flex:0 0 auto;"><button id="arcReset">清空搜索</button></div>
+      </div>
+      <div class="hint">档案是联网搜到后留下的内容，可人工修正；改完立即生效，不需要重启。删除只在面板里删这一条。</div>
+      <div class="status" id="arcStatus"></div>
+    </div>
+    <div class="panel">
+      <div class="tableWrap">
+        <table><thead><tr><th style="width:160px">词</th><th style="width:80px">状态</th><th style="width:110px">来源</th><th style="width:110px">命中/想问</th><th style="width:150px">更新时间</th><th>内容</th><th style="width:120px"></th></tr></thead>
+        <tbody id="arcBody"><tr><td colspan="7" class="empty">加载中…</td></tr></tbody></table>
+      </div>
+      <div class="pager">
+        <button id="arcPrev" class="mini">上一页</button>
+        <span id="arcPageInfo">–</span>
+        <button id="arcNext" class="mini">下一页</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 同步 -->
+  <div class="view" id="view-sync">
+    <div class="panel">
+      <h2>词库同步</h2>
+      <div id="syncInfo" class="hint">读取中…</div>
+      <div class="row" style="margin-top:10px;">
+        <button class="primary" id="syncRun">立即更新（增量）</button>
+        <button id="syncFull">全量更新</button>
+        <button id="syncRefresh">刷新状态</button>
+      </div>
+      <div class="status" id="syncStatus"></div>
+      <h3>本次日志</h3>
+      <div class="log" id="syncLog">（无）</div>
+      <div class="hint">同步在后台跑，面板会轮询状态；900 秒超时会杀掉子进程并保留旧库，失败不影响机器人正常回复。</div>
+    </div>
+  </div>
+
+  <!-- 设置 -->
+  <div class="view" id="view-settings">
+    <div class="panel">
+      <h2>本群设置</h2>
+      <div class="row">
+        <div class="field" style="flex:0 0 220px;"><label for="styleSel">接梗风格</label><select id="styleSel"><option value="joke">接梗优先</option><option value="meme">玩梗优先</option><option value="plain">不懂梗</option></select></div>
+      </div>
+      <div class="switch"><input type="checkbox" id="setRanking" /><label for="setRanking" style="margin:0;">开启群梗榜统计</label></div>
+      <div class="switch"><input type="checkbox" id="setCandidate" /><label for="setCandidate" style="margin:0;">开启黑话自动候选</label></div>
+      <div class="switch"><input type="checkbox" id="setManage" /><label for="setManage" style="margin:0;">管理类指令仅管理员可用</label></div>
+      <div class="status" id="setStatus"></div>
+      <div class="hint" id="setScopeHint"></div>
+      <div class="hint">这里改的是本群覆盖；全局默认值在 AstrBot 的插件配置页。改权限本身始终仅管理员。</div>
+    </div>
+    <div class="panel">
+      <h2>年度梗报告</h2>
+      <div class="row">
+        <div class="field" style="flex:0 0 160px;"><label for="reportYear">年份</label><input id="reportYear" type="number" min="2000" max="2100" step="1" /></div>
+        <div class="field" style="flex:0 0 auto;"><button class="primary" id="reportRun">生成</button></div>
+        <div class="field" style="flex:0 0 auto;"><a id="reportDownload" download style="display:none;"><button>下载 PNG</button></a></div>
+      </div>
+      <div class="status" id="reportStatus"></div>
+      <img id="reportImg" class="reportImg" alt="" style="display:none;" />
+    </div>
   </div>
 </div>
+<div class="flash" id="flash"></div>
 
 <script>
 (function () {
   var bridge = null;
-  var tbody = document.getElementById("tbody");
-  var statusEl = document.getElementById("status");
-  var countEl = document.getElementById("count");
-  var nameEl = document.getElementById("name");
-  var meaningEl = document.getElementById("meaning");
+  var scope = localStorage.getItem("memewiki_scope") || "";
+  try {
+    var qScope = new URLSearchParams(location.search).get("scope");
+    if (qScope !== null) scope = qScope;
+  } catch (e) { /* 老浏览器忽略 */ }
+  var activeTab = "dashboard";
+  var archivePage = 1;
+  var archiveQuery = "";
+  var archivePages = 1;
+  var rankPeriod = "week";
+  var syncTimer = null;
+  var dashTimer = null;
+  var flashTimer = null;
 
-  var aliasEl = document.getElementById("alias");
-  var targetEl = document.getElementById("target");
-  var aliasBody = document.getElementById("aliasBody");
-  var aliasStatusEl = document.getElementById("aliasStatus");
-  var aliasCountEl = document.getElementById("aliasCount");
-  var titlePick = document.getElementById("titlePick");
-  var titleHints = document.getElementById("titleHints");
-
+  function $(id) { return document.getElementById(id); }
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+  function fmtTime(ts) {
+    if (!ts) return "–";
+    var d = new Date(Number(ts) * 1000);
+    if (isNaN(d.getTime())) return "–";
+    return d.toLocaleString();
+  }
+  function fmtSize(n) {
+    n = Number(n || 0);
+    if (n > 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + " MB";
+    if (n > 1024) return (n / 1024).toFixed(1) + " KB";
+    return n + " B";
+  }
   function setStatus(el, text, kind) {
+    if (!el) return;
     el.textContent = text || "";
     el.className = "status" + (kind ? " " + kind : "");
   }
-
+  function flash(text, kind) {
+    var el = $("flash");
+    el.textContent = text;
+    el.className = "flash show " + (kind || "");
+    if (flashTimer) clearTimeout(flashTimer);
+    flashTimer = setTimeout(function () { el.className = "flash"; }, 3200);
+  }
   function getBridge() {
     return window.AstrBotPluginPage || window.AstrBotPluginView || null;
   }
-
   function waitBridge(timeoutMs) {
     return new Promise(function (resolve) {
       var started = Date.now();
@@ -231,28 +413,35 @@
       })();
     });
   }
-
   function api(method, path, body) {
     if (!bridge) throw new Error("bridge 不可用（请在 AstrBot WebUI 的插件页里打开）");
     return method === "GET" ? bridge.apiGet(path) : bridge.apiPost(path, body);
   }
-
   function unwrap(res) {
     return res && res.data !== undefined ? res.data : res;
   }
-
-  function esc(s) {
-    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
-      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
-    });
+  function withScope(path) {
+    var sep = path.indexOf("?") >= 0 ? "&" : "?";
+    return path + sep + "scope=" + encodeURIComponent(scope);
+  }
+  function isGroup() { return !!scope; }
+  function scopeLabel() {
+    var opt = $("scope").selectedOptions && $("scope").selectedOptions[0];
+    return opt ? opt.textContent : (scope || "全局");
+  }
+  function updateScopeHints() {
+    var groupHint = isGroup() ? "" : "当前是全局作用域：写入的是所有群共用的词条/别名。";
+    if ($("termScopeHint")) $("termScopeHint").textContent = groupHint;
+    if ($("aliasScopeHint")) $("aliasScopeHint").textContent = groupHint;
+    if ($("setScopeHint")) $("setScopeHint").textContent = isGroup() ? "当前群：" + scopeLabel() : "当前是全局默认；选一个群可单独覆盖。";
+    if ($("candHint")) $("candHint").textContent = isGroup()
+      ? "候选只在群里统计；默认关闭，需要先在配置里开启「黑话自动候选」。"
+      : "候选按群统计，请先在顶部选一个群。";
+    if ($("rankHint")) $("rankHint").textContent = isGroup() ? "" : "梗榜按群统计，请先在顶部选一个群。";
   }
 
-  /* 页面跑在沙箱 iframe 里（sandbox 只有 allow-scripts/allow-forms/allow-downloads，
-     没有 allow-modals），confirm()/alert() 会被浏览器静默忽略并直接返回 false。
-     所以删除改成「点两次」的二次确认，不依赖任何弹窗。 */
   var armedTimers = new WeakMap();
-
-  function disarmDelete(btn) {
+  function disarm(btn) {
     var t = armedTimers.get(btn);
     if (t) clearTimeout(t);
     armedTimers.delete(btn);
@@ -260,13 +449,10 @@
     btn.classList.remove("armed");
     if (btn.dataset.label) btn.textContent = btn.dataset.label;
   }
-
-  /* 返回 true 表示这次点击已经确认并执行了，false 表示刚刚进入「待确认」。 */
   function confirmInline(btn, onYes) {
     if (btn.dataset.armed === "1") {
-      // 350ms 内的第二次点击多半是手抖双击，不当作确认
       if (Date.now() - Number(btn.dataset.armedAt || 0) < 350) return false;
-      disarmDelete(btn);
+      disarm(btn);
       onYes();
       return true;
     }
@@ -275,218 +461,587 @@
     btn.dataset.armedAt = String(Date.now());
     btn.textContent = "确认删除";
     btn.classList.add("armed");
-    armedTimers.set(btn, setTimeout(function () { disarmDelete(btn); }, 4000));
+    armedTimers.set(btn, setTimeout(function () { disarm(btn); }, 4000));
     return false;
+  }
+
+  /* ---------------- scope / tabs ---------------- */
+
+  async function loadScopes() {
+    var payload = unwrap(await api("GET", "scopes"));
+    var items = (payload && payload.items) || [];
+    if (!items.length) items = [{ scope: "", label: "全局" }];
+    var sel = $("scope");
+    sel.innerHTML = items.map(function (it) {
+      var label = it.label || it.scope || "全局";
+      return '<option value="' + esc(it.scope) + '">' + esc(label) + '</option>';
+    }).join("");
+    var found = items.some(function (it) { return it.scope === scope; });
+    if (!found) scope = "";
+    sel.value = scope;
+    updateScopeHints();
+  }
+
+  function activate(tab) {
+    activeTab = tab;
+    Array.prototype.forEach.call(document.querySelectorAll("#tabs button"), function (b) {
+      b.classList.toggle("active", b.dataset.tab === tab);
+    });
+    Array.prototype.forEach.call(document.querySelectorAll(".view"), function (v) {
+      v.classList.toggle("active", v.id === "view-" + tab);
+    });
+    loadTab(tab);
+  }
+
+  function loadTab(tab) {
+    if (!bridge) return;
+    if (tab === "dashboard") loadDashboard();
+    else if (tab === "terms") loadTerms();
+    else if (tab === "aliases") loadAliases();
+    else if (tab === "candidates") loadCandidates();
+    else if (tab === "blocked") loadBlocked();
+    else if (tab === "ranking") loadRanking();
+    else if (tab === "archive") loadArchive();
+    else if (tab === "sync") loadSync();
+    else if (tab === "settings") loadSettings();
+  }
+
+  /* ---------------- 仪表盘 ---------------- */
+
+  async function loadDashboard() {
+    try {
+      var payload = unwrap(await api("GET", withScope("stats?days=14")));
+      var db = payload.db || {};
+      $("dbCount").textContent = db.count == null ? "–" : db.count;
+      $("dbHint").textContent = (db.bundled ? "随包词库" : "运行词库") + " · " + fmtSize(db.size);
+      var arc = payload.archive || {};
+      $("arcTotal").textContent = arc.total || 0;
+      $("arcHint").textContent = (arc.ok || 0) + " ok / " + (arc.miss || 0) + " miss · " + fmtSize(arc.size);
+      var today = payload.today || {};
+      $("todayPrefetch").textContent = today.prefetch || 0;
+      $("todayBreak").textContent = (today.local || 0) + " 本地 / " + (today.online || 0) + " 联网";
+      $("todayMiss").textContent = today.miss || 0;
+      $("todayGate").textContent = today.gate_blocked || 0;
+      $("todayChars").textContent = today.inject_chars || 0;
+      $("dashCandidates").textContent = payload.candidates == null ? "–" : payload.candidates;
+      $("dashWarn").textContent = isGroup() ? "" : "当前是全局视图；榜单与候选需要选具体群。";
+      var trend = payload.trend || [];
+      var max = 1;
+      trend.forEach(function (t) { max = Math.max(max, t.prefetch || 0); });
+      $("trend").innerHTML = trend.map(function (t) {
+        var h = Math.max(2, Math.round((t.prefetch || 0) / max * 100));
+        var title = t.day + "：预查 " + (t.prefetch || 0) + "，本地 " + (t.local || 0) + "，联网 " + (t.online || 0);
+        return '<div class="col" title="' + esc(title) + '"><i style="height:' + h + '%"></i><span>' + esc(String(t.day).slice(5)) + "</span></div>";
+      }).join("");
+      var rows = payload.ranking || [];
+      $("dashRank").innerHTML = rows.length ? rows.slice(0, 5).map(function (r, i) {
+        return '<div style="display:flex;gap:8px;align-items:center;padding:5px 0;">' +
+          '<span style="width:22px;color:var(--muted);">' + (i + 1) + '</span>' +
+          '<span style="width:110px;font-weight:600;">' + esc(r.term) + '</span>' +
+          '<div class="bar" style="flex:1;"><i style="width:' + Math.min(100, Math.round((r.hits || 0) / Math.max(1, rows[0].hits || 1) * 100)) + '%"></i></div>' +
+          '<span style="width:52px;text-align:right;">' + (r.hits || 0) + " 次</span></div>";
+      }).join("") : '<div class="empty">这几天还没捕捉到梗，多聊点带梗的。</div>';
+      var sync = payload.sync || {};
+      $("dashSync").innerHTML = sync.running
+        ? "正在更新词库…"
+        : "上次更新：" + fmtTime(sync.last_sync_at) + "（rc " + (sync.last_sync_rc == null ? "–" : sync.last_sync_rc) + "）";
+    } catch (e) {
+      flash("仪表盘加载失败：" + (e.message || e), "err");
+    }
   }
 
   /* ---------------- 黑话 ---------------- */
 
-  function renderTerms(items) {
-    countEl.textContent = items.length;
-    if (!items.length) {
-      tbody.innerHTML = '<tr><td colspan="4" class="empty">还没有黑话，上面加一条吧</td></tr>';
-      return;
-    }
-    tbody.innerHTML = items.map(function (it) {
-      var who = it.author ? (it.author + (it.author_name ? " / " + it.author_name : "")) : (it.author_name || "-");
-      return '<tr>' +
-        '<td class="name">' + esc(it.name) + '</td>' +
-        '<td>' + esc(it.meaning) + '</td>' +
-        '<td class="meta" title="' + esc(it.ts) + '">' + esc(who) + '</td>' +
-        '<td><button class="del" type="button" data-name="' + esc(it.name) + '">删除</button></td>' +
-      '</tr>';
-    }).join("");
-  }
-
   async function loadTerms() {
     try {
-      tbody.innerHTML = '<tr><td colspan="4" class="empty">加载中…</td></tr>';
-      var payload = unwrap(await api("GET", "terms"));
-      renderTerms((payload && payload.items) || []);
+      $("termBody").innerHTML = '<tr><td colspan="4" class="empty">加载中…</td></tr>';
+      var payload = unwrap(await api("GET", withScope("terms")));
+      var items = (payload && payload.items) || [];
+      $("termCount").textContent = items.length;
+      $("termBody").innerHTML = items.length ? items.map(function (it) {
+        var who = it.author ? (it.author + (it.author_name ? " / " + it.author_name : "")) : (it.author_name || "–");
+        return '<tr><td class="name">' + esc(it.name) + '</td><td>' + esc(it.meaning) + '</td>' +
+          '<td class="meta">' + esc(who) + '</td><td><button class="del" data-name="' + esc(it.name) + '">删除</button></td></tr>';
+      }).join("") : '<tr><td colspan="4" class="empty">还没有黑话</td></tr>';
     } catch (e) {
-      tbody.innerHTML = '<tr><td colspan="4" class="empty">加载失败：' + esc(e.message || e) + '</td></tr>';
+      $("termBody").innerHTML = '<tr><td colspan="4" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
     }
   }
 
-  document.getElementById("save").addEventListener("click", async function () {
-    var name = nameEl.value.trim();
-    var meaning = meaningEl.value.trim();
-    if (name.length < 2) return setStatus(statusEl, "名称至少 2 个字", "err");
-    if (!meaning) return setStatus(statusEl, "含义不能为空", "err");
+  $("termSave").addEventListener("click", async function () {
+    var name = $("termName").value.trim();
+    var meaning = $("termMeaning").value.trim();
+    if (name.length < 2) return setStatus($("termStatus"), "名称至少 2 个字", "err");
+    if (!meaning) return setStatus($("termStatus"), "含义不能为空", "err");
     this.disabled = true;
-    setStatus(statusEl, "保存中…");
+    setStatus($("termStatus"), "保存中…");
     try {
-      var payload = unwrap(await api("POST", "terms/save", { name: name, meaning: meaning }));
+      var payload = unwrap(await api("POST", "terms/save", { scope: scope, name: name, meaning: meaning }));
       if (payload && payload.status === "error") throw new Error(payload.message || "保存失败");
-      setStatus(statusEl, "已保存「" + name + "」", "ok");
-      nameEl.value = "";
-      meaningEl.value = "";
+      setStatus($("termStatus"), "已保存「" + name + "」", "ok");
+      $("termName").value = "";
+      $("termMeaning").value = "";
       await loadTerms();
+      flash("黑话已保存", "ok");
     } catch (e) {
-      setStatus(statusEl, "保存失败：" + (e.message || e), "err");
-    } finally {
-      this.disabled = false;
-    }
+      setStatus($("termStatus"), "保存失败：" + (e.message || e), "err");
+    } finally { this.disabled = false; }
   });
-
-  document.getElementById("reset").addEventListener("click", function () {
-    nameEl.value = "";
-    meaningEl.value = "";
-    setStatus(statusEl, "");
-  });
-
-  document.getElementById("reload").addEventListener("click", loadTerms);
-
-  tbody.addEventListener("click", function (ev) {
+  $("termReload").addEventListener("click", loadTerms);
+  $("termBody").addEventListener("click", function (ev) {
     var btn = ev.target.closest("button.del");
     if (!btn) return;
     var name = btn.getAttribute("data-name");
-    var confirmed = confirmInline(btn, async function () {
-      btn.disabled = true;
-      setStatus(statusEl, "删除中…");
+    var ok = confirmInline(btn, async function () {
       try {
-        await api("POST", "terms/delete", { name: name });
-        setStatus(statusEl, "已删除「" + name + "」", "ok");
+        await api("POST", "terms/delete", { scope: scope, name: name });
+        setStatus($("termStatus"), "已删除「" + name + "」", "ok");
         await loadTerms();
       } catch (e) {
-        setStatus(statusEl, "删除失败：" + (e.message || e), "err");
+        setStatus($("termStatus"), "删除失败：" + (e.message || e), "err");
         btn.disabled = false;
       }
     });
-    if (!confirmed) setStatus(statusEl, "再点一次「确认删除」就删掉「" + name + "」（4 秒内有效）");
+    if (!ok) setStatus($("termStatus"), "再点一次确认删除「" + name + "」");
   });
 
   /* ---------------- 别名 ---------------- */
 
-  function renderAliases(items) {
-    aliasCountEl.textContent = items.length;
-    if (!items.length) {
-      aliasBody.innerHTML = '<tr><td colspan="3" class="empty">还没有别名，上面加一条吧</td></tr>';
-      return;
-    }
-    aliasBody.innerHTML = items.map(function (it) {
-      return '<tr>' +
-        '<td class="name">' + esc(it.alias) + '</td>' +
-        '<td><span class="arrow">→</span> ' + esc(it.target) + '</td>' +
-        '<td><button class="del" type="button" data-alias="' + esc(it.alias) + '">删除</button></td>' +
-      '</tr>';
-    }).join("");
-  }
-
   async function loadAliases() {
     try {
-      aliasBody.innerHTML = '<tr><td colspan="3" class="empty">加载中…</td></tr>';
-      var payload = unwrap(await api("GET", "aliases"));
-      renderAliases((payload && payload.items) || []);
+      $("aliasBody").innerHTML = '<tr><td colspan="3" class="empty">加载中…</td></tr>';
+      var payload = unwrap(await api("GET", withScope("aliases")));
+      var items = (payload && payload.items) || [];
+      $("aliasCount").textContent = items.length;
+      $("aliasBody").innerHTML = items.length ? items.map(function (it) {
+        return '<tr><td class="name">' + esc(it.alias) + '</td><td>→ ' + esc(it.target) + '</td>' +
+          '<td><button class="del" data-alias="' + esc(it.alias) + '">删除</button></td></tr>';
+      }).join("") : '<tr><td colspan="3" class="empty">还没有别名</td></tr>';
     } catch (e) {
-      aliasBody.innerHTML = '<tr><td colspan="3" class="empty">加载失败：' + esc(e.message || e) + '</td></tr>';
+      $("aliasBody").innerHTML = '<tr><td colspan="3" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
     }
   }
 
   var titleTimer = null;
-  async function suggestTitles() {
-    var q = targetEl.value.trim();
-    titlePick.innerHTML = "";
-    titleHints.innerHTML = "";
-    if (q.length < 1) return;
-    try {
-      var payload = unwrap(await api("GET", "titles?q=" + encodeURIComponent(q)));
-      var items = (payload && payload.items) || [];
-      titleHints.innerHTML = items.map(function (t) {
-        return '<option value="' + esc(t) + '"></option>';
-      }).join("");
-      titlePick.innerHTML = items.map(function (t) {
-        return '<button type="button" class="chip" data-title="' + esc(t) + '">' + esc(t) + '</button>';
-      }).join("");
-    } catch (e) {
-      titlePick.innerHTML = "";
-    }
-  }
-
-  targetEl.addEventListener("input", function () {
+  $("aliasTarget").addEventListener("input", function () {
     if (titleTimer) clearTimeout(titleTimer);
-    titleTimer = setTimeout(suggestTitles, 260);
+    titleTimer = setTimeout(async function () {
+      var q = $("aliasTarget").value.trim();
+      $("titleHints").innerHTML = "";
+      if (!q) return;
+      try {
+        var payload = unwrap(await api("GET", "titles?q=" + encodeURIComponent(q)));
+        $("titleHints").innerHTML = ((payload && payload.items) || []).map(function (t) {
+          return '<option value="' + esc(t) + '"></option>';
+        }).join("");
+      } catch (e) { /* 忽略联想失败 */ }
+    }, 260);
   });
-
-  titlePick.addEventListener("click", function (ev) {
-    var chip = ev.target.closest("button.chip");
-    if (!chip) return;
-    targetEl.value = chip.getAttribute("data-title") || "";
-    titlePick.innerHTML = "";
-  });
-
-  document.getElementById("aliasSave").addEventListener("click", async function () {
-    var alias = aliasEl.value.trim();
-    var target = targetEl.value.trim();
-    if (alias.length < 2) return setStatus(aliasStatusEl, "叫法至少 2 个字", "err");
-    if (!target) return setStatus(aliasStatusEl, "要填一个词库里已有的标题", "err");
+  $("aliasSave").addEventListener("click", async function () {
+    var alias = $("aliasName").value.trim();
+    var target = $("aliasTarget").value.trim();
+    if (alias.length < 2) return setStatus($("aliasStatus"), "叫法至少 2 个字", "err");
+    if (!target) return setStatus($("aliasStatus"), "要填词库标题", "err");
     this.disabled = true;
-    setStatus(aliasStatusEl, "保存中…");
+    setStatus($("aliasStatus"), "保存中…");
     try {
-      var payload = unwrap(await api("POST", "aliases/save", { alias: alias, target: target }));
+      var payload = unwrap(await api("POST", "aliases/save", { scope: scope, alias: alias, target: target }));
       if (payload && payload.status === "error") throw new Error(payload.message || "保存失败");
-      setStatus(aliasStatusEl, "已保存「" + alias + "」→「" + target + "」", "ok");
-      aliasEl.value = "";
-      targetEl.value = "";
-      titlePick.innerHTML = "";
-      titleHints.innerHTML = "";
+      setStatus($("aliasStatus"), "已保存「" + alias + "」→「" + target + "」", "ok");
+      $("aliasName").value = "";
+      $("aliasTarget").value = "";
       await loadAliases();
+      flash("别名已保存", "ok");
     } catch (e) {
-      setStatus(aliasStatusEl, "保存失败：" + (e.message || e), "err");
-    } finally {
-      this.disabled = false;
-    }
+      setStatus($("aliasStatus"), "保存失败：" + (e.message || e), "err");
+    } finally { this.disabled = false; }
   });
-
-  document.getElementById("aliasReset").addEventListener("click", function () {
-    aliasEl.value = "";
-    targetEl.value = "";
-    titlePick.innerHTML = "";
-    titleHints.innerHTML = "";
-    setStatus(aliasStatusEl, "");
-  });
-
-  document.getElementById("aliasReload").addEventListener("click", loadAliases);
-
-  aliasBody.addEventListener("click", function (ev) {
+  $("aliasReload").addEventListener("click", loadAliases);
+  $("aliasBody").addEventListener("click", function (ev) {
     var btn = ev.target.closest("button.del");
     if (!btn) return;
     var alias = btn.getAttribute("data-alias");
-    var confirmed = confirmInline(btn, async function () {
-      btn.disabled = true;
-      setStatus(aliasStatusEl, "删除中…");
+    var ok = confirmInline(btn, async function () {
       try {
-        await api("POST", "aliases/delete", { alias: alias });
-        setStatus(aliasStatusEl, "已删除「" + alias + "」", "ok");
+        await api("POST", "aliases/delete", { scope: scope, alias: alias });
+        setStatus($("aliasStatus"), "已删除「" + alias + "」", "ok");
         await loadAliases();
       } catch (e) {
-        setStatus(aliasStatusEl, "删除失败：" + (e.message || e), "err");
+        setStatus($("aliasStatus"), "删除失败：" + (e.message || e), "err");
         btn.disabled = false;
       }
     });
-    if (!confirmed) setStatus(aliasStatusEl, "再点一次「确认删除」就删掉「" + alias + "」（4 秒内有效）");
+    if (!ok) setStatus($("aliasStatus"), "再点一次确认删除「" + alias + "」");
   });
 
-  /* ---------------- 握手 ---------------- */
+  /* ---------------- 候选 ---------------- */
 
-  if (!getBridge()) {
-    setStatus(statusEl, "正在连接 AstrBot 面板…");
-    setStatus(aliasStatusEl, "正在连接 AstrBot 面板…");
-  }
-  waitBridge(8000).then(function (b) {
-    bridge = b;
-    if (!b) {
-      setStatus(statusEl, "bridge 不可用：请从 AstrBot WebUI 的插件页面打开本页", "err");
-      setStatus(aliasStatusEl, "bridge 不可用：请从 AstrBot WebUI 的插件页面打开本页", "err");
-      tbody.innerHTML = '<tr><td colspan="4" class="empty">未连接面板，无法读取数据</td></tr>';
-      aliasBody.innerHTML = '<tr><td colspan="3" class="empty">未连接面板，无法读取数据</td></tr>';
+  async function loadCandidates() {
+    if (!isGroup()) {
+      $("candBody").innerHTML = '<tr><td colspan="5" class="empty">请先在顶部选一个群</td></tr>';
+      $("candCount").textContent = "0";
       return;
     }
-    // 等父页面完成握手后再请求
-    setTimeout(function () {
-      loadTerms();
-      loadAliases();
-    }, 300);
+    try {
+      $("candBody").innerHTML = '<tr><td colspan="5" class="empty">加载中…</td></tr>';
+      var payload = unwrap(await api("GET", withScope("candidates")));
+      var items = (payload && payload.items) || [];
+      $("candCount").textContent = items.length;
+      $("candBody").innerHTML = items.length ? items.map(function (it) {
+        return '<tr><td class="name">' + esc(it.word) + '</td><td>' + (it.count || 0) + '</td><td>' + (it.days || 0) + '</td>' +
+          '<td><input type="text" maxlength="300" class="cand-meaning" data-word="' + esc(it.word) + '" placeholder="填含义后点采纳" /></td>' +
+          '<td><button class="mini primary cand-accept" data-word="' + esc(it.word) + '">采纳</button> ' +
+          '<button class="mini del cand-ignore" data-word="' + esc(it.word) + '">忽略</button></td></tr>';
+      }).join("") : '<tr><td colspan="5" class="empty">还没有达到门槛的候选</td></tr>';
+    } catch (e) {
+      $("candBody").innerHTML = '<tr><td colspan="5" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
+    }
+  }
+  $("candBody").addEventListener("click", function (ev) {
+    var accept = ev.target.closest("button.cand-accept");
+    var ignore = ev.target.closest("button.cand-ignore");
+    if (accept) {
+      var word = accept.getAttribute("data-word");
+      var input = $("candBody").querySelector('input.cand-meaning[data-word="' + CSS.escape(word) + '"]');
+      var meaning = input ? input.value.trim() : "";
+      if (!meaning) return setStatus($("candStatus"), "先填「" + word + "」的含义", "err");
+      accept.disabled = true;
+      api("POST", "candidates/accept", { scope: scope, word: word, meaning: meaning })
+        .then(unwrap).then(function (p) {
+          if (p && p.status === "error") throw new Error(p.message || "采纳失败");
+          setStatus($("candStatus"), "已采纳「" + word + "」", "ok");
+          return loadCandidates();
+        }).catch(function (e) {
+          setStatus($("candStatus"), "采纳失败：" + (e.message || e), "err");
+          accept.disabled = false;
+        });
+    } else if (ignore) {
+      var w = ignore.getAttribute("data-word");
+      var ok = confirmInline(ignore, function () {
+        api("POST", "candidates/ignore", { scope: scope, word: w })
+          .then(unwrap).then(function (p) {
+            if (p && p.status === "error") throw new Error(p.message || "忽略失败");
+            setStatus($("candStatus"), "已忽略「" + w + "」", "ok");
+            return loadCandidates();
+          }).catch(function (e) {
+            setStatus($("candStatus"), "忽略失败：" + (e.message || e), "err");
+          });
+      });
+      if (!ok) setStatus($("candStatus"), "再点一次确认忽略「" + w + "」");
+    }
+  });
+
+  /* ---------------- 屏蔽 ---------------- */
+
+  async function loadBlocked() {
+    try {
+      $("blockBody").innerHTML = '<tr><td colspan="4" class="empty">加载中…</td></tr>';
+      var payload = unwrap(await api("GET", withScope("blocked")));
+      var items = (payload && payload.items) || [];
+      $("blockCount").textContent = items.length;
+      $("blockBody").innerHTML = items.length ? items.map(function (it) {
+        return '<tr><td class="name">' + esc(it.term) + '</td><td><span class="badge ' + (it.global ? "admin" : "") + '">' + (it.global ? "全局" : "本群") + '</span></td>' +
+          '<td class="meta">' + esc(fmtTime(it.created_at)) + '</td>' +
+          '<td><button class="del block-del" data-term="' + esc(it.term) + '" data-global="' + (it.global ? "1" : "0") + '">删除</button></td></tr>';
+      }).join("") : '<tr><td colspan="4" class="empty">还没有屏蔽词</td></tr>';
+    } catch (e) {
+      $("blockBody").innerHTML = '<tr><td colspan="4" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
+    }
+  }
+  $("blockAdd").addEventListener("click", async function () {
+    var term = $("blockTerm").value.trim();
+    if (!term) return setStatus($("blockStatus"), "要填一个词", "err");
+    this.disabled = true;
+    try {
+      var payload = unwrap(await api("POST", "blocked/add", { scope: scope, term: term }));
+      if (payload && payload.status === "error") throw new Error(payload.message || "屏蔽失败");
+      setStatus($("blockStatus"), "已屏蔽「" + term + "」", "ok");
+      $("blockTerm").value = "";
+      await loadBlocked();
+    } catch (e) {
+      setStatus($("blockStatus"), "屏蔽失败：" + (e.message || e), "err");
+    } finally { this.disabled = false; }
+  });
+  $("blockReload").addEventListener("click", loadBlocked);
+  $("blockBody").addEventListener("click", function (ev) {
+    var btn = ev.target.closest("button.block-del");
+    if (!btn) return;
+    var term = btn.getAttribute("data-term");
+    var isGlobal = btn.getAttribute("data-global") === "1";
+    var ok = confirmInline(btn, async function () {
+      try {
+        await api("POST", "blocked/remove", { scope: isGlobal ? "" : scope, term: term });
+        setStatus($("blockStatus"), "已取消屏蔽「" + term + "」", "ok");
+        await loadBlocked();
+      } catch (e) {
+        setStatus($("blockStatus"), "删除失败：" + (e.message || e), "err");
+        btn.disabled = false;
+      }
+    });
+    if (!ok) setStatus($("blockStatus"), "再点一次确认取消屏蔽「" + term + "」");
+  });
+
+  /* ---------------- 梗榜 ---------------- */
+
+  async function loadRanking() {
+    if (!isGroup()) {
+      $("rankBody").innerHTML = '<tr><td colspan="4" class="empty">请先在顶部选一个群</td></tr>';
+      return;
+    }
+    try {
+      $("rankBody").innerHTML = '<tr><td colspan="4" class="empty">加载中…</td></tr>';
+      var payload = unwrap(await api("GET", withScope("ranking?period=" + encodeURIComponent(rankPeriod))));
+      var rows = (payload && payload.items) || [];
+      var max = rows.length ? Math.max.apply(null, rows.map(function (r) { return r.hits || 0; })) : 1;
+      $("rankBody").innerHTML = rows.length ? rows.map(function (r, i) {
+        return '<tr><td class="meta">' + (i + 1) + '</td><td class="name">' + esc(r.term) + '</td>' +
+          '<td><div style="display:flex;align-items:center;gap:8px;"><div class="bar" style="flex:1;"><i style="width:' + Math.round((r.hits || 0) / Math.max(1, max) * 100) + '%"></i></div><span>' + (r.hits || 0) + '</span></div></td>' +
+          '<td>' + (r.new ? '<span class="badge ok">新</span>' : '') + '</td></tr>';
+      }).join("") : '<tr><td colspan="4" class="empty">这几天还没捕捉到梗，多聊点带梗的。</td></tr>';
+      var total = payload.total || 0;
+      var terms = payload.terms || 0;
+      setStatus($("rankStatus"), rows.length ? "共捕捉 " + total + " 次，涉及 " + terms + " 个梗。" : "");
+    } catch (e) {
+      $("rankBody").innerHTML = '<tr><td colspan="4" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
+    }
+  }
+  Array.prototype.forEach.call(document.querySelectorAll("[data-period]"), function (btn) {
+    btn.addEventListener("click", function () {
+      rankPeriod = btn.dataset.period;
+      Array.prototype.forEach.call(document.querySelectorAll("[data-period]"), function (b) {
+        b.classList.toggle("primary", b === btn);
+      });
+      loadRanking();
+    });
+  });
+
+  /* ---------------- 档案 ---------------- */
+
+  async function loadArchive() {
+    try {
+      $("arcBody").innerHTML = '<tr><td colspan="7" class="empty">加载中…</td></tr>';
+      var path = "archive?page=" + archivePage + "&size=20";
+      if (archiveQuery) path += "&q=" + encodeURIComponent(archiveQuery);
+      var payload = unwrap(await api("GET", path));
+      var items = (payload && payload.items) || [];
+      archivePages = payload.pages || 1;
+      $("arcPageInfo").textContent = "第 " + (payload.page || 1) + " / " + archivePages + " 页 · 共 " + (payload.total || 0) + " 条";
+      $("arcBody").innerHTML = items.length ? items.map(function (it, idx) {
+        var badge = it.status === "ok" ? '<span class="badge ok">ok</span>' : '<span class="badge miss">miss</span>';
+        var preview = it.hint ? esc(String(it.hint).slice(0, 120)) : '<span class="hint">（空）</span>';
+        return '<tr data-idx="' + idx + '"><td class="name">' + esc(it.term) + '</td><td>' + badge + '</td>' +
+          '<td class="meta">' + esc(it.source || "–") + '</td><td class="meta">' + (it.hits || 0) + " / " + (it.searches || 0) + '</td>' +
+          '<td class="meta">' + esc(fmtTime(it.updated_at)) + '</td><td>' + preview + '</td>' +
+          '<td><button class="mini arc-edit" data-idx="' + idx + '">编辑</button> ' +
+          '<button class="mini del arc-del" data-term="' + esc(it.term) + '">删除</button></td></tr>';
+      }).join("") : '<tr><td colspan="7" class="empty">没有匹配的档案</td></tr>';
+      window.__arcItems = items;
+      $("arcPrev").disabled = (payload.page || 1) <= 1;
+      $("arcNext").disabled = (payload.page || 1) >= archivePages;
+    } catch (e) {
+      $("arcBody").innerHTML = '<tr><td colspan="7" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
+    }
+  }
+  $("arcSearch").addEventListener("click", function () {
+    archiveQuery = $("arcQ").value.trim();
+    archivePage = 1;
+    loadArchive();
+  });
+  $("arcQ").addEventListener("keydown", function (ev) {
+    if (ev.key === "Enter") { archiveQuery = $("arcQ").value.trim(); archivePage = 1; loadArchive(); }
+  });
+  $("arcReset").addEventListener("click", function () {
+    $("arcQ").value = ""; archiveQuery = ""; archivePage = 1; loadArchive();
+  });
+  $("arcPrev").addEventListener("click", function () {
+    if (archivePage > 1) { archivePage -= 1; loadArchive(); }
+  });
+  $("arcNext").addEventListener("click", function () {
+    if (archivePage < archivePages) { archivePage += 1; loadArchive(); }
+  });
+
+  $("arcBody").addEventListener("click", function (ev) {
+    var edit = ev.target.closest("button.arc-edit");
+    var del = ev.target.closest("button.arc-del");
+    if (edit) {
+      var idx = Number(edit.getAttribute("data-idx"));
+      var item = (window.__arcItems || [])[idx];
+      if (!item) return;
+      var tr = edit.closest("tr");
+      var next = tr.nextElementSibling;
+      if (next && next.classList.contains("arc-edit-row")) { next.remove(); return; }
+      var row = document.createElement("tr");
+      row.className = "arc-edit-row";
+      row.innerHTML = '<td colspan="7"><div style="display:flex;gap:8px;align-items:flex-start;">' +
+        '<textarea style="flex:1;min-height:90px;" maxlength="2000">' + esc(item.hint || "") + '</textarea>' +
+        '<div style="display:flex;flex-direction:column;gap:6px;">' +
+        '<button class="mini primary arc-save" data-term="' + esc(item.term) + '">保存</button>' +
+        '<button class="mini arc-cancel">取消</button></div></div>' +
+        '<div class="hint">保存后 source 会标为 manual；清空内容会保留原 status。</div></td>';
+      tr.parentNode.insertBefore(row, tr.nextSibling);
+      row.querySelector(".arc-cancel").addEventListener("click", function () { row.remove(); });
+      row.querySelector(".arc-save").addEventListener("click", async function () {
+        var hint = row.querySelector("textarea").value.trim();
+        this.disabled = true;
+        try {
+          var p = unwrap(await api("POST", "archive/save", { term: item.term, hint: hint }));
+          if (p && p.status === "error") throw new Error(p.message || "保存失败");
+          flash("档案已保存", "ok");
+          await loadArchive();
+        } catch (e) {
+          setStatus($("arcStatus"), "保存失败：" + (e.message || e), "err");
+          this.disabled = false;
+        }
+      });
+      return;
+    }
+    if (del) {
+      var term = del.getAttribute("data-term");
+      var ok = confirmInline(del, async function () {
+        try {
+          await api("POST", "archive/delete", { term: term });
+          setStatus($("arcStatus"), "已删除「" + term + "」", "ok");
+          await loadArchive();
+        } catch (e) {
+          setStatus($("arcStatus"), "删除失败：" + (e.message || e), "err");
+          del.disabled = false;
+        }
+      });
+      if (!ok) setStatus($("arcStatus"), "再点一次确认删除「" + term + "」");
+    }
+  });
+
+  /* ---------------- 同步 ---------------- */
+
+  function renderSync(payload) {
+    var db = payload.db || {};
+    $("syncInfo").innerHTML = "词库：" + (db.count || 0) + " 条 · " + fmtSize(db.size) +
+      (db.bundled ? " · 随包词库" : " · 运行词库") +
+      "<br>上次更新：" + fmtTime(payload.last_sync_at) + "（rc " + (payload.last_sync_rc == null ? "–" : payload.last_sync_rc) + "）" +
+      (payload.running ? "<br><strong>正在更新…</strong>" : "");
+    var log = payload.log || [];
+    $("syncLog").textContent = log.length ? log.join("\n") : "（无）";
+  }
+  async function loadSync() {
+    try {
+      var payload = unwrap(await api("GET", "sync/status"));
+      renderSync(payload);
+      if (payload.running) {
+        setStatus($("syncStatus"), "同步进行中，面板每 1.5 秒刷新一次…");
+        if (syncTimer) clearTimeout(syncTimer);
+        if (document.visibilityState === "visible" && activeTab === "sync") {
+          syncTimer = setTimeout(loadSync, 1500);
+        }
+      } else {
+        setStatus($("syncStatus"), "");
+      }
+    } catch (e) {
+      setStatus($("syncStatus"), "读取状态失败：" + (e.message || e), "err");
+    }
+  }
+  function startSync(full) {
+    setStatus($("syncStatus"), "正在启动同步…");
+    api("POST", "sync", { full: !!full }).then(unwrap).then(function (p) {
+      if (p && p.status === "busy") {
+        setStatus($("syncStatus"), "已经在同步了，等它跑完。", "warn");
+        return;
+      }
+      setStatus($("syncStatus"), "已启动，后台执行中…", "ok");
+      loadSync();
+    }).catch(function (e) {
+      setStatus($("syncStatus"), "启动失败：" + (e.message || e), "err");
+    });
+  }
+  $("syncRun").addEventListener("click", function () { startSync(false); });
+  $("syncFull").addEventListener("click", function () { startSync(true); });
+  $("syncRefresh").addEventListener("click", loadSync);
+
+  /* ---------------- 设置 / 年报 ---------------- */
+
+  async function loadSettings() {
+    try {
+      var payload = unwrap(await api("GET", withScope("stats?days=7")));
+      var s = payload.settings || {};
+      $("styleSel").value = s.reply_style || "joke";
+      $("setRanking").checked = !!s.ranking;
+      $("setCandidate").checked = !!s.candidate;
+      $("setManage").checked = !!s.manage_admin_only;
+      if (!$("reportYear").value) $("reportYear").value = String(new Date().getFullYear());
+    } catch (e) {
+      setStatus($("setStatus"), "读取设置失败：" + (e.message || e), "err");
+    }
+  }
+  function saveSetting(key, value) {
+    return api("POST", "group-settings", { scope: scope, key: key, value: value })
+      .then(unwrap).then(function (p) {
+        if (p && p.status === "error") throw new Error(p.message || "保存失败");
+        setStatus($("setStatus"), "已保存", "ok");
+      }).catch(function (e) {
+        setStatus($("setStatus"), "保存失败：" + (e.message || e), "err");
+      });
+  }
+  $("styleSel").addEventListener("change", function () { saveSetting("reply_style", this.value); });
+  $("setRanking").addEventListener("change", function () { saveSetting("ranking", this.checked); });
+  $("setCandidate").addEventListener("change", function () { saveSetting("candidate", this.checked); });
+  $("setManage").addEventListener("change", function () { saveSetting("manage_admin_only", this.checked); });
+  $("reportRun").addEventListener("click", async function () {
+    if (!isGroup()) return setStatus($("reportStatus"), "年报按群生成，请先选一个群", "err");
+    var year = Number($("reportYear").value || new Date().getFullYear());
+    this.disabled = true;
+    setStatus($("reportStatus"), "生成中…");
+    try {
+      var p = unwrap(await api("POST", "report", { scope: scope, year: year }));
+      if (!p || p.status === "error") throw new Error((p && p.message) || "生成失败");
+      var src = "data:" + (p.mime || "image/png") + ";base64," + p.data;
+      $("reportImg").src = src;
+      $("reportImg").style.display = "block";
+      var a = $("reportDownload");
+      a.href = src;
+      a.download = "梗年报-" + scopeLabel() + "-" + year + ".png";
+      a.style.display = "inline-block";
+      setStatus($("reportStatus"), "已生成", "ok");
+    } catch (e) {
+      setStatus($("reportStatus"), "生成失败：" + (e.message || e), "err");
+    } finally { this.disabled = false; }
+  });
+
+  /* ---------------- 初始化 ---------------- */
+
+  $("scope").addEventListener("change", function () {
+    scope = this.value;
+    localStorage.setItem("memewiki_scope", scope);
+    updateScopeHints();
+    archivePage = 1;
+    loadTab(activeTab);
+  });
+  $("tabs").addEventListener("click", function (ev) {
+    var btn = ev.target.closest("button[data-tab]");
+    if (btn) activate(btn.dataset.tab);
+  });
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "visible" && bridge) loadTab(activeTab);
+  });
+  dashTimer = setInterval(function () {
+    if (document.visibilityState === "visible" && activeTab === "dashboard" && bridge) loadDashboard();
+  }, 10000);
+
+  if (!getBridge()) {
+    flash("正在连接 AstrBot 面板…");
+  }
+  waitBridge(8000).then(async function (b) {
+    bridge = b;
+    if (!b) {
+      flash("bridge 不可用：请从 AstrBot WebUI 的插件页面打开本页", "err");
+      return;
+    }
+    try {
+      await loadScopes();
+      var hashTab = String(location.hash || "").replace(/^#/, "");
+      var known = ["dashboard", "terms", "aliases", "candidates", "blocked", "ranking", "archive", "sync", "settings"];
+      activate(known.indexOf(hashTab) >= 0 ? hashTab : "dashboard");
+    } catch (e) {
+      flash("初始化失败：" + (e.message || e), "err");
+    }
   });
 })();
 </script>

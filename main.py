@@ -8,6 +8,7 @@
 """
 
 import asyncio
+import base64
 import contextlib
 import hashlib
 import html as htmllib
@@ -509,6 +510,17 @@ class MemeWiki(Star):
             ("/astrbot_plugin_memewiki/blocked/remove", self._api_blocked_remove, ["POST"], "取消屏蔽"),
             ("/astrbot_plugin_memewiki/sync", self._api_sync, ["POST"], "立即更新词库"),
             ("/astrbot_plugin_memewiki/sync/status", self._api_sync_status, ["GET"], "更新进度"),
+            ("/astrbot_plugin_memewiki/stats", self._api_stats, ["GET"], "仪表盘统计"),
+            ("/astrbot_plugin_memewiki/ranking", self._api_ranking, ["GET"], "梗榜数据"),
+            ("/astrbot_plugin_memewiki/candidates", self._api_candidates, ["GET"], "黑话候选"),
+            ("/astrbot_plugin_memewiki/candidates/accept", self._api_candidate_accept, ["POST"], "采纳候选"),
+            ("/astrbot_plugin_memewiki/candidates/ignore", self._api_candidate_ignore, ["POST"], "忽略候选"),
+            ("/astrbot_plugin_memewiki/report", self._api_report, ["POST"], "年度报告图片"),
+            ("/astrbot_plugin_memewiki/style", self._api_style, ["POST"], "切换接梗风格"),
+            ("/astrbot_plugin_memewiki/group-settings", self._api_group_settings, ["POST"], "群级设置"),
+            ("/astrbot_plugin_memewiki/archive", self._api_archive, ["GET"], "检索档案"),
+            ("/astrbot_plugin_memewiki/archive/save", self._api_archive_save, ["POST"], "编辑档案"),
+            ("/astrbot_plugin_memewiki/archive/delete", self._api_archive_delete, ["POST"], "删除档案"),
         ]
         for route, handler, methods, desc in routes:
             try:
@@ -527,18 +539,56 @@ class MemeWiki(Star):
             "ts": str(entry.get("ts") or ""),
         }
 
+    def _scope_overview(self) -> dict[str, dict]:
+        """合并群元数据/词条/别名/屏蔽，给面板选择器用；不碰消息原文。"""
+        out: dict[str, dict] = {}
+        conn = None
+        try:
+            conn = self._community()
+            for row in conn.execute(
+                "SELECT scope, label, last_seen, msg_count FROM group_meta"
+            ).fetchall():
+                key = str(row["scope"] or "")
+                if key:
+                    out[key] = {
+                        "label": str(row["label"] or ""),
+                        "last_seen": float(row["last_seen"] or 0),
+                        "msg_count": int(row["msg_count"] or 0),
+                        "count": 0,
+                    }
+            for row in conn.execute("SELECT DISTINCT scope FROM blocked").fetchall():
+                key = str(row["scope"] or "")
+                if key and key not in out:
+                    out[key] = {"label": "", "last_seen": 0.0, "msg_count": 0, "count": 0}
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[memewiki] 读取群概览失败: {exc}")
+        finally:
+            if conn is not None:
+                conn.close()
+        for key, bucket in self._user_terms_groups.items():
+            if key:
+                entry = out.setdefault(
+                    key, {"label": "", "last_seen": 0.0, "msg_count": 0, "count": 0}
+                )
+                entry["count"] = len(bucket or {})
+        for key in self._aliases_groups:
+            if key:
+                out.setdefault(key, {"label": "", "last_seen": 0.0, "msg_count": 0, "count": 0})
+        return out
+
     async def _api_scopes(self):
-        """给面板的 scope 选择器：全局 + 所有有群黑话/群别名的群。"""
+        """给面板的 scope 选择器：全局 + 所有出现过消息/词条/别名/屏蔽的群。"""
         items = [{"scope": "", "label": "全局", "count": len(self._user_terms)}]
-        scopes = set(self._user_terms_groups) | set(self._aliases_groups)
-        for scope in sorted(scopes):
-            if not scope:
-                continue
+        overview = await asyncio.to_thread(self._scope_overview)
+        for scope in sorted(overview, key=lambda k: overview[k].get("last_seen") or 0, reverse=True):
+            entry = overview[scope]
             items.append(
                 {
                     "scope": scope,
-                    "label": self._scope_label(scope),
-                    "count": len(self._user_terms_groups.get(scope) or {}),
+                    "label": entry.get("label") or self._scope_label(scope),
+                    "count": int(entry.get("count") or 0),
+                    "msg_count": int(entry.get("msg_count") or 0),
+                    "last_seen": float(entry.get("last_seen") or 0),
                 }
             )
         return jsonify({"status": "ok", "count": len(items), "items": items})
@@ -724,11 +774,377 @@ class MemeWiki(Star):
             }
         )
 
+    # ---------------- WebUI：仪表盘 / 榜单 / 候选 / 年报 / 设置 ----------------
+
+    def _metrics_snapshot(self, day: str) -> dict[str, int]:
+        out: dict[str, int] = {}
+        conn = None
+        try:
+            conn = self._community()
+            for row in conn.execute(
+                "SELECT key, value FROM metric_daily WHERE day = ?", (day,)
+            ).fetchall():
+                out[str(row["key"])] = int(row["value"] or 0)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[memewiki] 读取指标失败: {exc}")
+        finally:
+            if conn is not None:
+                conn.close()
+        if day == self._metric_day:
+            for key, value in self._metrics.items():
+                out[key] = out.get(key, 0) + int(value)
+        return out
+
+    def _metrics_trend(self, days: int) -> list[dict]:
+        days = max(1, min(int(days or 7), 90))
+        now = time.time()
+        start = _day_str(now - (days - 1) * 86400)
+        agg: dict[str, dict[str, int]] = {}
+        conn = None
+        try:
+            conn = self._community()
+            for row in conn.execute(
+                "SELECT day, key, value FROM metric_daily WHERE day >= ?", (start,)
+            ).fetchall():
+                day = str(row["day"])
+                key = str(row["key"])
+                bucket = agg.setdefault(day, {})
+                bucket[key] = bucket.get(key, 0) + int(row["value"] or 0)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[memewiki] 读取趋势失败: {exc}")
+        finally:
+            if conn is not None:
+                conn.close()
+        today = _day_str(now)
+        if self._metric_day == today and self._metrics:
+            bucket = agg.setdefault(today, {})
+            for key, value in self._metrics.items():
+                bucket[key] = bucket.get(key, 0) + int(value)
+        out: list[dict] = []
+        for offset in range(days - 1, -1, -1):
+            day = _day_str(now - offset * 86400)
+            bucket = agg.get(day) or {}
+            out.append(
+                {
+                    "day": day,
+                    "prefetch": int(bucket.get("prefetch.total") or 0),
+                    "local": int(bucket.get("prefetch.local") or 0),
+                    "online": int(bucket.get("prefetch.online") or 0),
+                }
+            )
+        return out
+
+    async def _api_stats(self):
+        scope = _valid_scope(str(request.args.get("scope") or ""))
+        try:
+            days = int(request.args.get("days") or 7)
+        except (TypeError, ValueError):
+            days = 7
+        days = max(1, min(days, 90))
+        db = {"count": 0, "mtime": 0, "size": 0, "bundled": False}
+        try:
+            path = await asyncio.to_thread(self._readable_db_path)
+            if path is not None:
+                stat = await asyncio.to_thread(path.stat)
+                db = {
+                    "count": await asyncio.to_thread(self._db_count, path),
+                    "mtime": stat.st_mtime,
+                    "size": stat.st_size,
+                    "bundled": path == self._bundled_db_path,
+                }
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[memewiki] 读取词库信息失败: {exc}")
+        archive = await asyncio.to_thread(self._archive_stats)
+        today_raw = await asyncio.to_thread(self._metrics_snapshot, _day_str())
+        today = {
+            "prefetch": int(today_raw.get("prefetch.total") or 0),
+            "local": int(today_raw.get("prefetch.local") or 0),
+            "online": int(today_raw.get("prefetch.online") or 0),
+            "miss": int(today_raw.get("prefetch.miss") or 0),
+            "inject_chars": int(today_raw.get("inject.chars") or 0),
+            "gate_blocked": int(today_raw.get("prefetch.gate_blocked") or 0),
+        }
+        trend = await asyncio.to_thread(self._metrics_trend, days)
+        rows, total, terms = await asyncio.to_thread(self._ranking_rows, scope, days)
+        try:
+            candidate_count = len(
+                await asyncio.to_thread(self._candidate_rows, scope, "new", None, None, 1000)
+            )
+        except Exception:  # noqa: BLE001
+            candidate_count = 0
+        settings = {
+            "reply_mode": str(self._cfg("reply_mode", "image") or "image"),
+            "reply_style": self._style_of(scope),
+            "inject_budget_chars": int(self._cfg("inject_budget_chars", 1200) or 0),
+            "ranking": self._ranking_on(scope),
+            "candidate": self._candidate_on(scope),
+            "manage_admin_only": self._manage_only(scope),
+        }
+        return jsonify(
+            {
+                "status": "ok",
+                "scope": scope,
+                "days": days,
+                "db": db,
+                "archive": archive,
+                "today": today,
+                "trend": trend,
+                "ranking": rows,
+                "ranking_total": total,
+                "ranking_terms": terms,
+                "candidates": candidate_count,
+                "settings": settings,
+                "sync": {
+                    "last_sync_at": self._state.get("last_sync_at"),
+                    "last_sync_rc": self._state.get("last_sync_rc"),
+                    "running": bool(self._sync_state.get("running")),
+                },
+            }
+        )
+
+    async def _api_ranking(self):
+        scope = _valid_scope(str(request.args.get("scope") or ""))
+        period = str(request.args.get("period") or "week").strip().lower()
+        if period in ("all", "总", "全部"):
+            days = 0
+        elif period in ("month", "月", "30"):
+            days = 30
+        else:
+            period, days = "week", 7
+        rows, total, terms = await asyncio.to_thread(self._ranking_rows, scope, days)
+        return jsonify(
+            {
+                "status": "ok",
+                "scope": scope,
+                "period": period,
+                "days": days,
+                "items": rows,
+                "total": total,
+                "terms": terms,
+            }
+        )
+
+    async def _api_candidates(self):
+        scope = _valid_scope(str(request.args.get("scope") or ""))
+        status = str(request.args.get("status") or "new").strip().lower()
+        if status not in ("new", "accepted", "ignored"):
+            status = "new"
+        rows = await asyncio.to_thread(self._candidate_rows, scope, status, None, None, 100)
+        return jsonify({"status": "ok", "scope": scope, "count": len(rows), "items": rows})
+
+    async def _api_candidate_accept(self):
+        data = (await request.get_json(silent=True)) or {}
+        scope = _valid_scope(str(data.get("scope") or ""))
+        word = str(data.get("word") or "").strip()
+        meaning = str(data.get("meaning") or "").strip()
+        if not scope:
+            return jsonify({"status": "error", "message": "候选属于某个群，请先选群"}), 400
+        if not (1 < len(word) <= 16):
+            return jsonify({"status": "error", "message": "词要 2–16 个字"}), 400
+        if not meaning or len(meaning) > 300:
+            return jsonify({"status": "error", "message": "含义要 1–300 个字"}), 400
+        async with self._terms_lock:
+            ok = await asyncio.to_thread(
+                self._candidate_accept_sync, scope, word, meaning, "webui", "WebUI"
+            )
+            if ok:
+                await asyncio.to_thread(self._save_user_terms)
+        if not ok:
+            return jsonify({"status": "error", "message": f"没有「{word}」这个候选"}), 404
+        self._invalidate_term_cache()
+        logger.info(f"[memewiki] WebUI 采纳候选: {word} scope={scope or '-'}")
+        return jsonify({"status": "ok", "scope": scope, "word": word})
+
+    async def _api_candidate_ignore(self):
+        data = (await request.get_json(silent=True)) or {}
+        scope = _valid_scope(str(data.get("scope") or ""))
+        word = str(data.get("word") or "").strip()
+        undo = bool(data.get("undo"))
+        if not scope or not word:
+            return jsonify({"status": "error", "message": "要选群并填候选词"}), 400
+        changed = await asyncio.to_thread(self._candidate_ignore, scope, word, undo)
+        if not changed:
+            return jsonify({"status": "error", "message": f"没有「{word}」这个候选"}), 404
+        return jsonify({"status": "ok", "scope": scope, "word": word, "ignored": not undo})
+
+    async def _api_report(self):
+        data = (await request.get_json(silent=True)) or {}
+        scope = _valid_scope(str(data.get("scope") or ""))
+        if not scope:
+            return jsonify({"status": "error", "message": "年报按群生成，请先选群"}), 400
+        try:
+            year = int(data.get("year") or datetime.now().year)
+        except (TypeError, ValueError):
+            year = datetime.now().year
+        if not (2000 <= year <= 2100):
+            return jsonify({"status": "error", "message": "年份要在 2000–2100 之间"}), 400
+        try:
+            path = await asyncio.to_thread(self._render_annual_report, scope, year)
+            raw = await asyncio.to_thread(path.read_bytes)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 面板生成年报失败: {exc}")
+            return jsonify({"status": "error", "message": f"生成失败：{exc}"}), 500
+        self._metric("report.generated")
+        return jsonify(
+            {
+                "status": "ok",
+                "ok": True,
+                "scope": scope,
+                "year": year,
+                "mime": "image/png",
+                "data": base64.b64encode(raw).decode("ascii"),
+            }
+        )
+
+    async def _api_style(self):
+        data = (await request.get_json(silent=True)) or {}
+        scope = _valid_scope(str(data.get("scope") or ""))
+        raw = str(data.get("style") or "").strip().lower()
+        style = {"接梗": "joke", "玩梗": "meme", "不懂": "plain"}.get(raw, raw)
+        if style not in self._STYLE_LABELS:
+            return jsonify({"status": "error", "message": "风格只能是 joke/meme/plain"}), 400
+        self._set_setting(scope, "reply_style", style)
+        await asyncio.to_thread(self._save_state)
+        return jsonify({"status": "ok", "scope": scope, "style": style})
+
+    async def _api_group_settings(self):
+        data = (await request.get_json(silent=True)) or {}
+        scope = _valid_scope(str(data.get("scope") or ""))
+        key = str(data.get("key") or "").strip()
+        value = data.get("value")
+        if key not in ("reply_style", "ranking", "candidate", "manage_admin_only"):
+            return jsonify({"status": "error", "message": "不支持的设置项"}), 400
+        if key == "reply_style":
+            raw = str(value or "").strip().lower()
+            value = {"接梗": "joke", "玩梗": "meme", "不懂": "plain"}.get(raw, raw)
+            if value not in self._STYLE_LABELS:
+                return jsonify({"status": "error", "message": "风格只能是 joke/meme/plain"}), 400
+        else:
+            value = self._truthy(value, False)
+        self._set_setting(scope, key, value)
+        await asyncio.to_thread(self._save_state)
+        return jsonify({"status": "ok", "scope": scope, "key": key, "value": value})
+
+    # ---------------- WebUI：检索档案（列表/编辑/删除） ----------------
+
+    def _archive_page(self, q: str, page: int, size: int) -> dict:
+        page = max(1, int(page or 1))
+        size = max(1, min(int(size or 20), 100))
+        where = ""
+        args: list[Any] = []
+        if q:
+            where = " WHERE term LIKE ? OR hint LIKE ?"
+            like = f"%{q}%"
+            args = [like, like]
+        conn = None
+        try:
+            conn = self._archive_conn()
+            total = int(conn.execute(f"SELECT COUNT(*) FROM archive{where}", tuple(args)).fetchone()[0])
+            rows = conn.execute(
+                "SELECT term, hint, source, status, created_at, updated_at, hits, searches"
+                " FROM archive" + where + " ORDER BY updated_at DESC LIMIT ? OFFSET ?",
+                tuple(args) + (size, (page - 1) * size),
+            ).fetchall()
+        except sqlite3.Error as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 读取档案列表失败: {exc}")
+            return {"items": [], "total": 0, "page": page, "size": size, "pages": 0}
+        finally:
+            if conn is not None:
+                conn.close()
+        items = []
+        for row in rows:
+            hint = str(row[1] or "")
+            items.append(
+                {
+                    "term": str(row[0]),
+                    "hint": hint,
+                    "source": str(row[2] or ""),
+                    "status": str(row[3] or "ok"),
+                    "created_at": float(row[4] or 0),
+                    "updated_at": float(row[5] or 0),
+                    "hits": int(row[6] or 0),
+                    "searches": int(row[7] or 0),
+                    "chars": len(hint),
+                }
+            )
+        return {
+            "items": items,
+            "total": total,
+            "page": page,
+            "size": size,
+            "pages": max(1, (total + size - 1) // size),
+        }
+
+    async def _api_archive(self):
+        q = str(request.args.get("q") or "").strip()
+        try:
+            page = int(request.args.get("page") or 1)
+        except (TypeError, ValueError):
+            page = 1
+        try:
+            size = int(request.args.get("size") or 20)
+        except (TypeError, ValueError):
+            size = 20
+        payload = await asyncio.to_thread(self._archive_page, q, page, size)
+        payload.update({"status": "ok", "query": q})
+        return jsonify(payload)
+
+    async def _api_archive_save(self):
+        data = (await request.get_json(silent=True)) or {}
+        term = str(data.get("term") or "").strip()
+        hint = str(data.get("hint") or "").strip()
+        if not term:
+            return jsonify({"status": "error", "message": "要填档案词"}), 400
+        if len(hint) > 2000:
+            return jsonify({"status": "error", "message": "档案内容最多 2000 字"}), 400
+        conn = None
+        try:
+            conn = self._archive_conn()
+            with conn:
+                cur = conn.execute(
+                    "UPDATE archive SET hint = ?, source = 'manual', updated_at = ?,"
+                    " status = CASE WHEN ? <> '' THEN 'ok' ELSE status END WHERE term = ?",
+                    (hint, time.time(), hint, term),
+                )
+            changed = cur.rowcount > 0
+        except sqlite3.Error as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 编辑档案失败: {exc}")
+            return jsonify({"status": "error", "message": f"保存失败：{exc}"}), 500
+        finally:
+            if conn is not None:
+                conn.close()
+        if not changed:
+            return jsonify({"status": "error", "message": f"没有「{term}」这条档案"}), 404
+        logger.info(f"[memewiki] WebUI 编辑档案: {term}")
+        return jsonify({"status": "ok", "term": term, "chars": len(hint)})
+
+    async def _api_archive_delete(self):
+        data = (await request.get_json(silent=True)) or {}
+        term = str(data.get("term") or "").strip()
+        if not term:
+            return jsonify({"status": "error", "message": "要填档案词"}), 400
+        conn = None
+        try:
+            conn = self._archive_conn()
+            with conn:
+                cur = conn.execute("DELETE FROM archive WHERE term = ?", (term,))
+            removed = cur.rowcount > 0
+        except sqlite3.Error as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 删除档案失败: {exc}")
+            return jsonify({"status": "error", "message": f"删除失败：{exc}"}), 500
+        finally:
+            if conn is not None:
+                conn.close()
+        if not removed:
+            return jsonify({"status": "error", "message": f"没有「{term}」这条档案"}), 404
+        logger.info(f"[memewiki] WebUI 删除档案: {term}")
+        return jsonify({"status": "ok", "term": term})
+
     # ---------------- 每天自动同步 / 手动更新 ----------------
 
     def _sync_cmd(self, full: bool = False) -> list[str]:
         try:
-            detail_limit = int(self.config.get("sync_detail_limit", 1000) or 0)
+            detail_limit = int(self._cfg("sync_detail_limit", 1000) or 0)
         except (TypeError, ValueError):
             detail_limit = 1000
         cmd = [sys.executable, str(SYNC_SCRIPT), "--data-dir", str(self._data_dir)]
@@ -851,14 +1267,14 @@ class MemeWiki(Star):
             self._stats_task = asyncio.create_task(self._stats_loop())
         asyncio.create_task(asyncio.to_thread(self._cleanup_all))
         # 与 _maybe_sync() 及 schema 默认值保持一致：默认关闭
-        if not self.config.get("auto_sync_enable", False):
+        if not self._cfg("auto_sync_enable", False):
             logger.info("[memewiki] 自动同步已关闭（auto_sync_enable=false）")
             return
         if self._sync_task is not None and not self._sync_task.done():
             # 1.7.3 没有这个保护：插件被重复 initialize 时会并行跑两个同步循环。
             logger.info("[memewiki] 自动同步任务已在运行，跳过重复启动")
             return
-        hour = int(self.config.get("auto_sync_hour", 4)) % 24
+        hour = int(self._cfg("auto_sync_hour", 4)) % 24
         logger.info(f"[memewiki] 自动同步已启用：每天 {hour:02d}:00")
         self._sync_task = asyncio.create_task(self._auto_sync_loop())
 
@@ -883,9 +1299,9 @@ class MemeWiki(Star):
         return time.strftime("%Y-%m-%d", stamp) == today and stamp.tm_hour >= hour
 
     async def _maybe_sync(self):
-        if not self.config.get("auto_sync_enable", False):
+        if not self._cfg("auto_sync_enable", False):
             return
-        hour = int(self.config.get("auto_sync_hour", 4)) % 24
+        hour = int(self._cfg("auto_sync_hour", 4)) % 24
         now = time.localtime()
         # 1.7.3 要求「正好这一小时」才同步，04:00 之后启动的进程当天永远不补，
         # 而 25 分钟一次的轮询又几乎必然错过整点。改成「到点之后」。
@@ -1142,6 +1558,30 @@ class MemeWiki(Star):
         entry = self._group_settings(scope)
         return entry.get(key, default)
 
+    @staticmethod
+    def _flat_config(cfg: Any) -> dict:
+        """把 AstrBot 的分组配置（object/items）拍平；旧扁平配置原样可用。"""
+        out: dict[str, Any] = {}
+
+        def walk(node: Any) -> None:
+            if not isinstance(node, dict):
+                return
+            for key, value in node.items():
+                if isinstance(value, dict):
+                    walk(value)
+                else:
+                    out[key] = value
+
+        walk(cfg)
+        return out
+
+    def _cfg(self, key: str, default: Any = None) -> Any:
+        """读配置：优先顶层旧键，其次分组内新键。"""
+        cfg = self.config if isinstance(self.config, dict) else {}
+        if key in cfg:
+            return cfg[key]
+        return self._flat_config(cfg).get(key, default)
+
     def _setting(self, scope: str, key: str, default: Any = None) -> Any:
         """群覆盖 → 全局状态文件根键 → 插件配置，三级取值。"""
         if scope:
@@ -1151,7 +1591,7 @@ class MemeWiki(Star):
         value = self._state.get(key)
         if value is not None:
             return value
-        return self.config.get(key, default)
+        return self._cfg(key, default)
 
     def _set_group_setting(self, scope: str, key: str, value: Any) -> None:
         groups = self._state.get("groups")
@@ -1168,6 +1608,16 @@ class MemeWiki(Star):
                 groups.pop(scope, None)
         else:
             entry[key] = value
+
+    def _set_setting(self, scope: str, key: str, value: Any) -> None:
+        """空 scope 写全局键；有 scope 写群覆盖。用于面板设置。"""
+        if scope:
+            self._set_group_setting(scope, key, value)
+            return
+        if value is None:
+            self._state.pop(key, None)
+        else:
+            self._state[key] = value
 
     def _manage_only(self, scope: str = "") -> bool:
         return self._truthy(self._setting(scope, "manage_admin_only", True), True)
@@ -2238,7 +2688,7 @@ class MemeWiki(Star):
             yield event.plain_result(f"词库里没有收录「{term}」。")
             return
 
-        mode = str(self.config.get("reply_mode") or "image").strip().lower()
+        mode = str(self._cfg("reply_mode") or "image").strip().lower()
         if mode.startswith("image") or mode.startswith("图片"):
             try:
                 # 渲染是纯 CPU 活儿（Pillow 画 1000+ 像素高），同步跑会卡住整个事件循环。
@@ -3272,7 +3722,7 @@ class MemeWiki(Star):
 
     def _guidance_text(self, scope: str = "") -> str:
         """内置使用规则：不依赖用户改人设。"""
-        custom = str(self.config.get("guidance_text") or "").strip()
+        custom = str(self._cfg("guidance_text") or "").strip()
         if custom:
             return custom
         style = self._style_of(scope)
@@ -3341,7 +3791,7 @@ class MemeWiki(Star):
                 context=SimpleNamespace(event=event, context=self.context)
             )
             tool = getattr(wst, cls_name)()
-            timeout = float(self.config.get("search_timeout", 6) or 6)
+            timeout = float(self._cfg("search_timeout", 6) or 6)
             res = await asyncio.wait_for(tool.call(shim, query=query, count=5), timeout=timeout)
             text = str(res or "").strip()
             if not text or text.startswith("Error"):
@@ -3438,13 +3888,13 @@ class MemeWiki(Star):
         legacy = self._state.get("search_enabled")
         if isinstance(legacy, bool):
             return "plugin" if legacy else "off"
-        raw = str(self.config.get("search_mode") or "").strip().lower()
+        raw = str(self._cfg("search_mode") or "").strip().lower()
         if raw in self._SEARCH_MODES:
             return raw
         # 1.5.1 之前没有 search_mode 的老配置：用两个布尔推
         if "search_fallback_enabled" in self.config or "miss_hint_enabled" in self.config:
-            fallback = bool(self.config.get("search_fallback_enabled", True))
-            hint = bool(self.config.get("miss_hint_enabled", True))
+            fallback = bool(self._cfg("search_fallback_enabled", True))
+            hint = bool(self._cfg("miss_hint_enabled", True))
             if fallback and hint:
                 return "auto"
             if fallback:
@@ -3489,7 +3939,7 @@ class MemeWiki(Star):
             yield event.plain_result(self._refuse_manage())
             return
         try:
-            max_chars = int(self.config.get("search_max_chars", 10) or 10)
+            max_chars = int(self._cfg("search_max_chars", 10) or 10)
         except (TypeError, ValueError):
             max_chars = 10
         if arg in ("auto", "on", "开", "开启", "1", "自动"):
@@ -3623,7 +4073,7 @@ class MemeWiki(Star):
     #   status="miss" —— 搜过但没结果，短期内不再重复搜（默认 3 天，避免误伤新梗）
 
     def _archive_enabled(self) -> bool:
-        return bool(self.config.get("archive_enable", True))
+        return bool(self._cfg("archive_enable", True))
 
     @staticmethod
     def _archive_days(value: Any, fallback: float) -> float:
@@ -3634,10 +4084,10 @@ class MemeWiki(Star):
         return max(0.0, days) * 86400
 
     def _archive_ttl(self) -> float:
-        return self._archive_days(self.config.get("archive_ttl_days", 90), 90.0)
+        return self._archive_days(self._cfg("archive_ttl_days", 90), 90.0)
 
     def _archive_miss_ttl(self) -> float:
-        return self._archive_days(self.config.get("archive_miss_ttl_days", 3), 3.0)
+        return self._archive_days(self._cfg("archive_miss_ttl_days", 3), 3.0)
 
     def _archive_conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self._archive_path), timeout=5.0)
@@ -3930,7 +4380,7 @@ class MemeWiki(Star):
         return "\n".join(lines)
 
     def _render_annual_report(self, scope: str, year: int) -> Path:
-        minutes = int(self.config.get("report_cache_minutes", 10) or 0)
+        minutes = int(self._cfg("report_cache_minutes", 10) or 0)
         cached = self._report_cache.get((scope, year))
         if (
             cached
@@ -4167,7 +4617,7 @@ class MemeWiki(Star):
         self._blocked_cache = data
 
     def _blocklist_on(self) -> bool:
-        return bool(self.config.get("blocklist_enable", True))
+        return bool(self._cfg("blocklist_enable", True))
 
     def _blocked_terms(self, scope: str = "") -> set[str]:
         """本群 + 全局的屏蔽词。屏蔽只影响「当没收录」，不改词库本身。"""
@@ -4251,7 +4701,7 @@ class MemeWiki(Star):
         value = self._state.get("ranking")
         if value is not None:
             return self._truthy(value, True)
-        return self._truthy(self.config.get("ranking_enable", True), True)
+        return self._truthy(self._cfg("ranking_enable", True), True)
 
     def _candidate_on(self, scope: str = "") -> bool:
         value = self._group_setting(scope, "candidate", None)
@@ -4260,7 +4710,7 @@ class MemeWiki(Star):
         value = self._state.get("candidate")
         if value is not None:
             return self._truthy(value, False)
-        return self._truthy(self.config.get("candidate_enable", False), False)
+        return self._truthy(self._cfg("candidate_enable", False), False)
 
     def _note_group_seen(self, scope: str, event) -> None:
         """只记「这个群还活着」的计数，不记发送者/原文；由 5 秒刷盘统一落库。"""
@@ -4802,7 +5252,7 @@ class MemeWiki(Star):
         )
 
     def _want_image(self) -> bool:
-        mode = str(self.config.get("reply_mode", "image") or "image").strip().lower()
+        mode = str(self._cfg("reply_mode", "image") or "image").strip().lower()
         return mode.startswith("image") or mode.startswith("图片")
 
     @staticmethod
@@ -5228,7 +5678,7 @@ class MemeWiki(Star):
         if self._SENTQ_PATTERN.search(q):
             return False
         try:
-            max_n = int(self.config.get("search_max_chars", 10) or 10)
+            max_n = int(self._cfg("search_max_chars", 10) or 10)
         except (TypeError, ValueError):
             max_n = 10
         max_n = max(2, min(max_n, 20))
@@ -5249,18 +5699,18 @@ class MemeWiki(Star):
         return None
 
     def _gate_mode(self) -> str:
-        mode = str(self.config.get("gate_mode", "llm") or "llm").strip().lower()
+        mode = str(self._cfg("gate_mode", "llm") or "llm").strip().lower()
         return mode if mode in ("llm", "rules", "off") else "llm"
 
     def _gate_timeout(self) -> float:
         try:
-            return max(0.3, min(float(self.config.get("gate_timeout", 1.2) or 1.2), 5.0))
+            return max(0.3, min(float(self._cfg("gate_timeout", 1.2) or 1.2), 5.0))
         except (TypeError, ValueError):
             return 1.2
 
     def _pick_gate_provider(self):
         """守门人用哪个 provider：配了 gate_provider_id 就用它，否则用当前对话模型。"""
-        pid = str(self.config.get("gate_provider_id") or "").strip()
+        pid = str(self._cfg("gate_provider_id") or "").strip()
         try:
             if pid:
                 return self.context.get_provider_by_id(pid)
@@ -5325,7 +5775,7 @@ class MemeWiki(Star):
         allow = bool(data.get("lookup"))
         term = str(data.get("term") or "").strip()
         try:
-            ttl = float(self.config.get("gate_cache_ttl", 600) or 600)
+            ttl = float(self._cfg("gate_cache_ttl", 600) or 600)
         except (TypeError, ValueError):
             ttl = 600.0
         self._gate_cache[key] = (now + max(0.0, ttl), allow, term)
@@ -5358,7 +5808,7 @@ class MemeWiki(Star):
     def _inject_deadline(self) -> float:
         """预查多久之内还有意义。超时的注入没用（回复早发出去了），还会污染上下文。"""
         try:
-            value = float(self.config.get("inject_deadline", 6.0))
+            value = float(self._cfg("inject_deadline", 6.0))
         except (TypeError, ValueError):
             value = 6.0
         return max(0.0, value)
@@ -5482,7 +5932,7 @@ class MemeWiki(Star):
                 logger.info(f"[memewiki] 不懂梗模式，跳过预查: {raw[:40]!r}")
                 return
             guidance_len = 0
-            if self.config.get("inject_guidance", True):
+            if self._cfg("inject_guidance", True):
                 guidance = self._guidance_text(scope)
                 if self._append_temp(req, guidance):
                     guidance_len = len(guidance)
@@ -5502,7 +5952,7 @@ class MemeWiki(Star):
             now = time.time()
             self._cache_sweep(now)
             try:
-                budget = int(self.config.get("inject_budget_chars", 1200) or 0)
+                budget = int(self._cfg("inject_budget_chars", 1200) or 0)
             except (TypeError, ValueError):
                 budget = 1200
             remaining: int | None = None if budget <= 0 else max(0, budget - guidance_len)
