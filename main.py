@@ -1494,7 +1494,10 @@ class MemeWiki(Star):
 
     @staticmethod
     def _scope_label(scope: str) -> str:
-        return "本群" if scope else "全局"
+        if not scope:
+            return "全局"
+        tail = scope.rsplit(":", 1)[-1] if ":" in scope else scope
+        return f"群 {tail}" if tail else "本群"
 
     @staticmethod
     def _backup_previous(path: Path) -> None:

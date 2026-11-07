@@ -355,7 +355,7 @@
 <script>
 (function () {
   var bridge = null;
-  var scope = localStorage.getItem("memewiki_scope") || "";
+  var scope = lsGet("memewiki_scope") || "";
   try {
     var qScope = new URLSearchParams(location.search).get("scope");
     if (qScope !== null) scope = qScope;
@@ -370,6 +370,12 @@
   var flashTimer = null;
 
   function $(id) { return document.getElementById(id); }
+  function lsGet(key) {
+    try { return window.localStorage.getItem(key); } catch (e) { return null; }
+  }
+  function lsSet(key, value) {
+    try { window.localStorage.setItem(key, value); } catch (e) { /* sandbox iframe */ }
+  }
   function esc(s) {
     return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
       return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
@@ -414,8 +420,14 @@
     });
   }
   function api(method, path, body) {
-    if (!bridge) throw new Error("bridge 不可用（请在 AstrBot WebUI 的插件页里打开）");
-    return method === "GET" ? bridge.apiGet(path) : bridge.apiPost(path, body);
+    if (!bridge) throw new Error("bridge 未启用，请从 AstrBot WebUI 的插件页打开");
+    var qi = path.indexOf("?");
+    var endpoint = qi >= 0 ? path.slice(0, qi) : path;
+    var params = {};
+    if (qi >= 0) {
+      new URLSearchParams(path.slice(qi + 1)).forEach(function (v, k) { params[k] = v; });
+    }
+    return method === "GET" ? bridge.apiGet(endpoint, params) : bridge.apiPost(endpoint, body);
   }
   function unwrap(res) {
     return res && res.data !== undefined ? res.data : res;
@@ -990,9 +1002,12 @@
     this.disabled = true;
     setStatus($("reportStatus"), "生成中…");
     try {
-      var p = unwrap(await api("POST", "report", { scope: scope, year: year }));
-      if (!p || p.status === "error") throw new Error((p && p.message) || "生成失败");
-      var src = "data:" + (p.mime || "image/png") + ";base64," + p.data;
+      var p = await api("POST", "report", { scope: scope, year: year });
+      if (p && p.status === "error") throw new Error(p.message || "生成失败");
+      var mime = (p && p.mime) || "image/png";
+      var b64 = typeof p === "string" ? p : (p && p.data);
+      if (!b64) throw new Error("生成失败：没有拿到图片数据");
+      var src = "data:" + mime + ";base64," + b64;
       $("reportImg").src = src;
       $("reportImg").style.display = "block";
       var a = $("reportDownload");
@@ -1009,7 +1024,7 @@
 
   $("scope").addEventListener("change", function () {
     scope = this.value;
-    localStorage.setItem("memewiki_scope", scope);
+    lsSet("memewiki_scope", scope);
     updateScopeHints();
     archivePage = 1;
     loadTab(activeTab);
