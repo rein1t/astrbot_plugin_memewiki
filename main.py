@@ -90,6 +90,52 @@ def _scoped_payload(glob: dict, groups: dict[str, dict]) -> dict:
         "groups": {scope: table for scope, table in groups.items() if table},
     }
 
+
+# ---------------- 2.0：群梗榜（Trie + 内存缓冲） ----------------
+# 4.29.x 有 EventMessageType.ALL；老版本没有时条件注册会失败，这里降级为
+# 只从 prefetch/指令计数（见 _watch_group_message 的注释）。
+_EVENT_ALL = getattr(getattr(filter, "EventMessageType", None), "ALL", None)
+
+
+class _TermTrie:
+    """纯标准库 Trie：最长优先、互不重叠地扫出一条消息里的已知词。"""
+
+    __slots__ = ("root",)
+
+    def __init__(self):
+        self.root: dict = {}
+
+    def add(self, term: str) -> None:
+        text = str(term or "").strip()
+        if not text:
+            return
+        node = self.root
+        for ch in text:
+            node = node.setdefault(ch, {})
+        node["\0"] = text
+
+    def match(self, text: str, limit: int = 3) -> list[str]:
+        out: list[str] = []
+        i, n = 0, len(text or "")
+        while i < n and len(out) < limit:
+            node, j, best = self.root, i, None
+            while j < n and text[j] in node:
+                node = node[text[j]]
+                j += 1
+                if "\0" in node:
+                    best = (node["\0"], j)
+            if best:
+                out.append(best[0])
+                i = best[1]
+            else:
+                i += 1
+        return out
+
+
+def _day_str(ts: float | None = None) -> str:
+    return time.strftime("%Y-%m-%d", time.localtime(ts if ts is not None else time.time()))
+
+
 # 渲染用字体：按顺序找第一个能用的（Linux Noto → Windows/macOS 常见字体）
 _FONT_CANDIDATES_REG = [
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
@@ -293,6 +339,18 @@ class MemeWiki(Star):
         self._community_path = self._data_dir / "community.db"
         self._blocked_cache: dict[str, dict[str, float]] = {}
         self._pending_confirm: dict[str, tuple[float, str]] = {}
+        # 2.0 榜单/指标/群活跃度：先写内存，5 秒批量落 community.db。
+        # 群消息旁路绝不能碰数据库，否则一条消息卡住整个事件循环。
+        self._rank_buffer: dict[tuple[str, str, str], int] = {}
+        self._group_seen_buffer: dict[str, dict] = {}
+        self._metrics: dict[str, int] = {}
+        self._metric_day: str = _day_str()
+        self._trie: _TermTrie | None = None
+        self._trie_ready = False
+        self._scope_tries: dict[str, _TermTrie] = {}
+        self._trie_building: set[str] = set()
+        self._stats_task: asyncio.Task | None = None
+        self._stats_flushing = False
         self._state: dict = {}
         self._load_state()
         self._migrate_legacy_data()
@@ -520,6 +578,10 @@ class MemeWiki(Star):
             await asyncio.to_thread(self._load_blocked_cache)
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 载入屏蔽缓存失败，按空处理: {exc}")
+        # 榜单队列每 5 秒刷一次；启动时顺手清掉 400 天前的日表（年报只要 365 天）。
+        if self._stats_task is None or self._stats_task.done():
+            self._stats_task = asyncio.create_task(self._stats_loop())
+        asyncio.create_task(asyncio.to_thread(self._cleanup_community, 400))
         # 与 _maybe_sync() 及 schema 默认值保持一致：默认关闭
         if not self.config.get("auto_sync_enable", False):
             logger.info("[memewiki] 自动同步已关闭（auto_sync_enable=false）")
@@ -935,6 +997,11 @@ class MemeWiki(Star):
         try:
             self._cache.clear()
             self._miss_cache.clear()
+            # 词条/别名变了，梗榜的匹配树必须重建，否则新词永远上不了榜。
+            self._trie = None
+            self._trie_ready = False
+            self._scope_tries.clear()
+            self._trie_building.clear()
         except Exception:  # noqa: BLE001
             pass
 
@@ -1031,6 +1098,17 @@ class MemeWiki(Star):
                 await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5)
             except Exception:  # noqa: BLE001
                 pass
+        stats_task = getattr(self, "_stats_task", None)
+        if stats_task is not None and not stats_task.done():
+            stats_task.cancel()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(
+                    asyncio.gather(stats_task, return_exceptions=True), timeout=5
+                )
+        # 热重载前把最后一个 5 秒窗口里的榜单/指标落盘。
+        if hasattr(self, "_rank_buffer"):
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(self._flush_stats_blocking)
         # 词库连接不缓存（见 _db），这里没有需要收尾的句柄
         if self._session and not self._session.closed:
             await self._session.close()
@@ -1234,6 +1312,11 @@ class MemeWiki(Star):
     def _reload_db(self) -> None:
         """同步完换库：连接不缓存，重新指向新文件即可（下次查询会重开）。"""
         self._load_local_index()
+        # 词库换了，梗榜匹配树也要在下一条消息重建。
+        self._trie = None
+        self._trie_ready = False
+        self._scope_tries.clear()
+        self._trie_building.clear()
 
     def _load_local_index(self):
         # 换库之后前缀索引与别名表都可能变，跟着一起刷新。
@@ -3255,6 +3338,29 @@ class MemeWiki(Star):
                     last_seen REAL NOT NULL DEFAULT 0,
                     msg_count INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS term_daily (
+                    scope TEXT NOT NULL,
+                    term TEXT NOT NULL,
+                    day TEXT NOT NULL,
+                    hits INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (scope, term, day)
+                );
+                CREATE TABLE IF NOT EXISTS term_meta (
+                    scope TEXT NOT NULL,
+                    term TEXT NOT NULL,
+                    first_ts REAL NOT NULL,
+                    last_ts REAL NOT NULL,
+                    total INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (scope, term)
+                );
+                CREATE INDEX IF NOT EXISTS idx_term_daily_scope_day
+                    ON term_daily(scope, day);
+                CREATE TABLE IF NOT EXISTS metric_daily (
+                    day TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    value INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (day, key)
+                );
                 """
             )
             conn.commit()
@@ -3353,6 +3459,359 @@ class MemeWiki(Star):
         finally:
             conn.close()
         return rows
+
+    # ---------------- 2.0：群活跃度 / 梗榜 / 指标 ----------------
+
+    def _ranking_on(self, scope: str = "") -> bool:
+        """群覆盖 → 全局覆盖 → 配置；面板的榜单开关写 settings.json。"""
+        value = self._group_setting(scope, "ranking", None)
+        if value is not None:
+            return self._truthy(value, True)
+        value = self._state.get("ranking")
+        if value is not None:
+            return self._truthy(value, True)
+        return self._truthy(self.config.get("ranking_enable", True), True)
+
+    def _candidate_on(self, scope: str = "") -> bool:
+        value = self._group_setting(scope, "candidate", None)
+        if value is not None:
+            return self._truthy(value, False)
+        value = self._state.get("candidate")
+        if value is not None:
+            return self._truthy(value, False)
+        return self._truthy(self.config.get("candidate_enable", False), False)
+
+    def _note_group_seen(self, scope: str, event) -> None:
+        """只记「这个群还活着」的计数，不记发送者/原文；由 5 秒刷盘统一落库。"""
+        if not scope:
+            return
+        now = time.time()
+        label = ""
+        try:
+            label = str(event.get_group_name() or "")[:80]
+        except Exception:  # noqa: BLE001
+            label = ""
+        entry = self._group_seen_buffer.get(scope)
+        if entry is None:
+            self._group_seen_buffer[scope] = {
+                "label": label,
+                "first_seen": now,
+                "last_seen": now,
+                "msg_count": 1,
+            }
+        else:
+            entry["last_seen"] = now
+            entry["msg_count"] = int(entry.get("msg_count") or 0) + 1
+            if label and not entry.get("label"):
+                entry["label"] = label
+
+    def _trie_terms_for(self, scope: str) -> tuple[_TermTrie, _TermTrie | None]:
+        """建全局树与该群小树；只读内存，调用方放进 to_thread。"""
+        global_trie = _TermTrie()
+        for title in self._titles:
+            global_trie.add(title)
+        for term in self._slang:
+            global_trie.add(term)
+        for name in self._user_terms:
+            global_trie.add(name)
+        for alias in self._aliases:
+            global_trie.add(alias)
+        scope_trie = None
+        if scope:
+            scope_trie = _TermTrie()
+            for name in self._user_terms_groups.get(scope) or {}:
+                scope_trie.add(name)
+            for alias in self._aliases_groups.get(scope) or {}:
+                scope_trie.add(alias)
+        return global_trie, scope_trie
+
+    async def _build_trie(self, scope: str) -> None:
+        key = scope or ""
+        try:
+            global_trie, scope_trie = await asyncio.to_thread(self._trie_terms_for, scope)
+            self._trie = global_trie
+            self._trie_ready = True
+            if scope and scope_trie is not None:
+                self._scope_tries[scope] = scope_trie
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 构建梗榜字典树失败: {exc}")
+        finally:
+            self._trie_building.discard(key)
+
+    def _trie_snapshot(self, scope: str) -> tuple[_TermTrie | None, _TermTrie | None]:
+        need = not self._trie_ready or (bool(scope) and scope not in self._scope_tries)
+        if need:
+            key = scope or ""
+            if key not in self._trie_building:
+                self._trie_building.add(key)
+                try:
+                    asyncio.get_running_loop().create_task(self._build_trie(scope))
+                except RuntimeError:
+                    self._trie_building.discard(key)
+        if not self._trie_ready:
+            return None, None
+        return self._trie, self._scope_tries.get(scope) if scope else None
+
+    def _buffer_ranking(self, scope: str, text: str) -> None:
+        """纯内存计数；首次使用词典树时后台建树，本条消息先不计。"""
+        if not scope or not text:
+            return
+        global_trie, scope_trie = self._trie_snapshot(scope)
+        if global_trie is None:
+            return
+        day = _day_str()
+        seen: set[str] = set()
+        for trie in (global_trie, scope_trie):
+            if trie is None:
+                continue
+            for matched in trie.match(text):
+                term = self._alias_target(matched, scope) or matched
+                if term in seen:
+                    continue
+                seen.add(term)
+                if self._is_blocked(term, scope):
+                    continue
+                key = (scope, term, day)
+                self._rank_buffer[key] = self._rank_buffer.get(key, 0) + 1
+        if len(self._rank_buffer) > 200 and not self._stats_flushing:
+            try:
+                asyncio.get_running_loop().create_task(self._flush_stats())
+            except RuntimeError:
+                pass
+
+    def _metric(self, key: str, value: int = 1) -> None:
+        """指标只加内存；由 _flush_stats 统一写 metric_daily。"""
+        if not key:
+            return
+        today = _day_str()
+        if today != self._metric_day:
+            # 跨天且上一批还没刷：直接换桶，最多丢 5 秒的计数。
+            self._metric_day = today
+            self._metrics = {}
+        self._metrics[key] = self._metrics.get(key, 0) + int(value)
+
+    def _flush_stats_blocking(self) -> None:
+        rank = self._rank_buffer
+        seen = self._group_seen_buffer
+        metrics = self._metrics
+        metric_day = self._metric_day
+        self._rank_buffer = {}
+        self._group_seen_buffer = {}
+        self._metrics = {}
+        if not rank and not seen and not metrics:
+            return
+        now = time.time()
+        conn = None
+        try:
+            conn = self._community()
+            with conn:
+                for (scope, term, day), hits in rank.items():
+                    conn.execute(
+                        "INSERT INTO term_daily(scope, term, day, hits) VALUES(?,?,?,?) "
+                        "ON CONFLICT(scope, term, day) DO UPDATE SET "
+                        "hits = hits + excluded.hits",
+                        (scope, term, day, int(hits)),
+                    )
+                    conn.execute(
+                        "INSERT INTO term_meta(scope, term, first_ts, last_ts, total) "
+                        "VALUES(?,?,?,?,?) "
+                        "ON CONFLICT(scope, term) DO UPDATE SET "
+                        "last_ts = excluded.last_ts, total = total + excluded.total",
+                        (scope, term, now, now, int(hits)),
+                    )
+                for scope, info in seen.items():
+                    conn.execute(
+                        "INSERT INTO group_meta(scope, label, first_seen, last_seen, msg_count) "
+                        "VALUES(?,?,?,?,?) "
+                        "ON CONFLICT(scope) DO UPDATE SET "
+                        "last_seen = excluded.last_seen, "
+                        "msg_count = group_meta.msg_count + excluded.msg_count, "
+                        "label = CASE WHEN excluded.label <> '' THEN excluded.label "
+                        "ELSE group_meta.label END, "
+                        "first_seen = CASE WHEN group_meta.first_seen <= 0 "
+                        "THEN excluded.first_seen ELSE group_meta.first_seen END",
+                        (
+                            scope,
+                            str(info.get("label") or ""),
+                            float(info.get("first_seen") or now),
+                            float(info.get("last_seen") or now),
+                            int(info.get("msg_count") or 0),
+                        ),
+                    )
+                for key, value in metrics.items():
+                    conn.execute(
+                        "INSERT INTO metric_daily(day, key, value) VALUES(?,?,?) "
+                        "ON CONFLICT(day, key) DO UPDATE SET "
+                        "value = value + excluded.value",
+                        (metric_day, key, int(value)),
+                    )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 榜单/指标落库失败，缓冲已并回: {exc}")
+            for key, value in rank.items():
+                self._rank_buffer[key] = self._rank_buffer.get(key, 0) + value
+            for scope, info in seen.items():
+                old = self._group_seen_buffer.get(scope)
+                if old is None:
+                    self._group_seen_buffer[scope] = dict(info)
+                else:
+                    old["msg_count"] = int(old.get("msg_count") or 0) + int(info.get("msg_count") or 0)
+                    old["last_seen"] = max(float(old.get("last_seen") or 0), float(info.get("last_seen") or 0))
+                    if not old.get("label"):
+                        old["label"] = info.get("label") or ""
+            for key, value in metrics.items():
+                self._metrics[key] = self._metrics.get(key, 0) + value
+        finally:
+            if conn is not None:
+                conn.close()
+
+    async def _flush_stats(self) -> None:
+        if self._stats_flushing:
+            return
+        self._stats_flushing = True
+        try:
+            await asyncio.to_thread(self._flush_stats_blocking)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 榜单刷盘异常: {exc}")
+        finally:
+            self._stats_flushing = False
+
+    async def _stats_loop(self) -> None:
+        while True:
+            try:
+                await asyncio.sleep(5)
+                await self._flush_stats()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[memewiki] 榜单后台上报异常: {exc}")
+
+    def _cleanup_community(self, keep_days: int = 400) -> None:
+        cutoff = _day_str(time.time() - max(1, keep_days) * 86400)
+        conn = None
+        try:
+            conn = self._community()
+            with conn:
+                conn.execute("DELETE FROM term_daily WHERE day < ?", (cutoff,))
+                conn.execute(
+                    "DELETE FROM metric_daily WHERE day < ?",
+                    (_day_str(time.time() - 90 * 86400),),
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 清理榜单旧数据失败: {exc}")
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def _ranking_rows(self, scope: str, days: int) -> tuple[list[dict], int, int]:
+        """返回 (Top 行, 总捕捉次数, 涉及词数)；days<=0 表示全部。"""
+        cutoff_day = _day_str(time.time() - days * 86400) if days > 0 else ""
+        cutoff_ts = time.time() - days * 86400 if days > 0 else 0.0
+        sql = (
+            "SELECT d.term AS term, SUM(d.hits) AS hits, m.first_ts AS first_ts, "
+            "m.total AS total FROM term_daily d "
+            "LEFT JOIN term_meta m ON m.scope = d.scope AND m.term = d.term "
+            "WHERE d.scope = ?"
+        )
+        args: list[Any] = [scope]
+        if cutoff_day:
+            sql += " AND d.day >= ?"
+            args.append(cutoff_day)
+        sql += " GROUP BY d.term ORDER BY hits DESC LIMIT 60"
+        rows: list[dict] = []
+        total = 0
+        conn = None
+        try:
+            conn = self._community()
+            for row in conn.execute(sql, tuple(args)).fetchall():
+                term = str(row["term"])
+                hits = int(row["hits"] or 0)
+                if self._is_blocked(term, scope):
+                    continue
+                total += hits
+                rows.append(
+                    {
+                        "term": term,
+                        "hits": hits,
+                        "first_ts": float(row["first_ts"] or 0),
+                        "new": bool(cutoff_ts and float(row["first_ts"] or 0) >= cutoff_ts),
+                    }
+                )
+        finally:
+            if conn is not None:
+                conn.close()
+        return rows[:10], total, len(rows)
+
+    @filter.command("梗榜")
+    async def rank_cmd(self, event: AstrMessageEvent):
+        scope = self._scope_of(event)
+        if not scope:
+            yield event.plain_result("梗榜按群统计，私聊里看不到；去群里发 /梗榜。")
+            return
+        raw = re.sub(r"^/?梗榜\\s*", "", (event.message_str or "").strip())
+        arg = raw.strip()
+        if arg in ("总", "全部", "all"):
+            days, label = 0, "全部时间"
+        elif arg in ("月", "30", "30天"):
+            days, label = 30, "近 30 天"
+        else:
+            days, label = 7, "近 7 天"
+        rows, total, terms = await asyncio.to_thread(self._ranking_rows, scope, days)
+        if not rows:
+            yield event.plain_result("这几天还没捕捉到梗，多聊点带梗的。")
+            return
+        lines = [f"本群{label}梗榜"]
+        for idx, row in enumerate(rows, 1):
+            suffix = "（新）" if row.get("new") else ""
+            lines.append(f"{idx}. {row['term']} · {row['hits']} 次{suffix}")
+        lines.append("")
+        lines.append(f"共捕捉 {total} 次，涉及 {terms} 个梗。")
+        self._metric("lookup.cmd")
+        yield event.plain_result("\\n".join(lines))
+
+    @staticmethod
+    def _is_self(event) -> bool:
+        try:
+            return str(event.get_sender_id()) == str(event.get_self_id())
+        except Exception:  # noqa: BLE001
+            return False
+
+    async def _watch_group_message(self, event) -> None:
+        """群消息旁路：只做内存操作；建树/落库都在后台任务里。"""
+        try:
+            scope = self._scope_of(event)
+            if not scope:
+                return
+            if self._is_self(event):
+                return
+            text = str(getattr(event, "message_str", "") or "").strip()
+            if not text or text.startswith("/"):
+                return
+            try:
+                max_chars = int(self._setting(scope, "ranking_scan_max_chars", 80) or 80)
+            except (TypeError, ValueError):
+                max_chars = 80
+            if max_chars > 0 and len(text) > max_chars:
+                return
+            self._note_group_seen(scope, event)
+            if self._ranking_on(scope):
+                self._buffer_ranking(scope, text)
+            if self._candidate_on(scope) and hasattr(self, "_buffer_candidates"):
+                self._buffer_candidates(scope, text)
+        except Exception as exc:  # noqa: BLE001
+            # 旁路永远不能把主消息流程搞挂；出错只记 debug，不刷屏。
+            logger.debug(f"[memewiki] 群消息旁路异常: {exc}")
+
+    if _EVENT_ALL is not None:
+
+        @filter.event_message_type(_EVENT_ALL)
+        async def watch_group_message(self, event: AstrMessageEvent):
+            await self._watch_group_message(event)
+
+    else:
+
+        async def watch_group_message(self, event: AstrMessageEvent):
+            # 老 AstrBot 没有 EventMessageType.ALL：只能从 prefetch/指令里补计数。
+            await self._watch_group_message(event)
 
     def _normalize_query(self, query: str) -> str:
         """把「杂鱼杂鱼」「666666」「已取餐已取餐」这类重复折叠成基词，便于命中缓存。
@@ -3611,6 +4070,7 @@ class MemeWiki(Star):
         """消息像梗查询时，先查好注入上下文，避免模型硬猜；同时注入内置用法。"""
         try:
             scope = self._scope_of(event)
+            self._metric("prefetch.total")
             if self.config.get("inject_guidance", True):
                 if self._append_temp(req, self._guidance_text()):
                     logger.info("[memewiki] 已注入内置用法说明")
@@ -3648,6 +4108,8 @@ class MemeWiki(Star):
             fast_ms = (time.time() - t_fast) * 1000
             if fast_text:
                 if self._inject(req, self._dict_hint(query, fast_text), f"本地命中 {query}"):
+                    self._metric("prefetch.local")
+                    self._metric("inject.chars", len(fast_text))
                     logger.info(
                         f"[memewiki] 预查命中并注入: {query}"
                         f" ({len(fast_text)} 字, 本地 {fast_ms:.0f}ms)"
@@ -3667,6 +4129,8 @@ class MemeWiki(Star):
                     )
                     if not injected:
                         return
+                    self._metric("prefetch.archive")
+                    self._metric("inject.chars", len(arch["hint"]))
                     logger.info(
                         f"[memewiki] 档案命中，跳过联网: {query}"
                         f"（{arch['age'] / 86400:.0f} 天前，{len(arch['hint'])} 字，"
@@ -3689,6 +4153,7 @@ class MemeWiki(Star):
                         logger.info(f"[memewiki] 闸门想拦，但本地有这个词，直接用: {query}")
                     return
                 self._miss_cache[(scope, query)] = now + self._MISS_TTL
+                self._metric("prefetch.gate_blocked")
                 logger.info(
                     f"[memewiki] 闸门拦下（规则），跳过联网: {query}（{len(raw)} 字）"
                 )
@@ -3724,6 +4189,7 @@ class MemeWiki(Star):
                             )
                         return
                     self._miss_cache[(scope, query)] = now + self._MISS_TTL
+                    self._metric("prefetch.gate_blocked")
                     logger.info(f"[memewiki] 闸门拦下（LLM），已取消联网: {query}")
                     return
                 else:
@@ -3745,6 +4211,7 @@ class MemeWiki(Star):
                     )
                     return
                 if self._inject(req, hint, f"联网结果 {query}"):
+                    self._metric("inject.chars", len(hint))
                     logger.info(f"[memewiki] 注入上下文: {query}（{len(hint)} 字）")
                 else:
                     logger.warning(f"[memewiki] 注入了但没进去，模型看不到「{query}」的资料")
@@ -3802,6 +4269,7 @@ class MemeWiki(Star):
             return ""
         cost_ms = (time.time() - t0) * 1000
         if not text or text.startswith(MISS_SENTINEL):
+            self._metric("prefetch.miss")
             self._miss_cache[(scope, query)] = now + self._MISS_TTL
             if mode == "off":
                 logger.info(f"[memewiki] 预查未命中: {query}，不联网（模式={mode}）")
@@ -3817,6 +4285,7 @@ class MemeWiki(Star):
                 else:
                     logger.info(f"[memewiki] 搜索结果像另一件事，不入档: {query}")
                 logger.info(f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)，搜索兜底命中")
+                self._metric("prefetch.online")
                 return self._search_hint(query, ref)
             # 存档里还有更早的「搜到过」，虽然过期了，总比什么都没有强
             stale = self._archive_get(query, None) if self._archive_enabled() else None
@@ -3839,5 +4308,6 @@ class MemeWiki(Star):
             )
             return ""
         logger.info(f"[memewiki] 预查命中: {query} ({len(text)} 字, {cost_ms:.0f}ms)")
+        self._metric("prefetch.online")
         self._archive_put(query, text, "dict")
         return self._dict_hint(query, text)

@@ -40,6 +40,9 @@ def _load_main_probes():
         "_truthy", "_group_settings", "_group_setting", "_setting",
         "_set_group_setting", "_manage_only", "_may_manage", "_refuse_manage",
         "_actor_label", "_actor_suffix",
+        "_ranking_on", "_candidate_on", "_note_group_seen", "_trie_terms_for",
+        "_trie_snapshot", "_buffer_ranking", "_metric", "_flush_stats_blocking",
+        "_cleanup_community", "_ranking_rows", "_day_str",
     }
     wanted_constants = {
         "_EDGE_CHARS", "_AT_MENTION", "_WAKE_WORDS", "_ASK_PATTERN",
@@ -49,6 +52,9 @@ def _load_main_probes():
         "CACHE_TTL", "CACHE_MAX",
     }
     helpers = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted_methods]
+    module_classes = [
+        n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "_TermTrie"
+    ]
     module_consts = []
     for node in tree.body:
         if isinstance(node, ast.Assign):
@@ -68,10 +74,12 @@ def _load_main_probes():
     ns = {"os": os, "Path": Path, "contextlib": contextlib, "time": time,
           "re": re, "sqlite3": sqlite3, "asyncio": asyncio, "json": json,
           "logger": mock.Mock()}
-    exec(compile(ast.Module(body=module_consts + helpers + [probe], type_ignores=[]), str(MAIN_PATH), "exec"), ns)
+    exec(compile(ast.Module(body=module_consts + helpers + module_classes + [probe], type_ignores=[]), str(MAIN_PATH), "exec"), ns)
     for helper in helpers:
         setattr(ns["Probe"], helper.name, staticmethod(ns[helper.name]))
     ns["Probe"]._prefix_cache = None
+    if "_TermTrie" in ns:
+        ns["Probe"]._TermTrie = ns["_TermTrie"]
     return ns["Probe"]
 
 
