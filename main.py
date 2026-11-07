@@ -289,6 +289,10 @@ class MemeWiki(Star):
         self._state_path = self._data_dir / "settings.json"
         # 联网结果留档：单独一个库，不跟 memes.db 混——那个每次同步会被整体重建。
         self._archive_path = self._data_dir / "search_archive.db"
+        # 2.0 群维度统计（屏蔽/榜单/候选/指标/同步日志）：只增不改，删了只丢这些数据。
+        self._community_path = self._data_dir / "community.db"
+        self._blocked_cache: dict[str, dict[str, float]] = {}
+        self._pending_confirm: dict[str, tuple[float, str]] = {}
         self._state: dict = {}
         self._load_state()
         self._migrate_legacy_data()
@@ -332,6 +336,9 @@ class MemeWiki(Star):
             ("/astrbot_plugin_memewiki/aliases/save", self._api_aliases_save, ["POST"], "新增或更新别名"),
             ("/astrbot_plugin_memewiki/aliases/delete", self._api_aliases_delete, ["POST"], "删除别名"),
             ("/astrbot_plugin_memewiki/titles", self._api_titles_search, ["GET"], "按关键词搜词库标题"),
+            ("/astrbot_plugin_memewiki/blocked", self._api_blocked_list, ["GET"], "列出屏蔽词"),
+            ("/astrbot_plugin_memewiki/blocked/add", self._api_blocked_add, ["POST"], "屏蔽一个词"),
+            ("/astrbot_plugin_memewiki/blocked/remove", self._api_blocked_remove, ["POST"], "取消屏蔽"),
         ]
         for route, handler, methods, desc in routes:
             try:
@@ -480,9 +487,39 @@ class MemeWiki(Star):
         items = self._search_titles(q, 12) if q else []
         return jsonify({"status": "ok", "query": q, "count": len(items), "items": items})
 
+    # ---------------- WebUI：屏蔽词接口 ----------------
+
+    async def _api_blocked_list(self):
+        scope = _valid_scope(str(request.args.get("scope") or ""))
+        rows = await asyncio.to_thread(self._blocked_rows, scope)
+        return jsonify({"status": "ok", "scope": scope, "count": len(rows), "items": rows})
+
+    async def _api_blocked_add(self):
+        data = (await request.get_json(silent=True)) or {}
+        scope = _valid_scope(str(data.get("scope") or ""))
+        term = str(data.get("term") or "").strip()
+        if not term or len(term) > 40:
+            return jsonify({"status": "error", "message": "屏蔽词要 1–40 个字"}), 400
+        added = await asyncio.to_thread(self._block_add, scope, term)
+        logger.info(f"[memewiki] WebUI 屏蔽「{term}」scope={scope or '-'}")
+        return jsonify({"status": "ok", "added": added, "scope": scope, "term": term})
+
+    async def _api_blocked_remove(self):
+        data = (await request.get_json(silent=True)) or {}
+        scope = _valid_scope(str(data.get("scope") or ""))
+        term = str(data.get("term") or "").strip()
+        if not term:
+            return jsonify({"status": "error", "message": "要填屏蔽词"}), 400
+        removed = await asyncio.to_thread(self._block_remove, scope, term)
+        return jsonify({"status": "ok", "removed": removed, "scope": scope, "term": term})
+
     # ---------------- 每天自动同步 ----------------
 
     async def initialize(self):
+        try:
+            await asyncio.to_thread(self._load_blocked_cache)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 载入屏蔽缓存失败，按空处理: {exc}")
         # 与 _maybe_sync() 及 schema 默认值保持一致：默认关闭
         if not self.config.get("auto_sync_enable", False):
             logger.info("[memewiki] 自动同步已关闭（auto_sync_enable=false）")
@@ -765,6 +802,98 @@ class MemeWiki(Star):
                 return target
         return self._aliases.get(alias) or ""
 
+    # ---------------- 2.0：群设置 / 管理权限 ----------------
+
+    @staticmethod
+    def _truthy(value: Any, default: bool = True) -> bool:
+        if value is None:
+            return default
+        if isinstance(value, bool):
+            return value
+        text = str(value).strip().lower()
+        if text in ("1", "true", "yes", "on", "开", "是"):
+            return True
+        if text in ("0", "false", "no", "off", "关", "否", ""):
+            return False
+        return default
+
+    def _group_settings(self, scope: str) -> dict:
+        groups = self._state.get("groups")
+        if not isinstance(groups, dict):
+            return {}
+        entry = groups.get(scope)
+        return entry if isinstance(entry, dict) else {}
+
+    def _group_setting(self, scope: str, key: str, default: Any = None) -> Any:
+        if not scope:
+            return default
+        entry = self._group_settings(scope)
+        return entry.get(key, default)
+
+    def _setting(self, scope: str, key: str, default: Any = None) -> Any:
+        """群覆盖 → 全局状态文件根键 → 插件配置，三级取值。"""
+        if scope:
+            value = self._group_setting(scope, key, None)
+            if value is not None:
+                return value
+        value = self._state.get(key)
+        if value is not None:
+            return value
+        return self.config.get(key, default)
+
+    def _set_group_setting(self, scope: str, key: str, value: Any) -> None:
+        groups = self._state.get("groups")
+        if not isinstance(groups, dict):
+            groups = {}
+            self._state["groups"] = groups
+        entry = groups.get(scope)
+        if not isinstance(entry, dict):
+            entry = {}
+            groups[scope] = entry
+        if value is None:
+            entry.pop(key, None)
+            if not entry:
+                groups.pop(scope, None)
+        else:
+            entry[key] = value
+
+    def _manage_only(self, scope: str = "") -> bool:
+        return self._truthy(self._setting(scope, "manage_admin_only", True), True)
+
+    def _may_manage(self, event, scope: str = "") -> bool:
+        if not self._manage_only(scope):
+            return True
+        try:
+            return bool(event.is_admin())
+        except Exception:  # noqa: BLE001
+            return False
+
+    @staticmethod
+    def _refuse_manage() -> str:
+        return (
+            "这条指令只有管理员能用。管理员可在插件配置里关闭「管理类指令仅管理员」，"
+            "或在群里发 `/梗权限 管理 所有人`。"
+        )
+
+    @staticmethod
+    def _actor_label(event) -> str:
+        try:
+            name = str(event.get_sender_name() or "").strip()
+        except Exception:  # noqa: BLE001
+            name = ""
+        if name:
+            return name
+        try:
+            uid = str(event.get_sender_id() or "")
+        except Exception:  # noqa: BLE001
+            uid = ""
+        return f"ID …{uid[-4:]}" if uid else "某位群友"
+
+    def _actor_suffix(self, event, scope: str = "") -> str:
+        if self._manage_only(scope):
+            return ""
+        return f"\n（操作者：{self._actor_label(event)}）"
+
     def _load_user_terms(self) -> dict[str, dict]:
         try:
             data = json.loads(self._terms_path.read_text(encoding="utf-8-sig"))
@@ -814,6 +943,8 @@ class MemeWiki(Star):
         q = (query or "").strip()
         if not q:
             return None
+        if self._is_blocked(q, scope):
+            return None
         tables = []
         if scope:
             group = self._user_terms_groups.get(scope) or {}
@@ -822,10 +953,12 @@ class MemeWiki(Star):
         if self._user_terms:
             tables.append(self._user_terms)
         for table in tables:
-            if q in table:
+            if q in table and not self._is_blocked(q, scope):
                 return q, table[q]
             best = None
             for name in table:
+                if self._is_blocked(name, scope):
+                    continue
                 if len(name) >= 2 and name in q:
                     if best is None or len(name) > len(best):
                         best = name
@@ -931,13 +1064,17 @@ class MemeWiki(Star):
         q = query.strip()
         if not q:
             return None
+        if self._is_blocked(q, scope):
+            return None
         # 随包群梗表是全局只读数据（2.0 不按群拆），scope 参数只为统一签名。
-        if q in self._slang:
+        if q in self._slang and not self._is_blocked(q, scope):
             return self._slang[q]
         # 1.7.3 按字典序首个命中就返回：同一句里能命中多个词时结果不稳定。
         # 改成取最长命中，和 _find_user_term 的规则一致。
         best: tuple[str, str] | None = None
         for term, meaning in self._slang.items():
+            if self._is_blocked(term, scope):
+                continue
             if term and len(term) >= 2 and (term in q or q in term):
                 if best is None or len(term) > len(best[0]):
                     best = (term, meaning)
@@ -1257,14 +1394,16 @@ class MemeWiki(Star):
 
     _PREFIX_SKIP = {"你好", "您好", "拜拜", "再见", "谢谢", "哈哈", "嘿嘿", "在吗", "晚安"}
 
-    def _prefix_candidates(self, query: str, limit: int = 6) -> list[str]:
+    def _prefix_candidates(self, query: str, limit: int = 6, scope: str = "") -> list[str]:
         """消息是条目的前半截：`妈妈` → [妈妈契约, 妈妈生的, …]。
 
         寒暄与闲聊词直接排除——否则「你好」「哈哈」天天出现，会把不相干的条目
-        塞进上下文。
+        塞进上下文。被屏蔽的词等同未收录，不进入候选。
         """
         q = (query or "").strip()
         if not (2 <= len(q) <= 8):
+            return []
+        if self._is_blocked(q, scope):
             return []
         if q in self._PREFIX_SKIP or q in self._CHAT_EXACT or q in self._STOP_WORDS:
             return []
@@ -1272,7 +1411,12 @@ class MemeWiki(Star):
             return []
         if self._SENTQ_PATTERN.search(q) or self._DEREF_PATTERN.match(q):
             return []
-        return self._prefix_index().get(q, [])[:limit]
+        items = [
+            title
+            for title in self._prefix_index().get(q, [])
+            if not self._is_blocked(title, scope)
+        ]
+        return items[:limit]
 
     @staticmethod
     def _extract_reason(text: str) -> str:
@@ -1284,27 +1428,34 @@ class MemeWiki(Star):
             return f"太长({len(t)} 字)"
         return f"不像词条({t[:20]!r})"
 
-    def _local_match(self, query: str) -> str | None:
+    def _local_match(self, query: str, scope: str = "") -> str | None:
         """只认完整梗名：消息里必须出现完整标题，反过来（消息是标题前缀）不算。
 
         例：「你是什么」不能命中「你是什么冠军」；「你说你是什么冠军」可以。
+        被屏蔽的标题跳过，继续找次长的——等同词库里没有这一条。
         """
         q = (query or "").strip()
         if not q:
+            return None
+        if self._is_blocked(q, scope):
             return None
 
         conn = self._db()
         if conn is not None:
             try:
                 row = conn.execute("SELECT title FROM memes WHERE title = ?", (q,)).fetchone()
-                if row:
+                if row and not self._is_blocked(row[0], scope):
                     return row[0]
-                row = conn.execute(
+                rows = conn.execute(
                     "SELECT title FROM memes WHERE length(title) >= 2 AND instr(?, title) > 0 "
-                    "ORDER BY length(title) DESC LIMIT 1",
+                    "ORDER BY length(title) DESC LIMIT 20",
                     (q,),
-                ).fetchone()
-                return row[0] if row else None
+                ).fetchall()
+                for row in rows:
+                    title = row[0]
+                    if title and not self._is_blocked(title, scope):
+                        return title
+                return None
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[memewiki] 查词库失败: {exc}")
                 return None
@@ -1313,10 +1464,12 @@ class MemeWiki(Star):
 
         if not self._titles:
             return None
-        if q in self._titles:
+        if q in self._titles and not self._is_blocked(q, scope):
             return q
         best = None
         for title in self._titles:
+            if self._is_blocked(title, scope):
+                continue
             if len(title) >= 2 and title in q:
                 if best is None or len(title) > len(best):
                     best = title
@@ -1516,11 +1669,15 @@ class MemeWiki(Star):
         lines.append(data.get("custom") or f"cnmeme.wiki/词条/{data['slug']}")
         return "\n".join(lines)
 
-    async def _search_online(self, query: str, strict: bool = False) -> dict | None:
+    async def _search_online(self, query: str, strict: bool = False, scope: str = "") -> dict | None:
         data = await self._api_get(API_BASE, {"q": query, "limit": 5})
         if not data:
             return None
         items = data.get("items") or []
+        # 屏蔽词等同未收录：联网结果里同名条目直接剔除，别把屏蔽词又带回来。
+        items = [
+            it for it in items if not self._is_blocked(str(it.get("title") or ""), scope)
+        ]
         if not items:
             return None
 
@@ -1557,9 +1714,9 @@ class MemeWiki(Star):
             extra = [t for t in others if t][:3] or None
         return self._entry_data(item, q, note, extra)
 
-    async def _local_lookup(self, query: str, strict: bool = False) -> dict | None:
+    async def _local_lookup(self, query: str, strict: bool = False, scope: str = "") -> dict | None:
         """本地词库命中则秒回；命中但库里没正文时才补一次 API。"""
-        title = self._local_match(query)
+        title = self._local_match(query, scope=scope)
         if not title:
             return None
 
@@ -1593,14 +1750,16 @@ class MemeWiki(Star):
         return self._entry_data(item, query, note)
 
     async def _find(self, query: str, strict: bool = False, scope: str = "") -> dict | None:
+        if self._is_blocked(query, scope):
+            return None
         hit = self._find_user_term(query, scope=scope)
         if hit:
             name, entry = hit
             return self._user_term_data(name, entry)
-        local = await self._local_lookup(query, strict=strict)
+        local = await self._local_lookup(query, strict=strict, scope=scope)
         if local:
             return local
-        return await self._search_online(query, strict=strict)
+        return await self._search_online(query, strict=strict, scope=scope)
 
     @staticmethod
     def _split_sections(text: str) -> dict[str, str]:
@@ -1779,8 +1938,8 @@ class MemeWiki(Star):
                 name = name[2:].strip()
             if not is_global and not scope:
                 is_global = True   # 私聊没有“本群”，只能操作全局
-            if not event.is_admin():
-                yield event.plain_result("删除黑话只有管理员能用。")
+            if not self._may_manage(event, scope):
+                yield event.plain_result(self._refuse_manage())
                 return
             bucket = self._user_terms if is_global else self._terms_bucket(scope)
             async with self._terms_lock:
@@ -1794,8 +1953,14 @@ class MemeWiki(Star):
                 yield event.plain_result(f"{where}没有「{name}」这条黑话。")
                 return
             self._invalidate_term_cache()
+            if not self._manage_only(scope):
+                logger.info(
+                    f"[memewiki] 删除黑话「{name}」by {self._actor_label(event)} "
+                    f"scope={scope or '-'}"
+                )
             yield event.plain_result(
                 f"已删除{'全局' if is_global else '本群'}黑话「{name}」。"
+                + self._actor_suffix(event, scope)
             )
             return
 
@@ -1805,8 +1970,8 @@ class MemeWiki(Star):
         if not raw:
             yield event.plain_result("还差内容。格式：/黑话 [全局] <名称> <含义>")
             return
-        if is_global and not event.is_admin():
-            yield event.plain_result("写全局黑话只有管理员能用。")
+        if is_global and not self._may_manage(event, scope):
+            yield event.plain_result(self._refuse_manage())
             return
         if not is_global and not scope:
             is_global = True
@@ -1899,8 +2064,8 @@ class MemeWiki(Star):
                 alias = alias[2:].strip()
             if not is_global and not scope:
                 is_global = True
-            if not event.is_admin():
-                yield event.plain_result("删除别名只有管理员能用。")
+            if not self._may_manage(event, scope):
+                yield event.plain_result(self._refuse_manage())
                 return
             bucket = self._aliases if is_global else self._aliases_bucket(scope)
             async with self._aliases_lock:
@@ -1916,6 +2081,7 @@ class MemeWiki(Star):
             logger.info(f"[memewiki] 删除别名: {alias}（原指向 {target}）scope={scope or '-'}")
             yield event.plain_result(
                 f"已删除{'全局' if is_global else '本群'}别名「{alias}」（原来指向「{target}」）。"
+                + self._actor_suffix(event, scope)
             )
             return
 
@@ -1950,8 +2116,8 @@ class MemeWiki(Star):
             yield event.plain_result(f"词库里没有「{target}」这个标题，别名就没法指过去。{hint}")
             return
 
-        if is_global and not event.is_admin():
-            yield event.plain_result("设置全局别名只有管理员能用。")
+        if is_global and not self._may_manage(event, scope):
+            yield event.plain_result(self._refuse_manage())
             return
 
         uid, nick = self._sender_identity(event)
@@ -1969,6 +2135,7 @@ class MemeWiki(Star):
         yield event.plain_result(
             f"已{'更新' if existed else '记下'}{where}别名「{alias}」→「{target}」\n"
             f"以后有人只说「{alias}」，就按「{target}」这条词条理解。共 {len(bucket)} 条{where}别名。"
+            + self._actor_suffix(event, scope)
         )
 
     # ---------------- 检索存档 ----------------
@@ -1977,15 +2144,46 @@ class MemeWiki(Star):
     async def archive_cmd(self, event: AstrMessageEvent):
         """看联网结果的本地档案：/梗档案 | /梗档案 <词> | /梗档案 清空（管理员）"""
         raw = re.sub(r"^/?梗档案\s*", "", (event.message_str or "").strip()).strip()
+        scope = self._scope_of(event)
         if raw in ("清空", "clear", "清"):
-            if not event.is_admin():
-                yield event.plain_result("清空档案只有管理员能用。")
+            if not self._may_manage(event, scope):
+                yield event.plain_result(self._refuse_manage())
                 return
+            key = (scope, "archive_clear")
+            pending = self._pending_confirm.get(key)
+            if not pending or pending[0] < time.time() or pending[1] != "archive_clear":
+                self._pending_confirm[key] = (time.time() + 30, "archive_clear")
+                yield event.plain_result(
+                    "清空会删掉全部检索存档，且不可恢复。\n"
+                    "30 秒内再发一次 `/梗档案 清空` 确认；不想删就忽略这条。"
+                )
+                return
+            self._pending_confirm.pop(key, None)
             removed = await asyncio.to_thread(self._archive_clear)
             if removed < 0:
                 yield event.plain_result("清空失败，看日志吧。")
                 return
-            yield event.plain_result(f"已清空 {removed} 条检索存档。")
+            logger.info(
+                f"[memewiki] 清空检索存档 {removed} 条 by {self._actor_label(event)} "
+                f"scope={scope or '-'}"
+            )
+            yield event.plain_result(
+                f"已清空 {removed} 条检索存档。" + self._actor_suffix(event, scope)
+            )
+            return
+
+        if raw in ("确认", "confirm"):
+            key = (scope, "archive_clear")
+            pending = self._pending_confirm.get(key)
+            if pending and pending[0] >= time.time():
+                self._pending_confirm.pop(key, None)
+                removed = await asyncio.to_thread(self._archive_clear)
+                if removed < 0:
+                    yield event.plain_result("清空失败，看日志吧。")
+                    return
+                yield event.plain_result(f"已清空 {removed} 条检索存档。")
+                return
+            yield event.plain_result("没有待确认的清空操作（或已超过 30 秒）。")
             return
 
         stats = await asyncio.to_thread(self._archive_stats)
@@ -2025,6 +2223,178 @@ class MemeWiki(Star):
                 lines.append(f"· {row['term']}{tag} {when}，复用 {row['hits']} 次")
         lines.append("用法：/梗档案 <词> 看单条；/梗档案 清空 全删（管理员）")
         yield event.plain_result("\n".join(lines))
+
+    # ---------------- 2.0：屏蔽 / 权限指令 ----------------
+
+    @filter.command("梗屏蔽")
+    async def block_cmd(self, event: AstrMessageEvent):
+        """屏蔽词：/梗屏蔽 <词> | 全局 <词> | 列表 | 删除 <词> | 删除 全局 <词>"""
+        raw = re.sub(r"^/?梗屏蔽\s*", "", (event.message_str or "").strip()).strip()
+        scope = self._scope_of(event)
+
+        def usage() -> str:
+            return (
+                "用法：\n"
+                "/梗屏蔽 <词>          本群不再认这个词\n"
+                "/梗屏蔽 全局 <词>     全群屏蔽（管理员，需确认）\n"
+                "/梗屏蔽 列表          看本群 + 全局\n"
+                "/梗屏蔽 删除 <词>     取消本群屏蔽\n"
+                "/梗屏蔽 删除 全局 <词>  取消全局屏蔽（管理员）"
+            )
+
+        if not raw or raw in ("帮助", "help", "用法"):
+            yield event.plain_result(usage())
+            return
+
+        if not self._blocklist_on():
+            if raw not in ("列表", "list"):
+                yield event.plain_result(
+                    "屏蔽功能已在插件配置里关闭（blocklist_enable=false），先打开再用。"
+                )
+                return
+
+        if raw in ("列表", "list"):
+            rows = await asyncio.to_thread(self._blocked_rows, scope)
+            if not rows:
+                yield event.plain_result("本群和全局都还没有屏蔽词。")
+                return
+            lines = ["屏蔽词："]
+            for row in rows[:60]:
+                tag = "全局" if row["global"] else "本群"
+                lines.append(f"· [{tag}] {row['term']}")
+            if len(rows) > 60:
+                lines.append(f"…… 还有 {len(rows) - 60} 条")
+            lines.append("被屏蔽的词按「词库没收录」处理：不注入、不查询、不进榜单和候选。")
+            yield event.plain_result("\n".join(lines))
+            return
+
+        if raw in ("确认", "confirm"):
+            key = (scope, "block_global")
+            pending = self._pending_confirm.get(key)
+            if not pending or pending[0] < time.time():
+                yield event.plain_result("没有待确认的全局屏蔽（或已超过 30 秒）。")
+                return
+            self._pending_confirm.pop(key, None)
+            term = str(pending[2]) if len(pending) > 2 else ""
+            if not term:
+                yield event.plain_result("待确认内容已失效，请重新发一次。")
+                return
+            added = await asyncio.to_thread(self._block_add, "", term)
+            logger.info(
+                f"[memewiki] 全局屏蔽「{term}」by {self._actor_label(event)} "
+                f"scope={scope or '-'}"
+            )
+            yield event.plain_result(
+                f"已全局屏蔽「{term}」。" + ("（原来就在）" if not added else "")
+                + self._actor_suffix(event, scope)
+            )
+            return
+
+        if raw.startswith("删除") or raw.startswith("删 "):
+            term = re.sub(r"^删除?\s*", "", raw).strip()
+            is_global = term.startswith("全局") and (term == "全局" or term[2:3].isspace())
+            if is_global:
+                term = term[2:].strip()
+            if not term:
+                yield event.plain_result("还差要取消屏蔽的词。格式：/梗屏蔽 删除 <词>")
+                return
+            if is_global and not self._may_manage(event, scope):
+                yield event.plain_result(self._refuse_manage())
+                return
+            if not is_global and scope and not self._may_manage(event, scope):
+                yield event.plain_result(self._refuse_manage())
+                return
+            removed = await asyncio.to_thread(self._block_remove, "" if is_global else scope, term)
+            if not removed:
+                where = "全局" if is_global else "本群"
+                yield event.plain_result(f"{where}没有屏蔽「{term}」。")
+                return
+            yield event.plain_result(
+                f"已取消{'全局' if is_global else '本群'}屏蔽「{term}」。"
+                + self._actor_suffix(event, scope)
+            )
+            return
+
+        is_global = raw.startswith("全局") and (raw == "全局" or raw[2:3].isspace())
+        if is_global:
+            raw = raw[2:].strip()
+        term = raw.strip()
+        if not term:
+            yield event.plain_result("还差要屏蔽的词。格式：/梗屏蔽 <词>")
+            return
+        if len(term) > 40:
+            yield event.plain_result("屏蔽词最长 40 个字。")
+            return
+        if not scope and not is_global:
+            is_global = True   # 私聊没有本群，只能操作全局
+
+        if is_global:
+            if not self._may_manage(event, scope):
+                yield event.plain_result(self._refuse_manage())
+                return
+            key = (scope, "block_global")
+            self._pending_confirm[key] = (time.time() + 30, "block_global", term)
+            yield event.plain_result(
+                f"即将全局屏蔽「{term}」，所有群都不再认这个词。\n"
+                "30 秒内发 `/梗屏蔽 确认` 生效；不想屏蔽就忽略这条。"
+            )
+            return
+
+        if not self._may_manage(event, scope):
+            yield event.plain_result(self._refuse_manage())
+            return
+        added = await asyncio.to_thread(self._block_add, scope, term)
+        yield event.plain_result(
+            f"已屏蔽「{term}」。" + ("（原来就在）" if not added else "")
+            + self._actor_suffix(event, scope)
+        )
+
+    @filter.command("梗权限")
+    async def perm_cmd(self, event: AstrMessageEvent):
+        """管理权限：/梗权限 | /梗权限 管理 管理员|所有人（仅管理员）。"""
+        raw = re.sub(r"^/?梗权限\s*", "", (event.message_str or "").strip()).strip()
+        scope = self._scope_of(event)
+        # 改权限本身永远仅管理员，不受 manage_admin_only 开关影响，防提权。
+        try:
+            is_admin = bool(event.is_admin())
+        except Exception:  # noqa: BLE001
+            is_admin = False
+        current = "管理员" if self._manage_only(scope) else "所有人"
+        where = "本群" if scope else "全局"
+        if not raw:
+            yield event.plain_result(
+                f"{where}管理类指令：仅{current}可用。\n"
+                "查看：/梗权限\n"
+                "设置：/梗权限 管理 管理员|所有人（仅管理员）"
+            )
+            return
+        parts = raw.split()
+        if len(parts) >= 2 and parts[0] in ("管理", "manage"):
+            if not is_admin:
+                yield event.plain_result("只有管理员能改这个权限。")
+                return
+            value = parts[1]
+            if value in ("管理员", "admin", "仅管理员"):
+                flag = True
+            elif value in ("所有人", "all", "everyone", "所有人可用"):
+                flag = False
+            else:
+                yield event.plain_result("取值只能是「管理员」或「所有人」。")
+                return
+            if scope:
+                self._set_group_setting(scope, "manage_admin_only", flag)
+            else:
+                self._state["manage_admin_only"] = flag
+            await asyncio.to_thread(self._save_state)
+            logger.info(
+                f"[memewiki] 管理权限 → {'管理员' if flag else '所有人'} "
+                f"by {self._actor_label(event)} scope={scope or '-'}"
+            )
+            yield event.plain_result(
+                f"已把{where}管理类指令设为：仅{'管理员' if flag else '所有人'}可用。"
+            )
+            return
+        yield event.plain_result("用法：/梗权限 管理 管理员|所有人")
 
     # ---------------- 词条卡片渲染 ----------------
 
@@ -2524,6 +2894,16 @@ class MemeWiki(Star):
         if parts and parts[0].lstrip("/").startswith("网搜"):
             parts = parts[1:]
         arg = parts[0].lower() if parts else "状态"
+        scope = self._scope_of(event)
+        _modes = {
+            "auto", "on", "开", "开启", "1", "自动",
+            "plugin", "插件", "代搜",
+            "model", "模型", "hint",
+            "off", "关", "关闭", "0",
+        }
+        if arg in _modes and not self._may_manage(event, scope):
+            yield event.plain_result(self._refuse_manage())
+            return
         try:
             max_chars = int(self.config.get("search_max_chars", 10) or 10)
         except (TypeError, ValueError):
@@ -2846,6 +3226,134 @@ class MemeWiki(Star):
             "如果内容和眼前的对话对不上，就别硬套，当作没查到。"
         )
 
+    # ---------------- 2.0：community.db / 屏蔽梗 ----------------
+
+    def _community(self):
+        """community.db 的短连接：屏蔽、榜单、候选、指标、同步日志都放这里。
+
+        和 memes.db 分开：词库每次同步会整体重建，群数据不能被一起冲掉。
+        调用方用完必须 close()；Windows 上不缓存常驻句柄。
+        """
+        self._data_dir.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self._community_path), timeout=5)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS blocked (
+                    scope TEXT NOT NULL,
+                    term TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (scope, term)
+                );
+                CREATE TABLE IF NOT EXISTS group_meta (
+                    scope TEXT PRIMARY KEY,
+                    label TEXT NOT NULL DEFAULT '',
+                    first_seen REAL NOT NULL DEFAULT 0,
+                    last_seen REAL NOT NULL DEFAULT 0,
+                    msg_count INTEGER NOT NULL DEFAULT 0
+                );
+                """
+            )
+            conn.commit()
+        except Exception:
+            conn.close()
+            raise
+        return conn
+
+    def _load_blocked_cache(self) -> None:
+        data: dict[str, dict[str, float]] = {}
+        try:
+            conn = self._community()
+            try:
+                rows = conn.execute("SELECT scope, term, created_at FROM blocked").fetchall()
+            finally:
+                conn.close()
+            for row in rows:
+                data.setdefault(str(row["scope"] or ""), {})[str(row["term"])] = float(
+                    row["created_at"] or 0
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 读取屏蔽表失败，按空处理: {exc}")
+        self._blocked_cache = data
+
+    def _blocklist_on(self) -> bool:
+        return bool(self.config.get("blocklist_enable", True))
+
+    def _blocked_terms(self, scope: str = "") -> set[str]:
+        """本群 + 全局的屏蔽词。屏蔽只影响「当没收录」，不改词库本身。"""
+        if not self._blocklist_on():
+            return set()
+        cache = getattr(self, "_blocked_cache", {}) or {}
+        terms = set((cache.get("") or {}).keys())
+        if scope:
+            terms |= set((cache.get(scope) or {}).keys())
+        return terms
+
+    def _is_blocked(self, term: str, scope: str = "") -> bool:
+        text = (term or "").strip()
+        if not text:
+            return False
+        return text in self._blocked_terms(scope)
+
+    def _block_add(self, scope: str, term: str) -> bool:
+        """返回 True 表示新加，False 表示本来就有。"""
+        text = (term or "").strip()
+        if not text:
+            return False
+        conn = self._community()
+        try:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO blocked(scope, term, created_at) VALUES(?, ?, ?)",
+                (scope, text, time.time()),
+            )
+            conn.commit()
+            added = cur.rowcount > 0
+        finally:
+            conn.close()
+        self._load_blocked_cache()
+        return added
+
+    def _block_remove(self, scope: str, term: str) -> bool:
+        text = (term or "").strip()
+        if not text:
+            return False
+        conn = self._community()
+        try:
+            cur = conn.execute(
+                "DELETE FROM blocked WHERE scope = ? AND term = ?", (scope, text)
+            )
+            conn.commit()
+            removed = cur.rowcount > 0
+        finally:
+            conn.close()
+        if removed:
+            self._load_blocked_cache()
+        return removed
+
+    def _blocked_rows(self, scope: str = "") -> list[dict]:
+        rows: list[dict] = []
+        conn = self._community()
+        try:
+            for row in conn.execute(
+                "SELECT scope, term, created_at FROM blocked "
+                "WHERE scope = ? OR scope = '' ORDER BY scope DESC, created_at DESC",
+                (scope,),
+            ).fetchall():
+                rows.append(
+                    {
+                        "scope": str(row["scope"] or ""),
+                        "term": str(row["term"]),
+                        "global": not str(row["scope"] or ""),
+                        "created_at": float(row["created_at"] or 0),
+                    }
+                )
+        finally:
+            conn.close()
+        return rows
+
     def _normalize_query(self, query: str) -> str:
         """把「杂鱼杂鱼」「666666」「已取餐已取餐」这类重复折叠成基词，便于命中缓存。
 
@@ -3066,22 +3574,22 @@ class MemeWiki(Star):
             nick = str(entry.get("author_name") or "")
             who = f"{uid} / {nick}" if (uid and nick) else (uid or nick or "群友")
             return f"【群内黑话】{name}\n{entry.get('meaning', '')}\n（由 {who} 定义）"
-        data = await self._local_lookup(query, strict=True)
+        data = await self._local_lookup(query, strict=True, scope=scope)
         if data:
             return self._entry_text(data, for_llm=True)
         # 别名：群里叫「mj」，库里的标题是「MJ」。别名表坏了也不影响上面两条路。
         target = self._alias_target(query, scope)
-        if target and target != query:
-            data = await self._local_lookup(target, strict=True)
+        if target and target != query and not self._is_blocked(target, scope):
+            data = await self._local_lookup(target, strict=True, scope=scope)
             if data:
                 return f"（「{query}」是「{target}」的别名）\n" + self._entry_text(
                     data, for_llm=True
                 )
         # 唯一前缀候选：说「杂鱼」其实指的是「杂鱼健身」。只在只有一个候选时才猜，
         # 两个以上交给守门人挑（见 prefetch_meme），免得把不相干的条目塞进去。
-        cands = self._prefix_candidates(query, limit=2)
+        cands = self._prefix_candidates(query, limit=2, scope=scope)
         if len(cands) == 1:
-            data = await self._local_lookup(cands[0], strict=True)
+            data = await self._local_lookup(cands[0], strict=True, scope=scope)
             if data:
                 return (
                     f"（词库里没有「{query}」这个条目，最接近的是「{cands[0]}」）\n"
@@ -3126,6 +3634,9 @@ class MemeWiki(Star):
                 return
             # 直通命中时别折叠：它已经是完整标题（「BanBanBan」「OIOIOI」不是重复打字）。
             query = direct or self._normalize_query(query)
+            if self._is_blocked(query, scope):
+                logger.info(f"[memewiki] 屏蔽词，跳过预查: {query}")
+                return
             mode = self._search_mode()
             now = time.time()
             self._cache_sweep(now)
@@ -3169,7 +3680,7 @@ class MemeWiki(Star):
             #    「不该查」的代价只是等闸门那一下（默认 1.2s，可配）。
             # ②.5 前缀候选（「妈妈」→「妈妈契约」）：只喂给已有的守门人调用，
             #      不额外发请求；守门人挑中哪条就直接用本地词条。
-            cands = [] if direct else self._prefix_candidates(query)
+            cands = [] if direct else self._prefix_candidates(query, scope=scope)
             verdict = self._worth_search(raw, query)
             if verdict is False:
                 local = self._local_term_block(query, raw, scope=scope)

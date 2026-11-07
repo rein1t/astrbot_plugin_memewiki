@@ -35,6 +35,11 @@ def _load_main_probes():
         "_prefix_index", "_prefix_candidates", "_local_term_block", "_lookup_fast",
         "_alias_target", "_scoped_load", "_scoped_payload", "_valid_scope",
         "_scope_of", "_ensure_v1_backup", "_cache_get", "_cache_put",
+        "_community", "_load_blocked_cache", "_blocklist_on", "_blocked_terms",
+        "_is_blocked", "_block_add", "_block_remove", "_blocked_rows",
+        "_truthy", "_group_settings", "_group_setting", "_setting",
+        "_set_group_setting", "_manage_only", "_may_manage", "_refuse_manage",
+        "_actor_label", "_actor_suffix",
     }
     wanted_constants = {
         "_EDGE_CHARS", "_AT_MENTION", "_WAKE_WORDS", "_ASK_PATTERN",
@@ -96,6 +101,7 @@ class MainQueryTests(unittest.TestCase):
         p = Probe()
         p._titles = {"杂鱼健身": "one", "杂鱼文学": "two", "猫猫": "three"}
         p._db = lambda: None
+        p._is_blocked = lambda term, scope="": False
         self.assertEqual(p._prefix_candidates("杂鱼"), ["杂鱼健身", "杂鱼文学"])
         self.assertEqual(p._prefix_candidates("猫"), [])
         p._titles = {"杂鱼健身": "one"}
@@ -112,7 +118,8 @@ class MainQueryTests(unittest.TestCase):
         p._aliases_groups = {}
         p._titles = {"杂鱼健身": "one", "杂鱼文学": "two"}
         p._db = lambda: None
-        async def local_lookup(title, strict=False):
+        p._is_blocked = lambda term, scope="": False
+        async def local_lookup(title, strict=False, scope=""):
             return {"title": title} if title in p._titles else None
         p._local_lookup = local_lookup
         p._entry_text = lambda data, for_llm=True: "ENTRY:" + data["title"]
