@@ -33,6 +33,7 @@ def _load_main_probes():
         "_fs_path", "_replace_with_retry", "_write_text", "_ro_uri",
         "_strip_mentions", "_clean_text", "_extract_meme_query", "_asked_term",
         "_prefix_index", "_prefix_candidates", "_local_term_block", "_lookup_fast",
+        "_all_titles", "_title_lower_set",
         "_alias_target", "_scoped_load", "_scoped_payload", "_valid_scope",
         "_scope_of", "_ensure_v1_backup", "_cache_get", "_cache_put",
         "_community", "_load_blocked_cache", "_blocklist_on", "_blocked_terms",
@@ -43,6 +44,10 @@ def _load_main_probes():
         "_ranking_on", "_candidate_on", "_note_group_seen", "_trie_terms_for",
         "_trie_snapshot", "_buffer_ranking", "_metric", "_flush_stats_blocking",
         "_cleanup_community", "_ranking_rows", "_day_str",
+        "_terms_bucket", "_extract_candidate_tokens", "_candidate_known",
+        "_candidate_fragment_of_title", "_candidate_filtered", "_buffer_candidates",
+        "_candidate_rows", "_candidate_accept_sync", "_candidate_ignore",
+        "_candidate_cleanup",
     }
     wanted_constants = {
         "_EDGE_CHARS", "_AT_MENTION", "_WAKE_WORDS", "_ASK_PATTERN",
@@ -50,6 +55,8 @@ def _load_main_probes():
         "_STOP_WORDS", "_PREFIX_SKIP", "_CHAT_EXACT", "_CHAT_PHRASES",
         "_SENTQ_PATTERN", "_DEREF_PATTERN", "_SCOPE_RE",
         "CACHE_TTL", "CACHE_MAX",
+        "_CJK_RUN", "_ASCII_RUN", "_CANDIDATE_STOP", "_CANDIDATE_REPEAT",
+        "_CANDIDATE_PUNCT",
     }
     helpers = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted_methods]
     module_classes = [
@@ -78,6 +85,8 @@ def _load_main_probes():
     for helper in helpers:
         setattr(ns["Probe"], helper.name, staticmethod(ns[helper.name]))
     ns["Probe"]._prefix_cache = None
+    ns["Probe"]._titles_cache = None
+    ns["Probe"]._titles_lower_cache = None
     if "_TermTrie" in ns:
         ns["Probe"]._TermTrie = ns["_TermTrie"]
     return ns["Probe"]

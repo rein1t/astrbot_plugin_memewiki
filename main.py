@@ -136,6 +136,44 @@ def _day_str(ts: float | None = None) -> str:
     return time.strftime("%Y-%m-%d", time.localtime(ts if ts is not None else time.time()))
 
 
+# ---------------- 2.0：黑话自动候选 ----------------
+_CJK_RUN = re.compile(r"[\u4e00-\u9fff]{2,6}")
+_ASCII_RUN = re.compile(r"[A-Za-z]{2,8}")
+
+_CANDIDATE_STOP = {
+    "哈哈", "什么", "这个", "那个", "我们", "你们", "他们", "大家", "自己",
+    "可以", "没有", "就是", "不是", "真的", "感觉", "知道", "因为", "所以",
+    "但是", "然后", "现在", "时候", "一个", "一下", "一起", "已经", "还是",
+    "这么", "那么", "怎么", "为什么", "如果", "不过", "其实", "可能", "应该",
+    "需要", "看到", "觉得", "东西", "问题", "事情", "地方", "朋友", "喜欢",
+    "一样", "两个", "三个", "这种", "那种", "有点", "比较", "非常", "特别",
+    "一直", "开始", "最后", "出来", "起来", "下来", "上去", "过去", "回来",
+    "的话", "确实", "直接", "基本", "完全", "根本", "当然", "虽然", "而且",
+    "或者", "以及", "还有", "其中", "以后", "以前", "之后", "之前", "今天",
+    "明天", "昨天", "晚上", "早上", "中午", "现在", "刚才", "马上", "立刻",
+    "不会", "不能", "不要", "不用", "不错", "好多", "很多", "一点", "有点",
+    "看看", "说说", "试试", "想想", "一下", "这次", "下次", "上次", "每次",
+}
+_CANDIDATE_REPEAT = re.compile(r"^(\w)\1+$")
+_CANDIDATE_PUNCT = re.compile(r"^[\W_]+$", re.UNICODE)
+
+
+def _extract_candidate_tokens(text: str) -> list[str]:
+    """从一条群消息里挖出 2–6 个汉字的片段和 2–8 个字母的片段（小写去重）。"""
+    text = re.sub(r"https?://\S+", " ", text or "")
+    text = re.sub(r"@[^\s@]{1,24}", " ", text)
+    tokens = _CJK_RUN.findall(text) + _ASCII_RUN.findall(text)
+    out: list[str] = []
+    seen: set[str] = set()
+    for token in tokens:
+        low = token.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        out.append(low)
+    return out
+
+
 # 渲染用字体：按顺序找第一个能用的（Linux Noto → Windows/macOS 常见字体）
 _FONT_CANDIDATES_REG = [
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
@@ -342,6 +380,7 @@ class MemeWiki(Star):
         # 2.0 榜单/指标/群活跃度：先写内存，5 秒批量落 community.db。
         # 群消息旁路绝不能碰数据库，否则一条消息卡住整个事件循环。
         self._rank_buffer: dict[tuple[str, str, str], int] = {}
+        self._cand_buffer: dict[tuple[str, str], dict] = {}
         self._group_seen_buffer: dict[str, dict] = {}
         self._metrics: dict[str, int] = {}
         self._metric_day: str = _day_str()
@@ -367,6 +406,8 @@ class MemeWiki(Star):
         self._cards_dir = self._data_dir / "cards"
         self._slang = self._load_slang()
         self._titles: dict[str, str] = {}
+        self._titles_cache: list[str] | None = None
+        self._titles_lower_cache: set[str] | None = None
         # 2.0：全局表 + 每群覆盖表（v2 格式）；查询时本群优先、同名覆盖全局。
         self._aliases_groups: dict[str, dict[str, str]] = {}
         self._aliases: dict[str, str] = {}
@@ -581,7 +622,7 @@ class MemeWiki(Star):
         # 榜单队列每 5 秒刷一次；启动时顺手清掉 400 天前的日表（年报只要 365 天）。
         if self._stats_task is None or self._stats_task.done():
             self._stats_task = asyncio.create_task(self._stats_loop())
-        asyncio.create_task(asyncio.to_thread(self._cleanup_community, 400))
+        asyncio.create_task(asyncio.to_thread(self._cleanup_all))
         # 与 _maybe_sync() 及 schema 默认值保持一致：默认关闭
         if not self.config.get("auto_sync_enable", False):
             logger.info("[memewiki] 自动同步已关闭（auto_sync_enable=false）")
@@ -1321,6 +1362,8 @@ class MemeWiki(Star):
     def _load_local_index(self):
         # 换库之后前缀索引与别名表都可能变，跟着一起刷新。
         self._prefix_cache = None
+        self._titles_cache = None
+        self._titles_lower_cache = None
         self._aliases = self._load_aliases()
         logger.info(
             f"[memewiki] 运行环境：{platform.system()} {platform.release()} / Python "
@@ -1399,6 +1442,30 @@ class MemeWiki(Star):
             self._aliases_path,
             json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True),
         )
+
+    def _all_titles(self) -> list[str]:
+        """内置词条标题全量（内存缓存）。SQLite 优先，index.json 兜底。"""
+        if self._titles_cache is not None:
+            return self._titles_cache
+        titles: list[str] = []
+        db = getattr(self, "_db", None)
+        conn = db() if callable(db) else None
+        if conn is not None:
+            try:
+                titles = [str(row[0]) for row in conn.execute("SELECT title FROM memes").fetchall()]
+            except sqlite3.Error as exc:  # noqa: BLE001
+                logger.debug(f"[memewiki] 读取标题全量失败: {exc}")
+            finally:
+                conn.close()
+        if not titles:
+            titles = list(self._titles)
+        self._titles_cache = titles
+        return titles
+
+    def _title_lower_set(self) -> set[str]:
+        if self._titles_lower_cache is None:
+            self._titles_lower_cache = {str(t).lower() for t in self._all_titles()}
+        return self._titles_lower_cache
 
     def _title_exists(self, query: str) -> bool:
         """这个词是不是库里的标题 —— 一次主键查询，微秒级。"""
@@ -1972,6 +2039,9 @@ class MemeWiki(Star):
                 "/黑话 <名称> <含义>   记一条本群黑话\n"
                 "/黑话 列表             看本群 + 全局\n"
                 "/黑话 删除 <名称>      删掉一条（管理员）\n"
+                "/黑话 候选             自动挖出的候选（管理员）\n"
+                "/黑话 采纳 <词> <含义>  采纳候选（管理员）\n"
+                "/黑话 忽略 <词>         忽略候选（管理员）\n"
                 "/黑话 全局 <名称> <含义>  记到全局（管理员）\n"
                 "/黑话 删除 全局 <名称>    删全局（管理员）"
             )
@@ -2012,6 +2082,84 @@ class MemeWiki(Star):
             if total > shown:
                 lines.append(f"…… 还有 {total - shown} 条")
             yield event.plain_result("\n".join(lines))
+            return
+
+        if raw in ("候选", "candidates", "候选词"):
+            if not self._candidate_on(scope):
+                yield event.plain_result(
+                    "本群还没开候选挖掘。管理员可在插件配置里打开「黑话候选」，"
+                    "或在群里发 /梗权限 管理 所有人 后再开候选。"
+                )
+                return
+            if not self._may_manage(event, scope):
+                yield event.plain_result(self._refuse_manage())
+                return
+            rows = await asyncio.to_thread(self._candidate_rows, scope)
+            if not rows:
+                yield event.plain_result(
+                    "还没有浮出来的候选。多聊几天，同一个词出现够 6 次、跨 2 天，才会进这里。"
+                )
+                return
+            lines = ["本群梗候选（只在候选池，没进词库）："]
+            for idx, row in enumerate(rows[:20], 1):
+                lines.append(f"{idx}. {row['word']} · {row['count']} 次 / {row['days']} 天")
+            lines.append("采纳：/黑话 采纳 <词> <含义>")
+            lines.append("忽略：/黑话 忽略 <词>")
+            yield event.plain_result("\n".join(lines))
+            return
+
+        if raw.startswith("采纳") and (raw == "采纳" or raw[2:3].isspace()):
+            if not self._may_manage(event, scope):
+                yield event.plain_result(self._refuse_manage())
+                return
+            rest = raw[2:].strip()
+            parts = rest.split(maxsplit=1)
+            word = parts[0].strip() if parts else ""
+            meaning = parts[1].strip() if len(parts) > 1 else ""
+            if not word or not meaning:
+                yield event.plain_result("格式：/黑话 采纳 <词> <含义>")
+                return
+            if not (1 < len(word) <= 16):
+                yield event.plain_result("候选词要 2–16 个字。")
+                return
+            if len(meaning) > 300:
+                yield event.plain_result("含义太长了，控制在 300 字以内。")
+                return
+            uid, nick = self._sender_identity(event)
+            async with self._terms_lock:
+                ok = await asyncio.to_thread(
+                    self._candidate_accept_sync, scope, word, meaning, uid, nick
+                )
+                if ok:
+                    await asyncio.to_thread(self._save_user_terms)
+            if not ok:
+                yield event.plain_result(f"候选里没有「{word}」，先用 /黑话 候选 看看。")
+                return
+            self._invalidate_term_cache()
+            where = "本群" if scope else "全局"
+            yield event.plain_result(
+                f"已采纳{where}黑话「{word}」：{meaning}"
+                f"（{where}共 {len(self._terms_bucket(scope))} 条）。"
+                + self._actor_suffix(event, scope)
+            )
+            return
+
+        if raw.startswith("忽略") and (raw == "忽略" or raw[2:3].isspace()):
+            if not self._may_manage(event, scope):
+                yield event.plain_result(self._refuse_manage())
+                return
+            word = raw[2:].strip()
+            if not word:
+                yield event.plain_result("格式：/黑话 忽略 <词>")
+                return
+            ok = await asyncio.to_thread(self._candidate_ignore, scope, word)
+            if not ok:
+                yield event.plain_result(f"候选里没有「{word}」。")
+                return
+            yield event.plain_result(
+                f"已忽略候选「{word}」，它不会再出现在候选列表里。"
+                + self._actor_suffix(event, scope)
+            )
             return
 
         if raw.startswith("删除") or raw.startswith("删 "):
@@ -3361,6 +3509,17 @@ class MemeWiki(Star):
                     value INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (day, key)
                 );
+                CREATE TABLE IF NOT EXISTS candidates (
+                    scope TEXT NOT NULL,
+                    word TEXT NOT NULL,
+                    count INTEGER NOT NULL DEFAULT 0,
+                    days INTEGER NOT NULL DEFAULT 0,
+                    last_day TEXT NOT NULL DEFAULT '',
+                    first_ts REAL NOT NULL,
+                    last_ts REAL NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'new',
+                    PRIMARY KEY (scope, word)
+                );
                 """
             )
             conn.commit()
@@ -3508,7 +3667,7 @@ class MemeWiki(Star):
     def _trie_terms_for(self, scope: str) -> tuple[_TermTrie, _TermTrie | None]:
         """建全局树与该群小树；只读内存，调用方放进 to_thread。"""
         global_trie = _TermTrie()
-        for title in self._titles:
+        for title in self._all_titles():
             global_trie.add(title)
         for term in self._slang:
             global_trie.add(term)
@@ -3579,6 +3738,180 @@ class MemeWiki(Star):
             except RuntimeError:
                 pass
 
+    def _candidate_known(self, word: str, scope: str = "") -> bool:
+        if not word:
+            return True
+        if word in self._title_lower_set() or word in self._slang or word in self._user_terms:
+            return True
+        group_terms = self._user_terms_groups.get(scope) or {}
+        if word in group_terms:
+            return True
+        if word in self._aliases or word in (self._aliases_groups.get(scope) or {}):
+            return True
+        if word in set(self._aliases.values()) or word in set(
+            (self._aliases_groups.get(scope) or {}).values()
+        ):
+            return True
+        return False
+
+    def _candidate_fragment_of_title(self, word: str) -> bool:
+        """「妈妈」是标题「妈妈契约」的子串时丢掉，避免候选里全是碎片。"""
+        return any(word in title.lower() for title in self._all_titles())
+
+    def _candidate_filtered(self, word: str, scope: str = "") -> bool:
+        if len(word) < 2 or word in _CANDIDATE_STOP:
+            return True
+        if _CANDIDATE_REPEAT.match(word) or _CANDIDATE_PUNCT.match(word):
+            return True
+        if word.isdigit():
+            return True
+        if self._is_blocked(word, scope):
+            return True
+        if self._candidate_known(word, scope):
+            return True
+        return self._candidate_fragment_of_title(word)
+
+    def _buffer_candidates(self, scope: str, text: str) -> None:
+        """纯内存挖词；候选默认关闭，只有显式开启的群才会走到这里。"""
+        if not scope or not text:
+            return
+        now = time.time()
+        day = _day_str(now)
+        for word in _extract_candidate_tokens(text):
+            if self._candidate_filtered(word, scope):
+                continue
+            key = (scope, word)
+            info = self._cand_buffer.get(key)
+            if info is None:
+                self._cand_buffer[key] = {
+                    "count": 1,
+                    "days": 1,
+                    "last_day": day,
+                    "first_ts": now,
+                    "last_ts": now,
+                }
+            else:
+                info["count"] = int(info.get("count") or 0) + 1
+                if info.get("last_day") != day:
+                    info["days"] = int(info.get("days") or 0) + 1
+                    info["last_day"] = day
+                info["last_ts"] = now
+
+    def _candidate_rows(
+        self,
+        scope: str,
+        status: str = "new",
+        min_count: int | None = None,
+        min_days: int | None = None,
+        limit: int = 30,
+    ) -> list[dict]:
+        if min_count is None:
+            try:
+                min_count = int(self._setting(scope, "candidate_min_count", 6) or 6)
+            except (TypeError, ValueError):
+                min_count = 6
+        if min_days is None:
+            try:
+                min_days = int(self._setting(scope, "candidate_min_days", 2) or 2)
+            except (TypeError, ValueError):
+                min_days = 2
+        sql = (
+            "SELECT scope, word, count, days, last_day, first_ts, last_ts, status "
+            "FROM candidates WHERE scope = ?"
+        )
+        args: list[Any] = [scope]
+        if status:
+            sql += " AND status = ?"
+            args.append(status)
+        sql += " ORDER BY count DESC, last_ts DESC LIMIT ?"
+        args.append(max(1, limit))
+        rows: list[dict] = []
+        conn = None
+        try:
+            conn = self._community()
+            for row in conn.execute(sql, tuple(args)).fetchall():
+                word = str(row["word"])
+                if self._is_blocked(word, scope):
+                    continue
+                item = {
+                    "scope": scope,
+                    "word": word,
+                    "count": int(row["count"] or 0),
+                    "days": int(row["days"] or 0),
+                    "last_day": str(row["last_day"] or ""),
+                    "first_ts": float(row["first_ts"] or 0),
+                    "last_ts": float(row["last_ts"] or 0),
+                    "status": str(row["status"] or "new"),
+                }
+                if status == "new" and (item["count"] < min_count or item["days"] < min_days):
+                    continue
+                rows.append(item)
+        finally:
+            if conn is not None:
+                conn.close()
+        return rows
+
+    def _candidate_accept_sync(
+        self, scope: str, word: str, meaning: str, uid: str, nick: str
+    ) -> bool:
+        word = (word or "").strip()
+        if not word:
+            return False
+        key = word.lower()
+        conn = None
+        try:
+            conn = self._community()
+            row = conn.execute(
+                "SELECT 1 FROM candidates WHERE scope = ? AND word = ?", (scope, key)
+            ).fetchone()
+            if row is None:
+                return False
+            bucket = self._terms_bucket(scope)
+            bucket[word] = {
+                "meaning": (meaning or "").strip(),
+                "author": uid,
+                "author_name": nick,
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            with conn:
+                conn.execute(
+                    "UPDATE candidates SET status = 'accepted' WHERE scope = ? AND word = ?",
+                    (scope, key),
+                )
+        finally:
+            if conn is not None:
+                conn.close()
+        return True
+
+    def _candidate_ignore(self, scope: str, word: str, undo: bool = False) -> bool:
+        conn = None
+        try:
+            conn = self._community()
+            with conn:
+                cur = conn.execute(
+                    "UPDATE candidates SET status = ? WHERE scope = ? AND word = ?",
+                    ("new" if undo else "ignored", scope, (word or "").strip().lower()),
+                )
+                return cur.rowcount > 0
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def _candidate_cleanup(self, keep_days: int = 30) -> None:
+        cutoff = time.time() - max(1, keep_days) * 86400
+        conn = None
+        try:
+            conn = self._community()
+            with conn:
+                conn.execute(
+                    "DELETE FROM candidates WHERE status = 'new' AND last_ts < ?", (cutoff,)
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 清理候选失败: {exc}")
+        finally:
+            if conn is not None:
+                conn.close()
+
     def _metric(self, key: str, value: int = 1) -> None:
         """指标只加内存；由 _flush_stats 统一写 metric_daily。"""
         if not key:
@@ -3594,11 +3927,13 @@ class MemeWiki(Star):
         rank = self._rank_buffer
         seen = self._group_seen_buffer
         metrics = self._metrics
+        cands = getattr(self, "_cand_buffer", {}) or {}
         metric_day = self._metric_day
         self._rank_buffer = {}
         self._group_seen_buffer = {}
         self._metrics = {}
-        if not rank and not seen and not metrics:
+        self._cand_buffer = {}
+        if not rank and not seen and not metrics and not cands:
             return
         now = time.time()
         conn = None
@@ -3618,6 +3953,25 @@ class MemeWiki(Star):
                         "ON CONFLICT(scope, term) DO UPDATE SET "
                         "last_ts = excluded.last_ts, total = total + excluded.total",
                         (scope, term, now, now, int(hits)),
+                    )
+                for (scope, word), info in cands.items():
+                    conn.execute(
+                        "INSERT INTO candidates(scope, word, count, days, last_day, "
+                        "first_ts, last_ts, status) VALUES(?,?,?,?,?,?,?, 'new') "
+                        "ON CONFLICT(scope, word) DO UPDATE SET "
+                        "count = candidates.count + excluded.count, "
+                        "days = candidates.days + excluded.days, "
+                        "last_day = excluded.last_day, "
+                        "last_ts = excluded.last_ts",
+                        (
+                            scope,
+                            word,
+                            int(info.get("count") or 0),
+                            int(info.get("days") or 0),
+                            str(info.get("last_day") or ""),
+                            float(info.get("first_ts") or now),
+                            float(info.get("last_ts") or now),
+                        ),
                     )
                 for scope, info in seen.items():
                     conn.execute(
@@ -3660,6 +4014,14 @@ class MemeWiki(Star):
                         old["label"] = info.get("label") or ""
             for key, value in metrics.items():
                 self._metrics[key] = self._metrics.get(key, 0) + value
+            for key, info in cands.items():
+                old = self._cand_buffer.get(key)
+                if old is None:
+                    self._cand_buffer[key] = dict(info)
+                else:
+                    old["count"] = int(old.get("count") or 0) + int(info.get("count") or 0)
+                    old["days"] = int(old.get("days") or 0) + int(info.get("days") or 0)
+                    old["last_ts"] = max(float(old.get("last_ts") or 0), float(info.get("last_ts") or 0))
         finally:
             if conn is not None:
                 conn.close()
@@ -3684,6 +4046,10 @@ class MemeWiki(Star):
                 raise
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[memewiki] 榜单后台上报异常: {exc}")
+
+    def _cleanup_all(self) -> None:
+        self._cleanup_community(400)
+        self._candidate_cleanup(30)
 
     def _cleanup_community(self, keep_days: int = 400) -> None:
         cutoff = _day_str(time.time() - max(1, keep_days) * 86400)
