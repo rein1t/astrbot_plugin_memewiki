@@ -183,6 +183,7 @@
     <div class="row" style="gap:14px;">
       <div class="panel" style="flex:1 1 300px;">
         <h2>黑话候选 <span class="badge" id="dashCandCount">0</span></h2>
+        <div class="hint" id="dashCandHint">阈值：6 次 / 2 天</div>
         <div id="dashCandTop" class="hint">选一个群后显示。</div>
       </div>
       <div class="panel" style="flex:1 1 300px;">
@@ -331,7 +332,15 @@
       </div>
       <div class="hint" id="contribCred">读取中…</div>
       <div class="status" id="contribStatusLine"></div>
-      <div class="hint">凭证保存在服务器 data/credentials.json，面板不显示完整 token；续期后旧 token 立即作废。</div>
+      <div class="row" style="gap:6px;margin-top:10px;flex-wrap:wrap;">
+        <input id="connClientId" placeholder="client_id（如 astrbot-memewiki-prod）" style="width:230px" />
+        <input id="connName" placeholder="公开署名（如 AstrBot 梗百科插件）" style="width:230px" />
+        <input id="connContact" placeholder="联系方式（邮箱/QQ）" style="width:190px" />
+        <input id="connPlatform" placeholder="平台（默认 QQ）" style="width:110px" />
+        <button class="mini" id="connConnect">领取/更换凭证</button>
+      </div>
+      <div class="status" id="connStatus"></div>
+      <div class="hint">站方每个出口 24h 最多领 3 次；若返回 429，请换出口领取后把 credentials.json 放上来。凭证保存在服务器 data/credentials.json，面板不显示完整 token；续期后旧 token 立即作废。</div>
     </div>
 
     <div class="panel">
@@ -355,7 +364,13 @@
         <tbody id="subBody"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody></table>
       </div>
       <div class="status" id="subStatus"></div>
-      <div class="hint">「查询」会去站方拉一次最新状态，同一条 10 秒内只能查一次。</div>
+      <div class="row" style="gap:6px;margin-top:10px;flex-wrap:wrap;">
+        <input id="newTitle" placeholder="标题（2–40 字）" style="width:240px" />
+        <input id="newBody" placeholder="正文（30–4000 字）" style="width:430px" />
+        <button class="mini" id="newSubmit">补一条</button>
+      </div>
+      <div class="status" id="newStatus"></div>
+      <div class="hint">「查询」会去站方拉一次最新状态，同一条 10 秒内只能查一次；「补一条」直接进审核队列，来源记 panel。</div>
     </div>
 
     <div class="panel">
@@ -367,6 +382,7 @@
         <div class="card"><div class="k">词库条目</div><div class="v" id="covMemes">–</div><div class="h">memes 行数</div></div>
         <div class="card"><div class="k">有出处</div><div class="v" id="covExtras">–</div><div class="h">extras.bvid 非空</div></div>
         <div class="card"><div class="k">UP 主</div><div class="v" id="covCreators">–</div><div class="h">去重作者数</div></div>
+        <div class="card"><div class="k">最近收录</div><div class="v" id="covLatest">–</div><div class="h">extras.published 最大</div></div>
       </div>
       <div class="hint" id="covHint">读取中…</div>
     </div>
@@ -374,11 +390,23 @@
     <div class="panel">
       <div class="row" style="justify-content:space-between;">
         <h2 style="margin:0;">查不到的词 <span class="badge" id="missCount">0</span></h2>
-        <button id="missReload">刷新</button>
+        <div class="row" style="gap:6px;">
+          <select id="missDays">
+            <option value="7">近 7 天</option>
+            <option value="30">近 30 天</option>
+            <option value="0">全部时间</option>
+          </select>
+          <select id="missMinHits">
+            <option value="1">全部次数</option>
+            <option value="3">只看 ≥3 次</option>
+            <option value="5">只看 ≥5 次</option>
+          </select>
+          <button id="missReload">刷新</button>
+        </div>
       </div>
       <div class="hint">群里问了但没查到、留在档案里的词。忽略 30 天内不再按 miss 缓存，允许重新联网查；再点「恢复」可立刻解禁。</div>
       <div class="tableWrap" style="margin-top:10px;">
-        <table><thead><tr><th style="width:220px">词</th><th style="width:90px">被问次数</th><th style="width:150px">最后记录</th><th style="width:90px">状态</th><th style="width:150px"></th></tr></thead>
+        <table><thead><tr><th style="width:220px">词</th><th style="width:90px">被问次数</th><th style="width:150px">最后记录</th><th style="width:90px">状态</th><th style="width:230px"></th></tr></thead>
         <tbody id="missBody"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody></table>
       </div>
       <div class="status" id="missStatus"></div>
@@ -399,6 +427,19 @@
       </div>
       <div class="status" id="pendStatus"></div>
       <div class="hint" id="reconcileHint"></div>
+    </div>
+
+    <div class="panel">
+      <div class="row" style="justify-content:space-between;">
+        <h2 style="margin:0;">猜梗榜 <span class="badge" id="guessBadge">–</span></h2>
+        <button id="guessReload">刷新</button>
+      </div>
+      <div class="hint">只显示昵称或哈希前 4 位；按累计分排序，同分先到先排。需先选一个群。</div>
+      <div class="tableWrap" style="margin-top:10px;">
+        <table><thead><tr><th style="width:60px">#</th><th>玩家</th><th style="width:80px">总分</th><th style="width:80px">局数</th><th style="width:100px">单局最高</th></tr></thead>
+        <tbody id="guessBody"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody></table>
+      </div>
+      <div class="status" id="guessStatus"></div>
     </div>
   </div>
 
@@ -644,7 +685,7 @@
         return '<div class="col" title="' + esc(title) + '"><i style="height:' + h + '%"></i><span>' + esc(String(t.day).slice(5)) + "</span></div>";
       }).join("");
       var rows = payload.ranking || [];
-      $("dashRank").innerHTML = rows.length ? rows.slice(0, 5).map(function (r, i) {
+      $("dashRank").innerHTML = rows.length ? rows.slice(0, 10).map(function (r, i) {
         return '<div style="display:flex;gap:8px;align-items:center;padding:5px 0;">' +
           '<span style="width:22px;color:var(--muted);">' + (i + 1) + '</span>' +
           '<span style="width:110px;font-weight:600;">' + esc(r.term) + '</span>' +
@@ -660,10 +701,12 @@
         ? "正在更新词库…"
         : "上次更新：" + fmtTime(sync.last_sync_at) + "（rc " + (sync.last_sync_rc == null ? "–" : sync.last_sync_rc) + "）";
       $("dashCandCount").textContent = payload.candidates == null ? "–" : payload.candidates;
+      var st = payload.settings || {};
+      $("dashCandHint").textContent = "阈值：" + (st.candidate_min_count || 6) + " 次 / " + (st.candidate_min_days || 2) + " 天";
       var candTop = payload.candidate_top || [];
       $("dashCandTop").innerHTML = isGroup()
         ? (candTop.length ? candTop.map(function (c, i) {
-            return '<div style="display:flex;gap:8px;padding:4px 0;"><span style="width:18px;color:var(--muted);">' + (i + 1) + '</span><span style="flex:1;font-weight:600;">' + esc(c.word) + '</span><span>' + (c.count || 0) + " 次</span></div>";
+            return '<div style="display:flex;gap:8px;padding:4px 0;align-items:center;"><span style="width:18px;color:var(--muted);">' + (i + 1) + '</span><span style="flex:1;font-weight:600;">' + esc(c.word) + '</span><span style="color:var(--muted);">' + (c.count || 0) + " 次 / " + (c.days || 0) + ' 天</span><button class="mini cand-accept" data-word="' + esc(c.word) + '">采纳</button></div>';
           }).join("") : '<div class="empty">暂无可采纳候选</div>')
         : '<div class="empty">选一个群后显示</div>';
       var missTop = payload.miss_top || [];
@@ -1206,7 +1249,8 @@
       loadSubmissions(),
       loadCoverage(),
       loadMiss(),
-      loadAliasPending()
+      loadAliasPending(),
+      loadGuessTop()
     ]);
   }
 
@@ -1231,6 +1275,9 @@
       parts.push("待传别名 " + (p.alias_pending || 0) + " 个");
       $("contribCred").textContent = parts.join(" · ");
       $("contribCred").className = healthy && p.contribute_on ? "hint" : "hint warn";
+      if (c.client_id != null && !$("connClientId").value) $("connClientId").value = String(c.client_id);
+      if (c.name && !$("connName").value) $("connName").value = c.name;
+      if (!$("connPlatform").value) $("connPlatform").value = "QQ";
     } catch (e) {
       $("contribBadge").textContent = "读取失败";
       $("contribCred").textContent = e.message || String(e);
@@ -1264,11 +1311,17 @@
     try {
       var p = unwrap(await api("GET", "source/coverage"));
       $("covBadge").textContent = p.enabled ? "已建索引" : "未建索引";
-      $("covMemes").textContent = p.memes == null ? "–" : p.memes;
-      $("covExtras").textContent = p.extras == null ? "–" : p.extras;
-      $("covCreators").textContent = p.creators == null ? "–" : p.creators;
+      var total = p.total != null ? p.total : p.memes;
+      var withBvid = p.with_bvid != null ? p.with_bvid : p.extras;
+      var withCreator = p.with_creator != null ? p.with_creator : p.creators;
+      $("covMemes").textContent = total == null ? "–" : total;
+      $("covExtras").textContent = withBvid == null ? "–" : withBvid;
+      $("covCreators").textContent = withCreator == null ? "–" : withCreator;
+      $("covLatest").textContent = p.latest_published || "–";
+      var pct = total ? Math.round((withBvid || 0) / total * 100) : 0;
       $("covHint").textContent = p.enabled
-        ? "词库生成于 " + (p.built_at || "–") + "；出处行只在有 bvid 的词条上显示。"
+        ? "出处 " + (withBvid || 0) + " / " + (total || 0) + "（" + pct + "%）· 生成于 " +
+          (p.built_at || "–") + "；出处行只在有 bvid 的词条上显示。"
         : "当前词库没有 extras 表（老库），卡片不显示出处、/猜梗 不可用；重建词库后自动生效。";
     } catch (e) {
       $("covHint").textContent = "读取失败：" + (e.message || e);
@@ -1278,7 +1331,9 @@
   async function loadMiss() {
     try {
       $("missBody").innerHTML = '<tr><td colspan="5" class="empty">加载中…</td></tr>';
-      var p = unwrap(await api("GET", "miss?limit=50"));
+      var days = $("missDays").value || "7";
+      var minHits = $("missMinHits").value || "1";
+      var p = unwrap(await api("GET", "miss?limit=50&days=" + encodeURIComponent(days) + "&min_hits=" + encodeURIComponent(minHits)));
       var items = (p && p.items) || [];
       $("missCount").textContent = items.length;
       $("missBody").innerHTML = items.length ? items.map(function (it) {
@@ -1286,7 +1341,10 @@
           '<td>' + (it.searches || 0) + '</td>' +
           '<td class="meta">' + esc(fmtTime(it.updated_at)) + '</td>' +
           '<td>' + (it.ignored ? "已忽略" : "正常") + '</td>' +
-          '<td><button class="mini miss-toggle" data-term="' + esc(it.term) + '" data-ignored="' + (it.ignored ? "1" : "0") + '">' +
+          '<td style="display:flex;gap:4px;flex-wrap:wrap;">' +
+          '<button class="mini miss-fill" data-term="' + esc(it.term) + '">补一条</button>' +
+          '<button class="mini miss-copy" data-term="' + esc(it.term) + '">复制指令</button>' +
+          '<button class="mini miss-toggle" data-term="' + esc(it.term) + '" data-ignored="' + (it.ignored ? "1" : "0") + '">' +
           (it.ignored ? "恢复" : "忽略 30 天") + '</button></td></tr>';
       }).join("") : '<tr><td colspan="5" class="empty">没有查不到的词</td></tr>';
     } catch (e) {
@@ -1305,7 +1363,9 @@
         return '<tr><td><input type="checkbox" class="pend-check" data-target="' + esc(it.target) + '"' +
           (missing ? " disabled" : "") + ' /></td>' +
           '<td class="name">' + esc(it.target) + (missing ? ' <span class="hint">（词库里找不到）</span>' : "") + '</td>' +
-          '<td>' + esc((it.aliases || []).join("、")) + '</td>' +
+          '<td>' + (it.aliases || []).map(function (a) {
+            return esc(a) + ' <button class="mini pend-del" data-alias="' + esc(a) + '">删</button>';
+          }).join("　") + '</td>' +
           '<td>' + (it.count || 0) + '</td></tr>';
       }).join("") : '<tr><td colspan="4" class="empty">没有待上传的全局别名</td></tr>';
       try {
@@ -1321,12 +1381,82 @@
     }
   }
 
+  async function loadGuessTop() {
+    try {
+      $("guessBody").innerHTML = '<tr><td colspan="5" class="empty">加载中…</td></tr>';
+      if (!isGroup()) {
+        $("guessBadge").textContent = "选群";
+        $("guessBody").innerHTML = '<tr><td colspan="5" class="empty">先在上方选一个群</td></tr>';
+        return;
+      }
+      var p = unwrap(await api("GET", withScope("guess/top") + "&period=month"));
+      var items = (p && p.items) || [];
+      $("guessBadge").textContent = "近 30 天";
+      $("guessBody").innerHTML = items.length ? items.map(function (it, i) {
+        return '<tr><td>' + (i + 1) + '</td><td class="name">' +
+          esc(it.display || it.name || ("玩家 " + String(it.uid || "").slice(0, 4))) + '</td>' +
+          '<td>' + (it.score || 0) + '</td><td>' + (it.rounds || 0) + '</td><td>' + (it.best || 0) + '</td></tr>';
+      }).join("") : '<tr><td colspan="5" class="empty">本群还没有猜梗记录</td></tr>';
+    } catch (e) {
+      $("guessBody").innerHTML = '<tr><td colspan="5" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
+    }
+  }
+
   $("contribRefresh").addEventListener("click", loadContribStatus);
   $("subReload").addEventListener("click", loadSubmissions);
   $("covReload").addEventListener("click", loadCoverage);
   $("missReload").addEventListener("click", loadMiss);
   $("pendReload").addEventListener("click", loadAliasPending);
   $("subFilter").addEventListener("change", loadSubmissions);
+  $("missDays").addEventListener("change", loadMiss);
+  $("missMinHits").addEventListener("change", loadMiss);
+  $("guessReload").addEventListener("click", loadGuessTop);
+
+  $("connConnect").addEventListener("click", function () {
+    var btn = this;
+    var clientId = ($("connClientId").value || "").trim();
+    var name = ($("connName").value || "").trim();
+    var contact = ($("connContact").value || "").trim();
+    var platform = ($("connPlatform").value || "QQ").trim();
+    if (clientId.length < 2 || name.length < 2 || contact.length < 2) {
+      setStatus($("connStatus"), "client_id、公开署名、联系方式都要填（各至少 2 字符）", "err");
+      return;
+    }
+    var ok = confirmInline(btn, async function () {
+      btn.disabled = true;
+      setStatus($("connStatus"), "领取中…");
+      try {
+        var p = unwrap(await api("POST", "contrib/connect", {
+          platform: platform, client_id: clientId, name: name, contact: contact
+        }));
+        if (p && p.status === "error") throw new Error(p.message || "领取失败");
+        setStatus($("connStatus"), (p && p.message) || "已领取", "ok");
+        await loadContribStatus();
+      } catch (e) {
+        setStatus($("connStatus"), "领取失败：" + (e.message || e), "err");
+      } finally { btn.disabled = false; }
+    }, "确认领取");
+    if (!ok) setStatus($("connStatus"), "再点一次确认领取；旧 token 会被覆盖。", "warn");
+  });
+
+  $("newSubmit").addEventListener("click", async function () {
+    var btn = this;
+    var title = ($("newTitle").value || "").trim();
+    var body = ($("newBody").value || "").trim();
+    if (title.length < 2 || title.length > 40) { setStatus($("newStatus"), "标题要 2–40 字", "err"); return; }
+    if (body.length < 30 || body.length > 4000) { setStatus($("newStatus"), "正文要 30–4000 字", "err"); return; }
+    btn.disabled = true;
+    setStatus($("newStatus"), "提交中…");
+    try {
+      var p = unwrap(await api("POST", "contrib/create", { scope: scope, title: title, content_md: body }));
+      if (p && p.status === "error") throw new Error(p.message || "提交失败");
+      setStatus($("newStatus"), "已提交，等待审核（编号 " + (p.short_id || p.request_id) + "）", "ok");
+      $("newTitle").value = ""; $("newBody").value = "";
+      await loadSubmissions(); await loadContribStatus(); await loadMiss();
+    } catch (e) {
+      setStatus($("newStatus"), "提交失败：" + (e.message || e), "err");
+    } finally { btn.disabled = false; }
+  });
 
   $("contribRotate").addEventListener("click", function () {
     var btn = this;
@@ -1363,6 +1493,27 @@
   });
 
   $("missBody").addEventListener("click", async function (ev) {
+    var fill = ev.target.closest("button.miss-fill");
+    if (fill) {
+      var fillTerm = fill.getAttribute("data-term") || "";
+      $("newTitle").value = fillTerm;
+      $("newBody").value = "";
+      if ($("newBody").focus) $("newBody").focus();
+      setStatus($("newStatus"), "已把「" + fillTerm + "」填进标题，补正文后点「补一条」。", "warn");
+      return;
+    }
+    var copy = ev.target.closest("button.miss-copy");
+    if (copy) {
+      var copyTerm = copy.getAttribute("data-term") || "";
+      var cmd = "/梗 " + copyTerm;
+      try {
+        await navigator.clipboard.writeText(cmd);
+        setStatus($("missStatus"), "已复制：" + cmd, "ok");
+      } catch (e) {
+        setStatus($("missStatus"), "复制失败，手动复制：" + cmd, "warn");
+      }
+      return;
+    }
     var btn = ev.target.closest("button.miss-toggle");
     if (!btn) return;
     var term = btn.getAttribute("data-term");
@@ -1413,6 +1564,54 @@
       } finally { btn.disabled = false; }
     }, "确认上传");
     if (!ok) setStatus($("pendStatus"), "再点一次确认上传 " + targets.length + " 条词条", "warn");
+  });
+
+  $("pendBody").addEventListener("click", function (ev) {
+    var btn = ev.target.closest("button.pend-del");
+    if (!btn) return;
+    var alias = btn.getAttribute("data-alias") || "";
+    var ok = confirmInline(btn, async function () {
+      try {
+        var p = unwrap(await api("POST", "alias/delete", { alias: alias }));
+        if (p && p.status === "error") throw new Error(p.message || "删除失败");
+        setStatus($("pendStatus"), "已删除别名「" + alias + "」", "ok");
+        await loadAliasPending(); await loadContribStatus();
+      } catch (e) {
+        setStatus($("pendStatus"), "删除失败：" + (e.message || e), "err");
+      }
+    }, "确认删除");
+    if (!ok) setStatus($("pendStatus"), "再点一次确认删除别名「" + alias + "」", "warn");
+  });
+
+  /* 仪表盘候选采纳 */
+  $("dashCandTop").addEventListener("click", async function (ev) {
+    var acc = ev.target.closest("button.cand-accept");
+    if (acc) {
+      var word = acc.getAttribute("data-word") || "";
+      var row = acc.parentNode;
+      row.innerHTML = '<span style="flex:1;font-weight:600;">' + esc(word) +
+        '</span><input class="cand-meaning" placeholder="含义（1–300 字）" style="flex:2;" />' +
+        '<button class="mini primary cand-save" data-word="' + esc(word) + '">保存</button>';
+      var inp = row.querySelector("input.cand-meaning");
+      if (inp && inp.focus) inp.focus();
+      return;
+    }
+    var save = ev.target.closest("button.cand-save");
+    if (!save) return;
+    var w = save.getAttribute("data-word") || "";
+    var input = save.parentNode.querySelector("input.cand-meaning");
+    var meaning = input ? (input.value || "").trim() : "";
+    if (!meaning) { flash("先填含义", "err"); return; }
+    save.disabled = true;
+    try {
+      var p = unwrap(await api("POST", "candidates/accept", { scope: scope, word: w, meaning: meaning }));
+      if (p && p.status === "error") throw new Error(p.message || "采纳失败");
+      flash("已采纳「" + w + "」", "ok");
+      await loadDashboard();
+    } catch (e) {
+      flash("采纳失败：" + (e.message || e), "err");
+      save.disabled = false;
+    }
   });
 
   /* ---------------- 群显示名 ---------------- */

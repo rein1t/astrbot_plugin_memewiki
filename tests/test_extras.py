@@ -1,4 +1,4 @@
-"""P0：extras 表（出处 / 别名 / 关键词）与老库降级。
+﻿"""P0：extras 表（出处 / 别名 / 关键词）与老库降级。
 
 覆盖四件事：
 1. pack_data 的纯函数在字段缺失、字符串形态下都不抛；
@@ -214,7 +214,6 @@ class SearchOnlineMatchTests(unittest.TestCase):
             return {"items": items}
 
         probe._api_get = fake_api
-        probe._is_blocked = lambda title, scope="": False
         seen = {}
         probe._entry_data = lambda item, q, note, extra: seen.update(
             item=item, note=note, extra=extra

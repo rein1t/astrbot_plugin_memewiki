@@ -357,5 +357,58 @@ class ContribCountsTests(unittest.TestCase):
             self.assertEqual(p._contrib_counts(), {"queued": 2, "approved": 1})
 
 
+class SubmissionSourceTests(unittest.TestCase):
+    def test_source_column_roundtrip_and_old_table_migration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = make_probe(tmp)
+            p._submission_add("p1", "i1", "create", "面板词", "s", "queued", source="panel")
+            rows = p._submission_recent(5)
+            self.assertEqual(rows[0]["source"], "panel")
+
+    def test_old_submissions_table_gets_source_column(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "submissions.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE submissions (request_id TEXT PRIMARY KEY,"
+                " idem_key TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL,"
+                " scope TEXT NOT NULL, status TEXT NOT NULL,"
+                " entry_slug TEXT NOT NULL DEFAULT '',"
+                " created_at REAL NOT NULL, checked_at REAL NOT NULL DEFAULT 0)"
+            )
+            conn.commit()
+            conn.close()
+            p = make_probe(tmp)
+            conn = p._submissions_conn()
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(submissions)")}
+            conn.close()
+            self.assertIn("source", cols)
+
+
+class GuessTopDaysTests(unittest.TestCase):
+    def test_days_filter_and_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = make_probe(tmp)
+            p._community_path = Path(tmp) / "community.db"
+            now = time.time()
+            conn = p._community()
+            conn.execute(
+                "INSERT INTO guess_score(scope, uid, name, score, rounds, best, last_ts)"
+                " VALUES (?,?,?,?,?,?,?)",
+                ("g", "old", "旧", 9, 2, 5, now - 40 * 86400),
+            )
+            conn.execute(
+                "INSERT INTO guess_score(scope, uid, name, score, rounds, best, last_ts)"
+                " VALUES (?,?,?,?,?,?,?)",
+                ("g", "new", "新", 3, 1, 3, now),
+            )
+            conn.commit()
+            conn.close()
+            month = p._guess_top("g", 10, days=30)
+            self.assertEqual([row["uid"] for row in month], ["new"])
+            every = p._guess_top("g", 10, days=0)
+            self.assertEqual([row["uid"] for row in every], ["old", "new"])
+
+
 if __name__ == "__main__":
     unittest.main()

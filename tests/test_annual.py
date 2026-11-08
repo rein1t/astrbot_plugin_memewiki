@@ -1,4 +1,4 @@
-"""P6：年度梗报告（数据聚合、空数据、档案迁移）。"""
+﻿"""P6：年度梗报告（数据聚合、空数据、档案迁移）。"""
 from __future__ import annotations
 
 import sqlite3
@@ -16,12 +16,11 @@ def _new_probe(tmp: Path) -> Probe:
     p._data_dir = tmp
     p._community_path = tmp / "community.db"
     p._archive_path = tmp / "search_archive.db"
-    p._blocked_cache = {}
     p._state = {}
     p._titles = set()
     p._titles_cache = None
     p._titles_lower_cache = None
-    p.config = {"ranking_enable": True, "blocklist_enable": True, "archive_enable": True}
+    p.config = {"ranking_enable": True, "archive_enable": True}
     p._metrics = {}
     p._metric_day = Probe._day_str()
     return p

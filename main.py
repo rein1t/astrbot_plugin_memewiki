@@ -97,8 +97,6 @@ _HELP_SECTIONS = (
         ("/梗积分", "看本群猜梗榜", False),
         ("/梗积分 清除", "删自己的猜梗记录", False),
     )),
-    ("屏蔽", (
-    )),
     ("风格", (
         ("/梗风格", "查看本群接梗风格", False),
         ("/梗风格 接梗|玩梗|不懂", "切换本群风格", True),
@@ -603,12 +601,16 @@ class MemeWiki(Star):
             ("/astrbot_plugin_memewiki/contrib/submissions", self._api_contrib_submissions, ["GET"], "投稿队列"),
             ("/astrbot_plugin_memewiki/contrib/request", self._api_contrib_request, ["GET"], "查询单条投稿"),
             ("/astrbot_plugin_memewiki/contrib/rotate", self._api_contrib_rotate, ["POST"], "续期投稿凭证"),
+            ("/astrbot_plugin_memewiki/contrib/connect", self._api_contrib_connect, ["POST"], "领取投稿凭证"),
+            ("/astrbot_plugin_memewiki/contrib/create", self._api_contrib_create, ["POST"], "面板补一条"),
+            ("/astrbot_plugin_memewiki/guess/top", self._api_guess_top, ["GET"], "猜梗榜"),
             ("/astrbot_plugin_memewiki/source/coverage", self._api_source_coverage, ["GET"], "出处信息覆盖"),
             ("/astrbot_plugin_memewiki/miss", self._api_miss, ["GET"], "查不到的词"),
             ("/astrbot_plugin_memewiki/miss/ignore", self._api_miss_ignore, ["POST"], "忽略查不到的词"),
             ("/astrbot_plugin_memewiki/alias/pending", self._api_alias_pending, ["GET"], "待上传别名"),
             ("/astrbot_plugin_memewiki/alias/upload", self._api_alias_upload, ["POST"], "上传待审别名"),
             ("/astrbot_plugin_memewiki/alias/reconcile", self._api_alias_reconcile, ["GET"], "别名对账摘要"),
+            ("/astrbot_plugin_memewiki/alias/delete", self._api_alias_delete, ["POST"], "删除本地别名"),
         ]
         for route, handler, methods, desc in routes:
             try:
@@ -662,17 +664,6 @@ class MemeWiki(Star):
                     )
                     entry["group_name"] = str(row["label"])[:32]
                     entry["label"] = entry["group_name"]
-            for row in conn.execute("SELECT DISTINCT scope FROM blocked").fetchall():
-                key = str(row["scope"] or "")
-                if key and key not in out:
-                    out[key] = {
-                        "label": "",
-                        "auto_label": "",
-                        "group_name": "",
-                        "last_seen": 0.0,
-                        "msg_count": 0,
-                        "count": 0,
-                    }
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[memewiki] 读取群概览失败: {exc}")
         finally:
@@ -1033,6 +1024,12 @@ class MemeWiki(Star):
             "inject_budget_chars": int(self._cfg("inject_budget_chars", 1200) or 0),
             "ranking": self._ranking_on(scope),
             "candidate": self._candidate_on(scope),
+            "candidate_min_count": int(
+                self._setting(scope, "candidate_min_count", 6) or 6
+            ),
+            "candidate_min_days": int(
+                self._setting(scope, "candidate_min_days", 2) or 2
+            ),
             "manage_admin_only": self._manage_only(scope),
         }
         miss_top = await asyncio.to_thread(self._archive_miss_top, 5)
@@ -1581,6 +1578,220 @@ class MemeWiki(Star):
             }
         )
 
+    async def _api_contrib_connect(self):
+        data = (await request.get_json(silent=True)) or {}
+        platform = str(data.get("platform") or "QQ").strip()[:80]
+        client_id = str(data.get("client_id") or "").strip()[:120]
+        name = str(data.get("name") or "").strip()[:100]
+        contact = str(data.get("contact") or "").strip()[:200]
+        homepage = str(data.get("homepage") or "").strip()[:300]
+        if len(client_id) < 2 or len(name) < 2 or len(contact) < 2:
+            return (
+                jsonify(
+                    {
+                        "status": "error",
+                        "message": "client_id、公开署名、联系方式都要填（各至少 2 字符）",
+                    }
+                ),
+                400,
+            )
+        payload = {
+            "platform": platform or "QQ",
+            "client_id": client_id,
+            "name": name,
+            "contact": contact,
+            "plugin_name": "astrbot_plugin_memewiki",
+            "plugin_version": "2.0.0",
+            "homepage": homepage
+            or "https://github.com/in1t1a1/astrbot_plugin_memewiki",
+            "description": "AstrBot memewiki plugin (QQ groups, self-hosted)",
+        }
+        code, resp = await self._wiki_request(
+            "POST", "/api/v1/integrations/clients", payload, timeout=15.0
+        )
+        detail = str(resp.get("detail") or resp.get("message") or "").strip()
+        if code == 429:
+            return (
+                jsonify(
+                    {
+                        "status": "error",
+                        "message": "站方 429：领取次数已达上限，请保留并复用已有凭证；"
+                        "也可在本机出口领取后把 credentials.json 放上来。",
+                    }
+                ),
+                429,
+            )
+        if code in (400, 422):
+            return (
+                jsonify({"status": "error", "message": detail or "站方说参数不对"}),
+                400,
+            )
+        if code == 0 or code >= 500:
+            return (
+                jsonify(
+                    {"status": "error", "message": detail or f"站方暂时不可用（{code}）"}
+                ),
+                502,
+            )
+        if code != 201:
+            return (
+                jsonify({"status": "error", "message": detail or f"站方返回 {code}"}),
+                400,
+            )
+        token = str(resp.get("token") or "")
+        if not token:
+            return jsonify({"status": "error", "message": "站方没有返回 token"}), 502
+        record = {
+            "token": token,
+            "client_id": resp.get("client_id") or client_id,
+            "expires_at": str(resp.get("expires_at") or ""),
+            "platform": platform,
+            "name": name,
+            "contact": contact,
+            "homepage": payload["homepage"],
+            "plugin_name": payload["plugin_name"],
+            "obtained_at": time.time(),
+            "token_invalid": False,
+        }
+        self._write_credentials(record)
+        logger.info(
+            f"[memewiki] 已领取投稿凭证 client={record['client_id']} name={name}"
+        )
+        return jsonify(
+            {
+                "status": "ok",
+                "credential": self._credential_state(),
+                "message": "已领取凭证，90 天内有效；旧 token 会被覆盖。",
+            }
+        )
+
+    async def _api_contrib_create(self):
+        data = (await request.get_json(silent=True)) or {}
+        scope = _valid_scope(str(data.get("scope") or ""))
+        title = str(data.get("title") or "").strip()
+        body = str(data.get("content_md") or data.get("content") or "").strip()
+        err = self._validate_contribution(title, body)
+        if err:
+            return jsonify({"status": "error", "message": err}), 400
+        blocked = self._require_contrib(scope)
+        if blocked:
+            return jsonify({"status": "error", "message": blocked}), 400
+        quota = self._contrib_quota_block("webui")
+        if quota:
+            return jsonify({"status": "error", "message": quota}), 429
+        hit = await asyncio.to_thread(self._local_match, title, scope)
+        if hit:
+            return (
+                jsonify(
+                    {"status": "error", "message": f"词库里已经有了：《{hit}》"}
+                ),
+                409,
+            )
+        state, item = await self._public_lookup(title)
+        if state == "hit":
+            slug = str(item.get("slug") or "") if isinstance(item, dict) else ""
+            if slug:
+                with contextlib.suppress(Exception):
+                    await self._detail_cached(slug)
+            return (
+                jsonify(
+                    {"status": "error", "message": f"站上已经收录了「{title}」，不用重复投稿"}
+                ),
+                409,
+            )
+        if state == "error":
+            return (
+                jsonify(
+                    {"status": "error", "message": "现在连不上梗Wiki，60 秒后再试"}
+                ),
+                502,
+            )
+        token = str(self._read_credentials().get("token") or "")
+        idem = hashlib.sha256(os.urandom(16)).hexdigest()[:40]
+        payload = {
+            "kind": "create",
+            "changes": {"title": title, "content_md": body, "tags_csv": ""},
+            "reason": "面板补一条：群友反馈查不到这个词",
+        }
+        status, resp = await self._wiki_request(
+            "POST",
+            INTEGRATION_ENTRY_PATH,
+            payload,
+            token=token,
+            idem=idem,
+            timeout=15.0,
+        )
+        if status in (401, 403):
+            self._mark_token_invalid()
+            return jsonify({"status": "error", "message": "投稿凭证失效"}), 401
+        if status == 429:
+            return jsonify({"status": "error", "message": "站方限流（429），稍后再试"}), 429
+        if status == 409:
+            return (
+                jsonify(
+                    {"status": "error", "message": "这个标题正在审核或已存在"}
+                ),
+                409,
+            )
+        if status == 202:
+            request_id = str(resp.get("request_id") or "")
+            duplicate = bool(resp.get("duplicate"))
+            if duplicate:
+                old = self._submission_find_idem(idem)
+                if old:
+                    request_id = str(old.get("request_id") or request_id)
+            self._submission_add(
+                request_id, idem, "create", title, scope, "queued", source="panel"
+            )
+            self._quota_add("create", "webui")
+            return jsonify(
+                {
+                    "status": "ok",
+                    "request_id": request_id,
+                    "short_id": self._short_id(request_id),
+                    "duplicate": duplicate,
+                    "message": "已提交，等待审核",
+                }
+            )
+        if status == 0 or status >= 500:
+            return (
+                jsonify({"status": "error", "message": "站方暂时不可用，这次没提交成功"}),
+                502,
+            )
+        message = str(resp.get("detail") or resp.get("message") or "").strip()
+        return (
+            jsonify(
+                {"status": "error", "message": message or f"站方返回 {status}"}
+            ),
+            400,
+        )
+
+    async def _api_guess_top(self):
+        scope = _valid_scope(str(request.args.get("scope") or ""))
+        period = str(request.args.get("period") or "month").strip()
+        days = 30 if period in ("month", "30d") else 0
+        items = self._guess_top(scope, 10, days=days)
+        for item in items:
+            name = str(item.get("name") or "")
+            item["display"] = name or ("玩家 " + str(item.get("uid") or "")[:4])
+        return jsonify({"status": "ok", "scope": scope, "period": period, "items": items})
+
+    async def _api_alias_delete(self):
+        data = (await request.get_json(silent=True)) or {}
+        alias = str(data.get("alias") or "").strip()
+        if not alias:
+            return jsonify({"status": "error", "message": "缺 alias"}), 400
+        scope = _valid_scope(str(data.get("scope") or ""))
+        bucket = self._aliases_groups.get(scope) if scope else self._aliases
+        if not isinstance(bucket, dict) or alias not in bucket:
+            return jsonify({"status": "error", "message": "没有这条别名"}), 404
+        target = self._alias_target(alias, scope, bucket=bucket)
+        bucket.pop(alias, None)
+        self._save_aliases()
+        self._invalidate_term_cache()
+        logger.info(f"[memewiki] 面板删除别名 {alias} -> {target} scope={scope or 'global'}")
+        return jsonify({"status": "ok", "alias": alias, "target": target})
+
     async def _api_source_coverage(self):
         conn = self._db()
         if conn is None:
@@ -1593,18 +1804,28 @@ class MemeWiki(Star):
                 built_at = str(row[0]) if row else ""
             extras = 0
             creators = 0
+            with_bvid = 0
+            with_creator = 0
+            latest_published = ""
             enabled = False
             try:
-                extras = int(
+                with_bvid = int(
                     conn.execute(
                         "SELECT COUNT(*) FROM extras WHERE bvid != ''"
                     ).fetchone()[0]
                 )
-                creators = int(
+                with_creator = int(
                     conn.execute(
                         "SELECT COUNT(DISTINCT creator) FROM extras WHERE creator != ''"
                     ).fetchone()[0]
                 )
+                with contextlib.suppress(sqlite3.Error):
+                    row = conn.execute(
+                        "SELECT MAX(published) FROM extras WHERE published != ''"
+                    ).fetchone()
+                    latest_published = str(row[0]) if row and row[0] else ""
+                extras = with_bvid
+                creators = with_creator
                 enabled = True
             except sqlite3.Error:
                 enabled = False
@@ -1618,8 +1839,12 @@ class MemeWiki(Star):
                 "status": "ok",
                 "enabled": enabled,
                 "memes": memes,
+                "total": memes,
                 "extras": extras,
+                "with_bvid": with_bvid,
+                "with_creator": with_creator,
                 "creators": creators,
+                "latest_published": latest_published,
                 "built_at": built_at,
             }
         )
@@ -1630,17 +1855,34 @@ class MemeWiki(Star):
         except (TypeError, ValueError):
             limit = 50
         limit = max(1, min(limit, 100))
+        try:
+            days = int(request.args.get("days") or 7)
+        except (TypeError, ValueError):
+            days = 7
+        try:
+            min_hits = int(request.args.get("min_hits") or 1)
+        except (TypeError, ValueError):
+            min_hits = 1
+        min_hits = max(1, min(min_hits, 1000))
         conn = None
         items: list[dict] = []
         try:
             conn = self._archive_conn()
             now = time.time()
-            for row in conn.execute(
+            sql = (
                 "SELECT term, hint, searches, updated_at, ignored_until"
                 " FROM archive WHERE status = 'miss'"
-                " ORDER BY searches DESC, updated_at DESC LIMIT ?",
-                (limit,),
-            ).fetchall():
+            )
+            args: list = []
+            if days > 0:
+                sql += " AND updated_at >= ?"
+                args.append(now - days * 86400)
+            if min_hits > 1:
+                sql += " AND searches >= ?"
+                args.append(min_hits)
+            sql += " ORDER BY searches DESC, updated_at DESC LIMIT ?"
+            args.append(limit)
+            for row in conn.execute(sql, tuple(args)).fetchall():
                 ignored_until = float(row[4] or 0)
                 items.append(
                     {
@@ -1658,7 +1900,9 @@ class MemeWiki(Star):
         finally:
             if conn is not None:
                 conn.close()
-        return jsonify({"status": "ok", "items": items})
+        return jsonify(
+            {"status": "ok", "items": items, "days": days, "min_hits": min_hits}
+        )
 
     async def _api_miss_ignore(self):
         data = (await request.get_json(silent=True)) or {}
@@ -5217,14 +5461,22 @@ class MemeWiki(Star):
             conn.close()
         return {str(row[0]): str(row[1] or "") for row in rows}
 
-    def _guess_top(self, scope: str, limit: int = 10) -> list[dict]:
+    def _guess_top(
+        self, scope: str, limit: int = 10, days: int = 0
+    ) -> list[dict]:
         conn = self._community()
         try:
-            rows = conn.execute(
-                "SELECT uid, name, score, rounds, best FROM guess_score"
-                " WHERE scope = ? ORDER BY score DESC, last_ts ASC LIMIT ?",
-                (scope, max(1, min(int(limit or 10), 50))),
-            ).fetchall()
+            sql = (
+                "SELECT uid, name, score, rounds, best, last_ts FROM guess_score"
+                " WHERE scope = ?"
+            )
+            args: list = [scope]
+            if days > 0:
+                sql += " AND last_ts >= ?"
+                args.append(time.time() - days * 86400)
+            sql += " ORDER BY score DESC, last_ts ASC LIMIT ?"
+            args.append(max(1, min(int(limit or 10), 50)))
+            rows = conn.execute(sql, tuple(args)).fetchall()
         finally:
             conn.close()
         return [
@@ -5234,6 +5486,7 @@ class MemeWiki(Star):
                 "score": int(row[2] or 0),
                 "rounds": int(row[3] or 0),
                 "best": int(row[4] or 0),
+                "last_ts": float(row[5] or 0),
             }
             for row in rows
         ]
@@ -6437,6 +6690,7 @@ class MemeWiki(Star):
                     scope      TEXT NOT NULL,
                     status     TEXT NOT NULL,
                     entry_slug TEXT NOT NULL DEFAULT '',
+                    source     TEXT NOT NULL DEFAULT 'command',
                     created_at REAL NOT NULL,
                     checked_at REAL NOT NULL DEFAULT 0
                 );
@@ -6453,6 +6707,11 @@ class MemeWiki(Star):
             cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(quota)")}
             if "uid" not in cols:
                 conn.execute("ALTER TABLE quota ADD COLUMN uid TEXT NOT NULL DEFAULT ''")
+            sub_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(submissions)")}
+            if "source" not in sub_cols:
+                conn.execute(
+                    "ALTER TABLE submissions ADD COLUMN source TEXT NOT NULL DEFAULT 'command'"
+                )
         except sqlite3.Error as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 初始化投稿库失败: {exc}")
         return conn
@@ -6498,14 +6757,26 @@ class MemeWiki(Star):
         scope: str,
         status: str,
         entry_slug: str = "",
+        source: str = "command",
     ) -> None:
         conn = self._submissions_conn()
         try:
             conn.execute(
                 "INSERT OR REPLACE INTO submissions"
-                " (request_id, idem_key, kind, title, scope, status, entry_slug, created_at, checked_at)"
-                " VALUES (?,?,?,?,?,?,?,?,0)",
-                (request_id, idem, kind, title, scope, status, entry_slug, time.time()),
+                " (request_id, idem_key, kind, title, scope, status, entry_slug, source,"
+                "  created_at, checked_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,0)",
+                (
+                    request_id,
+                    idem,
+                    kind,
+                    title,
+                    scope,
+                    status,
+                    entry_slug,
+                    source,
+                    time.time(),
+                ),
             )
             conn.commit()
         except sqlite3.Error as exc:  # noqa: BLE001
@@ -7791,6 +8062,7 @@ class MemeWiki(Star):
                     "UPDATE candidates SET status = 'accepted' WHERE scope = ? AND word = ?",
                     (scope, key),
                 )
+            self._metric("candidate.accepted")
         finally:
             if conn is not None:
                 conn.close()
@@ -8826,9 +9098,6 @@ class MemeWiki(Star):
                 return
             # 直通命中时别折叠：它已经是完整标题（「BanBanBan」「OIOIOI」不是重复打字）。
             query = direct or self._normalize_query(query)
-            if self._is_blocked(query, scope):
-                logger.info(f"[memewiki] 屏蔽词，跳过预查: {query}")
-                return
             mode = self._search_mode()
             now = time.time()
             self._cache_sweep(now)

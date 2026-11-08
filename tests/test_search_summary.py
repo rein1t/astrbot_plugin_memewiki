@@ -1,4 +1,4 @@
-"""Non-blocking search-archive summary tests (standard library only)."""
+﻿"""Non-blocking search-archive summary tests (standard library only)."""
 from __future__ import annotations
 
 import unittest
@@ -97,7 +97,6 @@ class SearchSummaryTests(unittest.IsolatedAsyncioTestCase):
             online.append(q)
             return {"title": "在线结果"}
 
-        self.p._is_blocked = lambda q, s: False
         self.p._find_user_term = user_term
         self.p._local_lookup = local
         self.p._search_online = search

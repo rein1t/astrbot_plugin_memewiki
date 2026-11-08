@@ -1,4 +1,4 @@
-"""P3 猜梗：判分、排名、积分与抽题。"""
+﻿"""P3 猜梗：判分、排名、积分与抽题。"""
 
 from __future__ import annotations
 
@@ -19,7 +19,6 @@ def make_probe(tmp: Path) -> Probe:
     probe._aliases = {}
     probe._aliases_groups = {}
     probe._guess_recent = {}
-    probe._blocklist_on = lambda *args, **kwargs: False
     probe._db = lambda: sqlite3.connect(probe._db_path)
     probe._extras_ok = False
     return probe
