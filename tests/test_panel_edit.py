@@ -90,8 +90,6 @@ class PanelEditMarkupTests(unittest.TestCase):
             encoding="utf-8"
         )
         for token in (
-            'id="groupName"',
-            'id="groupNameSave"',
             "term-edit",
             "alias-edit",
             "cand-edit",
@@ -100,6 +98,8 @@ class PanelEditMarkupTests(unittest.TestCase):
             'id="view-groupnames"',
             "loadGroupNames",
             'id="todaySync"',
+            'id="todayRate"',
+            'id="dashMissTop"',
             'id="arcSummarize"',
             "archive/summarize",
         ):

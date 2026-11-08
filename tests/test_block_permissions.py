@@ -1,4 +1,4 @@
-"""P1：屏蔽词与管理权限。"""
+"""管理权限：管理员开关与操作者回执。"""
 from __future__ import annotations
 
 import tempfile
@@ -24,39 +24,18 @@ class FakeEvent:
         return self._name
 
 
-class BlockTests(unittest.TestCase):
+class PermissionTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="memewiki-block-"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="memewiki-perm-"))
         self.p = Probe()
         self.p._data_dir = self.tmp
         self.p._community_path = self.tmp / "community.db"
-        self.p._blocked_cache = {}
         self.p._state = {}
-        self.p.config = {"blocklist_enable": True, "manage_admin_only": True}
-        self.p._load_blocked_cache()
+        self.p.config = {"manage_admin_only": True}
 
     def tearDown(self):
         import shutil
         shutil.rmtree(self.tmp, ignore_errors=True)
-
-    def test_group_and_global_union(self):
-        self.assertTrue(self.p._block_add("g1", "狗东"))
-        self.assertTrue(self.p._block_add("", "飞八"))
-        self.assertTrue(self.p._is_blocked("狗东", "g1"))
-        self.assertTrue(self.p._is_blocked("飞八", "g2"))
-        self.assertFalse(self.p._is_blocked("狗东", "g2"))
-        self.assertFalse(self.p._is_blocked("狗东", ""))
-
-    def test_remove_only_touches_its_bucket(self):
-        self.p._block_add("g1", "狗东")
-        self.assertTrue(self.p._block_remove("g1", "狗东"))
-        self.assertFalse(self.p._is_blocked("狗东", "g1"))
-        self.assertFalse(self.p._block_remove("g1", "狗东"))
-
-    def test_blocklist_switch_disables_all(self):
-        self.p._block_add("g1", "狗东")
-        self.p.config["blocklist_enable"] = False
-        self.assertFalse(self.p._is_blocked("狗东", "g1"))
 
     def test_manage_only_default_and_group_override(self):
         p = self.p

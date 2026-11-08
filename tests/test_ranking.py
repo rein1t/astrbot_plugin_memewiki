@@ -26,9 +26,8 @@ def _new_probe(tmp: Path) -> Probe:
     p = Probe()
     p._data_dir = tmp
     p._community_path = tmp / "community.db"
-    p._blocked_cache = {}
     p._state = {}
-    p.config = {"ranking_enable": True, "blocklist_enable": True}
+    p.config = {"ranking_enable": True}
     p._rank_buffer = {}
     p._group_seen_buffer = {}
     p._metrics = {}
@@ -44,7 +43,6 @@ def _new_probe(tmp: Path) -> Probe:
     p._user_terms_groups = {"g1": {"群梗": {"meaning": "群里的话"}}}
     p._aliases = {}
     p._aliases_groups = {"g1": {"老八": "早八"}}
-    p._blocked_cache = {"": {"屏蔽": 1.0}}
     p._alias_target = lambda alias, scope="": ({"老八": "早八"}.get(alias) or "")
     return p
 
@@ -71,14 +69,13 @@ class RankingBufferTests(unittest.TestCase):
 
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_buffer_counts_known_terms_and_skips_blocked(self):
+    def test_buffer_counts_known_terms(self):
         self.p._note_group_seen("g1", FakeGroupEvent())
-        self.p._buffer_ranking("g1", "今天聊飞八分钱、老八和屏蔽")
+        self.p._buffer_ranking("g1", "今天聊飞八分钱和老八")
         self.p._buffer_ranking("g1", "早八又来了")
         hits = {term: n for (_scope, term, _day), n in self.p._rank_buffer.items()}
         self.assertEqual(hits.get("飞八分钱"), 1)
         self.assertEqual(hits.get("早八"), 2)   # 老八 → 早八，同一词只算一次
-        self.assertNotIn("屏蔽", hits)
 
     def test_flush_writes_daily_meta_and_group_seen(self):
         self.p._note_group_seen("g1", FakeGroupEvent())

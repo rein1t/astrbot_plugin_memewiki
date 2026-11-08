@@ -64,8 +64,6 @@ def _make_probe(tmp: Path, with_extras: bool = True):
     probe._extras_ok = None
     probe._prefix_cache = None
     probe._titles = []
-    probe._blocked_cache = {}
-    probe._blocklist_on = lambda *args, **kwargs: False
     probe._aliases = {}
     probe._aliases_groups = {}
     probe._user_terms = {}
@@ -134,13 +132,6 @@ class TermIndexTests(unittest.TestCase):
             hit = probe._local_exact("kskbl")
             self.assertEqual(hit["title"], "开播了")
             self.assertEqual(hit["reason"], "本地别名")
-
-    def test_blocked_title_is_not_exact(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            probe, _ = _make_probe(Path(tmp))
-            probe._blocklist_on = lambda *args, **kwargs: True
-            probe._blocked_cache = {"": {"康神开播了": 1}}
-            self.assertIsNone(probe._local_exact("康神开播了"))
 
     def test_slang_tables_are_last(self):
         with tempfile.TemporaryDirectory() as tmp:

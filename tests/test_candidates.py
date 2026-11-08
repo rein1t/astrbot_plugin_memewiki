@@ -14,9 +14,8 @@ def _new_probe(tmp: Path) -> Probe:
     p = Probe()
     p._data_dir = tmp
     p._community_path = tmp / "community.db"
-    p._blocked_cache = {}
     p._state = {}
-    p.config = {"candidate_enable": True, "blocklist_enable": True}
+    p.config = {"candidate_enable": True}
     p._cand_buffer = {}
     p._rank_buffer = {}
     p._group_seen_buffer = {}
@@ -30,7 +29,6 @@ def _new_probe(tmp: Path) -> Probe:
     p._user_terms_groups = {"g1": {"群梗": {"meaning": "群里的话"}}}
     p._aliases = {}
     p._aliases_groups = {}
-    p._blocked_cache = {"": {"屏蔽": 1.0}}
     return p
 
 
@@ -45,12 +43,11 @@ class CandidateTokenTests(unittest.TestCase):
         self.assertNotIn("小明", tokens)
         self.assertNotIn("https", tokens)
 
-    def test_filter_stopword_title_fragment_known_and_blocked(self):
+    def test_filter_stopword_title_fragment_and_known(self):
         p = _new_probe(Path(tempfile.mkdtemp(prefix="memewiki-cand-")))
         self.assertTrue(p._candidate_filtered("哈哈", "g1"))
         self.assertTrue(p._candidate_filtered("妈妈", "g1"))       # 标题碎片
         self.assertTrue(p._candidate_filtered("群梗", "g1"))       # 已有黑话
-        self.assertTrue(p._candidate_filtered("屏蔽", "g1"))       # 被屏蔽
         self.assertFalse(p._candidate_filtered("阿伟", "g1"))
 
 

@@ -98,11 +98,6 @@ _HELP_SECTIONS = (
         ("/梗积分 清除", "删自己的猜梗记录", False),
     )),
     ("屏蔽", (
-        ("/梗屏蔽 <词>", "屏蔽到本群", True),
-        ("/梗屏蔽 全局 <词>", "屏蔽到所有群", True),
-        ("/梗屏蔽 列表", "看已屏蔽的词", False),
-        ("/梗屏蔽 删除 <词>", "取消本群屏蔽", True),
-        ("/梗屏蔽 删除 全局 <词>", "取消全局屏蔽", True),
     )),
     ("风格", (
         ("/梗风格", "查看本群接梗风格", False),
@@ -491,7 +486,6 @@ class MemeWiki(Star):
         self._submissions_path = self._data_dir / "submissions.db"
         # /梗别名 上传 的两段确认（120 秒内有效），key = scope|uid。
         self._contrib_confirm: dict[str, tuple[float, dict]] = {}
-        self._blocked_cache: dict[str, dict[str, float]] = {}
         self._pending_confirm: dict[str, tuple[float, str]] = {}
         # P2 一体化检索：站上别名/关键词倒排（别名 → 标题），以及 /梗 序号待选。
         self._alias_index: dict[str, str] = {}
@@ -588,9 +582,6 @@ class MemeWiki(Star):
             ("/astrbot_plugin_memewiki/aliases/save", self._api_aliases_save, ["POST"], "新增或更新别名"),
             ("/astrbot_plugin_memewiki/aliases/delete", self._api_aliases_delete, ["POST"], "删除别名"),
             ("/astrbot_plugin_memewiki/titles", self._api_titles_search, ["GET"], "按关键词搜词库标题"),
-            ("/astrbot_plugin_memewiki/blocked", self._api_blocked_list, ["GET"], "列出屏蔽词"),
-            ("/astrbot_plugin_memewiki/blocked/add", self._api_blocked_add, ["POST"], "屏蔽一个词"),
-            ("/astrbot_plugin_memewiki/blocked/remove", self._api_blocked_remove, ["POST"], "取消屏蔽"),
             ("/astrbot_plugin_memewiki/sync", self._api_sync, ["POST"], "立即更新词库"),
             ("/astrbot_plugin_memewiki/sync/status", self._api_sync_status, ["GET"], "更新进度"),
             ("/astrbot_plugin_memewiki/stats", self._api_stats, ["GET"], "仪表盘统计"),
@@ -873,32 +864,6 @@ class MemeWiki(Star):
         items = self._search_titles(q, 12) if q else []
         return jsonify({"status": "ok", "query": q, "count": len(items), "items": items})
 
-    # ---------------- WebUI：屏蔽词接口 ----------------
-
-    async def _api_blocked_list(self):
-        scope = _valid_scope(str(request.args.get("scope") or ""))
-        rows = await asyncio.to_thread(self._blocked_rows, scope)
-        return jsonify({"status": "ok", "scope": scope, "count": len(rows), "items": rows})
-
-    async def _api_blocked_add(self):
-        data = (await request.get_json(silent=True)) or {}
-        scope = _valid_scope(str(data.get("scope") or ""))
-        term = str(data.get("term") or "").strip()
-        if not term or len(term) > 40:
-            return jsonify({"status": "error", "message": "屏蔽词要 1–40 个字"}), 400
-        added = await asyncio.to_thread(self._block_add, scope, term)
-        logger.info(f"[memewiki] WebUI 屏蔽「{term}」scope={scope or '-'}")
-        return jsonify({"status": "ok", "added": added, "scope": scope, "term": term})
-
-    async def _api_blocked_remove(self):
-        data = (await request.get_json(silent=True)) or {}
-        scope = _valid_scope(str(data.get("scope") or ""))
-        term = str(data.get("term") or "").strip()
-        if not term:
-            return jsonify({"status": "error", "message": "要填屏蔽词"}), 400
-        removed = await asyncio.to_thread(self._block_remove, scope, term)
-        return jsonify({"status": "ok", "removed": removed, "scope": scope, "term": term})
-
     # ---------------- WebUI：一键更新 ----------------
 
     async def _api_sync(self):
@@ -1070,6 +1035,15 @@ class MemeWiki(Star):
             "candidate": self._candidate_on(scope),
             "manage_admin_only": self._manage_only(scope),
         }
+        miss_top = await asyncio.to_thread(self._archive_miss_top, 5)
+        candidate_top: list[dict] = []
+        if scope:
+            try:
+                candidate_top = await asyncio.to_thread(
+                    self._candidate_rows, scope, "new", None, None, 3
+                )
+            except Exception:  # noqa: BLE001
+                candidate_top = []
         last_sync_at = self._sync_ts(self._state.get("last_sync_at")) or None
         last_sync_count = int(self._state.get("last_sync_count") or 0)
         today_sync_count = self._sync_today_count(last_sync_at, last_sync_count)
@@ -1088,6 +1062,8 @@ class MemeWiki(Star):
                 "ranking_total": total,
                 "ranking_terms": terms,
                 "candidates": candidate_count,
+                "candidate_top": candidate_top,
+                "miss_top": miss_top,
                 "settings": settings,
                 "sync": {
                     "last_sync_at": last_sync_at,
@@ -1911,10 +1887,6 @@ class MemeWiki(Star):
             await self._migrate_flat_config()
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 迁移旧配置失败，按默认处理: {exc}")
-        try:
-            await asyncio.to_thread(self._load_blocked_cache)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[memewiki] 载入屏蔽缓存失败，按空处理: {exc}")
         # 榜单队列每 5 秒刷一次；启动时顺手清掉 400 天前的日表（年报只要 365 天）。
         if self._stats_task is None or self._stats_task.done():
             self._stats_task = asyncio.create_task(self._stats_loop())
@@ -5659,147 +5631,7 @@ class MemeWiki(Star):
         async for item in self._rich(event, spec, self._spec_to_text(spec), "archive"):
             yield item
 
-    # ---------------- 2.0：屏蔽 / 权限指令 ----------------
-
-    @filter.command("梗屏蔽")
-    async def block_cmd(self, event: AstrMessageEvent):
-        """屏蔽词：/梗屏蔽 <词> | 全局 <词> | 列表 | 删除 <词> | 删除 全局 <词>"""
-        raw = re.sub(r"^/?梗屏蔽\s*", "", (event.message_str or "").strip()).strip()
-        scope = self._scope_of(event)
-
-        def usage() -> str:
-            return (
-                "用法：\n"
-                "/梗屏蔽 <词>          本群不再认这个词\n"
-                "/梗屏蔽 全局 <词>     全群屏蔽（管理员，需确认）\n"
-                "/梗屏蔽 列表          看本群 + 全局\n"
-                "/梗屏蔽 删除 <词>     取消本群屏蔽\n"
-                "/梗屏蔽 删除 全局 <词>  取消全局屏蔽（管理员）"
-            )
-
-        if not raw or raw in ("帮助", "help", "用法"):
-            yield event.plain_result(usage())
-            return
-
-        if not self._blocklist_on():
-            if raw not in ("列表", "list"):
-                yield event.plain_result(
-                    "屏蔽功能已在插件配置里关闭（blocklist_enable=false），先打开再用。"
-                )
-                return
-
-        if raw in ("列表", "list"):
-            rows = await asyncio.to_thread(self._blocked_rows, scope)
-            if not rows:
-                yield event.plain_result("本群和全局都还没有屏蔽词。")
-                return
-            spec = {
-                "title": "屏蔽词",
-                "subtitle": f"本群 + 全局，共 {len(rows)} 个",
-                "sections": [
-                    {
-                        "type": "list",
-                        "rows": [
-                            {
-                                "label": f"[{'全局' if row['global'] else '本群'}] {row['term']}",
-                                "value": "",
-                            }
-                            for row in rows[:40]
-                        ],
-                    },
-                    {
-                        "type": "note",
-                        "text": "被屏蔽的词按「词库没收录」处理：不注入、不查询、不进榜单和候选。",
-                    },
-                ],
-                "footer": "梗百科 v2.0.0 · 屏蔽",
-                "max_rows": 40,
-            }
-            self._metric("lookup.cmd")
-            async for item in self._rich(event, spec, self._spec_to_text(spec), "blocked"):
-                yield item
-            return
-
-        if raw in ("确认", "confirm"):
-            key = (scope, "block_global")
-            pending = self._pending_confirm.get(key)
-            if not pending or pending[0] < time.time():
-                yield event.plain_result("没有待确认的全局屏蔽（或已超过 30 秒）。")
-                return
-            self._pending_confirm.pop(key, None)
-            term = str(pending[2]) if len(pending) > 2 else ""
-            if not term:
-                yield event.plain_result("待确认内容已失效，请重新发一次。")
-                return
-            added = await asyncio.to_thread(self._block_add, "", term)
-            logger.info(
-                f"[memewiki] 全局屏蔽「{term}」by {self._actor_label(event)} "
-                f"scope={scope or '-'}"
-            )
-            yield event.plain_result(
-                f"已全局屏蔽「{term}」。" + ("（原来就在）" if not added else "")
-                + self._actor_suffix(event, scope)
-            )
-            return
-
-        if raw.startswith("删除") or raw.startswith("删 "):
-            term = re.sub(r"^删除?\s*", "", raw).strip()
-            is_global = term.startswith("全局") and (term == "全局" or term[2:3].isspace())
-            if is_global:
-                term = term[2:].strip()
-            if not term:
-                yield event.plain_result("还差要取消屏蔽的词。格式：/梗屏蔽 删除 <词>")
-                return
-            if is_global and not self._may_manage(event, scope):
-                yield event.plain_result(self._refuse_manage())
-                return
-            if not is_global and scope and not self._may_manage(event, scope):
-                yield event.plain_result(self._refuse_manage())
-                return
-            removed = await asyncio.to_thread(self._block_remove, "" if is_global else scope, term)
-            if not removed:
-                where = "全局" if is_global else "本群"
-                yield event.plain_result(f"{where}没有屏蔽「{term}」。")
-                return
-            yield event.plain_result(
-                f"已取消{'全局' if is_global else '本群'}屏蔽「{term}」。"
-                + self._actor_suffix(event, scope)
-            )
-            return
-
-        is_global = raw.startswith("全局") and (raw == "全局" or raw[2:3].isspace())
-        if is_global:
-            raw = raw[2:].strip()
-        term = raw.strip()
-        if not term:
-            yield event.plain_result("还差要屏蔽的词。格式：/梗屏蔽 <词>")
-            return
-        if len(term) > 40:
-            yield event.plain_result("屏蔽词最长 40 个字。")
-            return
-        if not scope and not is_global:
-            is_global = True   # 私聊没有本群，只能操作全局
-
-        if is_global:
-            if not self._may_manage(event, scope):
-                yield event.plain_result(self._refuse_manage())
-                return
-            key = (scope, "block_global")
-            self._pending_confirm[key] = (time.time() + 30, "block_global", term)
-            yield event.plain_result(
-                f"即将全局屏蔽「{term}」，所有群都不再认这个词。\n"
-                "30 秒内发 `/梗屏蔽 确认` 生效；不想屏蔽就忽略这条。"
-            )
-            return
-
-        if not self._may_manage(event, scope):
-            yield event.plain_result(self._refuse_manage())
-            return
-        added = await asyncio.to_thread(self._block_add, scope, term)
-        yield event.plain_result(
-            f"已屏蔽「{term}」。" + ("（原来就在）" if not added else "")
-            + self._actor_suffix(event, scope)
-        )
+    # ---------------- 2.0：权限指令 ----------------
 
     @filter.command("梗权限")
     async def perm_cmd(self, event: AstrMessageEvent):
@@ -7310,6 +7142,30 @@ class MemeWiki(Star):
             "size": self._archive_path.stat().st_size if self._archive_path.exists() else 0,
         }
 
+    def _archive_miss_top(self, limit: int = 5) -> list[dict]:
+        """仪表盘用：查得最多、还没收录的词。人工忽略的到期前不出现。"""
+        if not self._archive_path.exists():
+            return []
+        try:
+            with contextlib.closing(self._archive_conn()) as conn, conn:
+                rows = conn.execute(
+                    "SELECT term, searches, updated_at FROM archive"
+                    " WHERE status = 'miss' AND (ignored_until IS NULL OR ignored_until <= ?)"
+                    " ORDER BY searches DESC, updated_at DESC LIMIT ?",
+                    (time.time(), max(1, int(limit or 5))),
+                ).fetchall()
+        except sqlite3.Error as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 统计未收录词失败: {exc}")
+            return []
+        return [
+            {
+                "term": str(row["term"] or ""),
+                "searches": int(row["searches"] or 1),
+                "updated_at": float(row["updated_at"] or 0),
+            }
+            for row in rows
+        ]
+
     def _archive_clear(self) -> int:
         try:
             # 1.7.3 是 `with self._archive_conn() as conn:`：sqlite3 的连接上下文
@@ -7601,12 +7457,6 @@ class MemeWiki(Star):
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(
                 """
-                CREATE TABLE IF NOT EXISTS blocked (
-                    scope TEXT NOT NULL,
-                    term TEXT NOT NULL,
-                    created_at REAL NOT NULL,
-                    PRIMARY KEY (scope, term)
-                );
                 CREATE TABLE IF NOT EXISTS group_meta (
                     scope TEXT PRIMARY KEY,
                     label TEXT NOT NULL DEFAULT '',
@@ -7679,96 +7529,9 @@ class MemeWiki(Star):
             raise
         return conn
 
-    def _load_blocked_cache(self) -> None:
-        data: dict[str, dict[str, float]] = {}
-        try:
-            conn = self._community()
-            try:
-                rows = conn.execute("SELECT scope, term, created_at FROM blocked").fetchall()
-            finally:
-                conn.close()
-            for row in rows:
-                data.setdefault(str(row["scope"] or ""), {})[str(row["term"])] = float(
-                    row["created_at"] or 0
-                )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[memewiki] 读取屏蔽表失败，按空处理: {exc}")
-        self._blocked_cache = data
-
-    def _blocklist_on(self) -> bool:
-        return bool(self._cfg("blocklist_enable", True))
-
-    def _blocked_terms(self, scope: str = "") -> set[str]:
-        """本群 + 全局的屏蔽词。屏蔽只影响「当没收录」，不改词库本身。"""
-        if not self._blocklist_on():
-            return set()
-        cache = getattr(self, "_blocked_cache", {}) or {}
-        terms = set((cache.get("") or {}).keys())
-        if scope:
-            terms |= set((cache.get(scope) or {}).keys())
-        return terms
-
     def _is_blocked(self, term: str, scope: str = "") -> bool:
-        text = (term or "").strip()
-        if not text:
-            return False
-        return text in self._blocked_terms(scope)
-
-    def _block_add(self, scope: str, term: str) -> bool:
-        """返回 True 表示新加，False 表示本来就有。"""
-        text = (term or "").strip()
-        if not text:
-            return False
-        conn = self._community()
-        try:
-            cur = conn.execute(
-                "INSERT OR IGNORE INTO blocked(scope, term, created_at) VALUES(?, ?, ?)",
-                (scope, text, time.time()),
-            )
-            conn.commit()
-            added = cur.rowcount > 0
-        finally:
-            conn.close()
-        self._load_blocked_cache()
-        return added
-
-    def _block_remove(self, scope: str, term: str) -> bool:
-        text = (term or "").strip()
-        if not text:
-            return False
-        conn = self._community()
-        try:
-            cur = conn.execute(
-                "DELETE FROM blocked WHERE scope = ? AND term = ?", (scope, text)
-            )
-            conn.commit()
-            removed = cur.rowcount > 0
-        finally:
-            conn.close()
-        if removed:
-            self._load_blocked_cache()
-        return removed
-
-    def _blocked_rows(self, scope: str = "") -> list[dict]:
-        rows: list[dict] = []
-        conn = self._community()
-        try:
-            for row in conn.execute(
-                "SELECT scope, term, created_at FROM blocked "
-                "WHERE scope = ? OR scope = '' ORDER BY scope DESC, created_at DESC",
-                (scope,),
-            ).fetchall():
-                rows.append(
-                    {
-                        "scope": str(row["scope"] or ""),
-                        "term": str(row["term"]),
-                        "global": not str(row["scope"] or ""),
-                        "created_at": float(row["created_at"] or 0),
-                    }
-                )
-        finally:
-            conn.close()
-        return rows
+        """屏蔽功能已在 2026-11-08 移除，保留空实现给旧调用点。"""
+        return False
 
     # ---------------- 2.0：群活跃度 / 梗榜 / 指标 ----------------
 

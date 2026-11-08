@@ -130,7 +130,7 @@
   <div class="topbar">
     <div>
       <h1>梗百科</h1>
-      <div class="sub">群隔离词条、梗榜、候选、屏蔽、检索档案与常用设置，都在这里。</div>
+      <div class="sub">群隔离词条、梗榜、候选、检索档案与常用设置，都在这里。</div>
     </div>
     <div class="scopeBox">
       <label for="scope">作用域</label>
@@ -143,8 +143,7 @@
     <button data-tab="terms">黑话</button>
     <button data-tab="aliases">别名</button>
     <button data-tab="candidates">候选</button>
-    <button data-tab="blocked">屏蔽</button>
-    <button data-tab="ranking">梗榜</button>
+      <button data-tab="ranking">梗榜</button>
     <button data-tab="archive">档案</button>
     <button data-tab="sync">同步</button>
     <button data-tab="contribute">投稿</button>
@@ -159,6 +158,7 @@
       <div class="card"><div class="k">词库条目</div><div class="v" id="dbCount">–</div><div class="h" id="dbHint">读取中</div></div>
       <div class="card"><div class="k">检索档案</div><div class="v" id="arcTotal">–</div><div class="h" id="arcHint">ok / miss</div></div>
       <div class="card"><div class="k">今日预查</div><div class="v" id="todayPrefetch">–</div><div class="h" id="todayBreak">本地 / 联网</div></div>
+      <div class="card"><div class="k">本地命中率</div><div class="v" id="todayRate">–</div><div class="h" id="todayRateHint">联网 0 次</div></div>
       <div class="card"><div class="k">今日未收录</div><div class="v" id="todayMiss">–</div><div class="h">闸门拦截 <span id="todayGate">0</span></div></div>
       <div class="card"><div class="k">今日注入字数</div><div class="v" id="todayChars">–</div><div class="h">按注入块累计</div></div>
       <div class="card"><div class="k">待审候选</div><div class="v" id="dashCandidates">–</div><div class="h">需管理员采纳</div></div>
@@ -178,6 +178,16 @@
         <h2>同步状态</h2>
         <div id="dashSync" class="hint">读取中…</div>
         <div class="hint">词库更新会自动热加载，不需要重启。</div>
+      </div>
+    </div>
+    <div class="row" style="gap:14px;">
+      <div class="panel" style="flex:1 1 300px;">
+        <h2>黑话候选 <span class="badge" id="dashCandCount">0</span></h2>
+        <div id="dashCandTop" class="hint">选一个群后显示。</div>
+      </div>
+      <div class="panel" style="flex:1 1 300px;">
+        <h2>最常查不到 Top 5</h2>
+        <div id="dashMissTop" class="hint">加载中…</div>
       </div>
     </div>
   </div>
@@ -240,29 +250,6 @@
         <tbody id="candBody"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody></table>
       </div>
       <div class="status" id="candStatus"></div>
-    </div>
-  </div>
-
-  <!-- 屏蔽 -->
-  <div class="view" id="view-blocked">
-    <div class="panel">
-      <h2>屏蔽一个词</h2>
-      <div class="row">
-        <div class="field"><label for="blockTerm">词（1–40 字）</label><input id="blockTerm" type="text" maxlength="40" placeholder="例：股票代码" /></div>
-        <div class="field" style="flex:0 0 auto;"><button class="primary" id="blockAdd">屏蔽</button></div>
-      </div>
-      <div class="status" id="blockStatus"></div>
-      <div class="hint">屏蔽 = 当作词库没收录：不注入、不查询、不联想、不计数、不挖候选、不进年报。</div>
-    </div>
-    <div class="panel">
-      <div class="row" style="justify-content:space-between;">
-        <h2 style="margin:0;">已屏蔽 <span class="badge" id="blockCount">0</span></h2>
-        <button id="blockReload">刷新</button>
-      </div>
-      <div class="tableWrap">
-        <table><thead><tr><th style="width:180px">词</th><th style="width:100px">范围</th><th style="width:180px">时间</th><th style="width:70px"></th></tr></thead>
-        <tbody id="blockBody"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody></table>
-      </div>
     </div>
   </div>
 
@@ -433,11 +420,6 @@
   <div class="view" id="view-settings">
     <div class="panel">
       <h2>本群设置</h2>
-      <div class="row">
-        <div class="field" style="flex:1 1 320px;"><label for="groupName">本群显示名（面板 / 年报）</label><input id="groupName" type="text" maxlength="32" placeholder="例：摸鱼小群" /></div>
-        <div class="field" style="flex:0 0 auto;"><button class="primary" id="groupNameSave">保存群名</button></div>
-      </div>
-      <div class="hint">只改插件里显示的名字，不改 QQ 群名；群管理员也可用 /梗群名 设置。</div>
       <div class="row">
         <div class="field" style="flex:0 0 220px;"><label for="styleSel">接梗风格</label><select id="styleSel"><option value="joke">接梗优先</option><option value="meme">玩梗优先</option><option value="plain">不懂梗</option></select></div>
       </div>
@@ -621,7 +603,6 @@
     else if (tab === "terms") loadTerms();
     else if (tab === "aliases") loadAliases();
     else if (tab === "candidates") loadCandidates();
-    else if (tab === "blocked") loadBlocked();
     else if (tab === "ranking") loadRanking();
     else if (tab === "archive") loadArchive();
     else if (tab === "sync") loadSync();
@@ -637,13 +618,18 @@
       var payload = unwrap(await api("GET", withScope("stats?days=14")));
       var db = payload.db || {};
       $("dbCount").textContent = db.count == null ? "–" : db.count;
-      $("dbHint").textContent = (db.bundled ? "随包词库" : "运行词库") + " · " + fmtSize(db.size);
+      $("dbHint").textContent = (db.bundled ? "随包词库" : "运行词库") + " · " + fmtSize(db.size) + (db.mtime ? " · 更新于 " + fmtTime(db.mtime) : "");
       var arc = payload.archive || {};
       $("arcTotal").textContent = arc.total || 0;
       $("arcHint").textContent = (arc.ok || 0) + " ok / " + (arc.miss || 0) + " miss · " + fmtSize(arc.size);
       var today = payload.today || {};
       $("todayPrefetch").textContent = today.prefetch || 0;
       $("todayBreak").textContent = (today.local || 0) + " 本地 / " + (today.online || 0) + " 联网";
+      var todayTotal = today.prefetch || 0;
+      $("todayRate").textContent = todayTotal
+        ? Math.round((today.local || 0) / todayTotal * 100) + "%"
+        : "–";
+      $("todayRateHint").textContent = "联网 " + (today.online || 0) + " 次";
       $("todayMiss").textContent = today.miss || 0;
       $("todayGate").textContent = today.gate_blocked || 0;
       $("todayChars").textContent = today.inject_chars || 0;
@@ -673,6 +659,17 @@
       $("dashSync").innerHTML = sync.running
         ? "正在更新词库…"
         : "上次更新：" + fmtTime(sync.last_sync_at) + "（rc " + (sync.last_sync_rc == null ? "–" : sync.last_sync_rc) + "）";
+      $("dashCandCount").textContent = payload.candidates == null ? "–" : payload.candidates;
+      var candTop = payload.candidate_top || [];
+      $("dashCandTop").innerHTML = isGroup()
+        ? (candTop.length ? candTop.map(function (c, i) {
+            return '<div style="display:flex;gap:8px;padding:4px 0;"><span style="width:18px;color:var(--muted);">' + (i + 1) + '</span><span style="flex:1;font-weight:600;">' + esc(c.word) + '</span><span>' + (c.count || 0) + " 次</span></div>";
+          }).join("") : '<div class="empty">暂无可采纳候选</div>')
+        : '<div class="empty">选一个群后显示</div>';
+      var missTop = payload.miss_top || [];
+      $("dashMissTop").innerHTML = missTop.length ? missTop.map(function (m, i) {
+        return '<div style="display:flex;gap:8px;padding:4px 0;"><span style="width:18px;color:var(--muted);">' + (i + 1) + '</span><span style="flex:1;font-weight:600;">' + esc(m.term) + '</span><span>' + (m.searches || 1) + " 次</span></div>";
+      }).join("") : '<div class="empty">最近没有查不到的词。</div>';
     } catch (e) {
       flash("仪表盘加载失败：" + (e.message || e), "err");
     }
@@ -979,56 +976,6 @@
       });
       if (!ok) setStatus($("candStatus"), "再点一次确认忽略「" + w + "」");
     }
-  });
-
-  /* ---------------- 屏蔽 ---------------- */
-
-  async function loadBlocked() {
-    try {
-      $("blockBody").innerHTML = '<tr><td colspan="4" class="empty">加载中…</td></tr>';
-      var payload = unwrap(await api("GET", withScope("blocked")));
-      var items = (payload && payload.items) || [];
-      $("blockCount").textContent = items.length;
-      $("blockBody").innerHTML = items.length ? items.map(function (it) {
-        return '<tr><td class="name">' + esc(it.term) + '</td><td><span class="badge ' + (it.global ? "admin" : "") + '">' + (it.global ? "全局" : "本群") + '</span></td>' +
-          '<td class="meta">' + esc(fmtTime(it.created_at)) + '</td>' +
-          '<td><button class="del block-del" data-term="' + esc(it.term) + '" data-global="' + (it.global ? "1" : "0") + '">删除</button></td></tr>';
-      }).join("") : '<tr><td colspan="4" class="empty">还没有屏蔽词</td></tr>';
-    } catch (e) {
-      $("blockBody").innerHTML = '<tr><td colspan="4" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
-    }
-  }
-  $("blockAdd").addEventListener("click", async function () {
-    var term = $("blockTerm").value.trim();
-    if (!term) return setStatus($("blockStatus"), "要填一个词", "err");
-    this.disabled = true;
-    try {
-      var payload = unwrap(await api("POST", "blocked/add", { scope: scope, term: term }));
-      if (payload && payload.status === "error") throw new Error(payload.message || "屏蔽失败");
-      setStatus($("blockStatus"), "已屏蔽「" + term + "」", "ok");
-      $("blockTerm").value = "";
-      await loadBlocked();
-    } catch (e) {
-      setStatus($("blockStatus"), "屏蔽失败：" + (e.message || e), "err");
-    } finally { this.disabled = false; }
-  });
-  $("blockReload").addEventListener("click", loadBlocked);
-  $("blockBody").addEventListener("click", function (ev) {
-    var btn = ev.target.closest("button.block-del");
-    if (!btn) return;
-    var term = btn.getAttribute("data-term");
-    var isGlobal = btn.getAttribute("data-global") === "1";
-    var ok = confirmInline(btn, async function () {
-      try {
-        await api("POST", "blocked/remove", { scope: isGlobal ? "" : scope, term: term });
-        setStatus($("blockStatus"), "已取消屏蔽「" + term + "」", "ok");
-        await loadBlocked();
-      } catch (e) {
-        setStatus($("blockStatus"), "删除失败：" + (e.message || e), "err");
-        btn.disabled = false;
-      }
-    });
-    if (!ok) setStatus($("blockStatus"), "再点一次确认取消屏蔽「" + term + "」");
   });
 
   /* ---------------- 梗榜 ---------------- */
@@ -1529,9 +1476,6 @@
     try {
       var payload = unwrap(await api("GET", withScope("stats?days=7")));
       var s = payload.settings || {};
-      $("groupName").value = isGroup() ? (payload.group_name || "") : "";
-      $("groupName").disabled = !isGroup();
-      $("groupNameSave").disabled = !isGroup();
       $("styleSel").value = s.reply_style || "joke";
       $("setRanking").checked = !!s.ranking;
       $("setCandidate").checked = !!s.candidate;
@@ -1550,21 +1494,6 @@
         setStatus($("setStatus"), "保存失败：" + (e.message || e), "err");
       });
   }
-  $("groupNameSave").addEventListener("click", async function () {
-    if (!isGroup()) return setStatus($("setStatus"), "群名只能设置到具体群", "err");
-    var label = $("groupName").value.trim();
-    this.disabled = true;
-    setStatus($("setStatus"), "保存群名中…");
-    try {
-      var p = unwrap(await api("POST", "group-name", { scope: scope, label: label }));
-      if (p && p.status === "error") throw new Error(p.message || "保存失败");
-      $("groupName").value = p.group_name || "";
-      await loadScopes();
-      setStatus($("setStatus"), "群名已保存", "ok");
-    } catch (e) {
-      setStatus($("setStatus"), "群名保存失败：" + (e.message || e), "err");
-    } finally { this.disabled = false; }
-  });
   $("styleSel").addEventListener("change", function () { saveSetting("reply_style", this.value); });
   $("setRanking").addEventListener("change", function () { saveSetting("ranking", this.checked); });
   $("setCandidate").addEventListener("change", function () { saveSetting("candidate", this.checked); });
@@ -1625,7 +1554,7 @@
     try {
       await loadScopes();
       var hashTab = String(location.hash || "").replace(/^#/, "");
-      var known = ["dashboard", "terms", "aliases", "candidates", "blocked", "ranking", "archive", "sync", "contribute", "groupnames", "settings"];
+      var known = ["dashboard", "terms", "aliases", "candidates", "ranking", "archive", "sync", "contribute", "groupnames", "settings"];
       activate(known.indexOf(hashTab) >= 0 ? hashTab : "dashboard");
     } catch (e) {
       flash("初始化失败：" + (e.message || e), "err");
