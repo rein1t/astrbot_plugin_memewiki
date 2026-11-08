@@ -141,7 +141,7 @@
     padding: 26px;
   }
   .wrap {
-    max-width: none;
+    max-width: 1280px;
     min-height: calc(100vh - 52px);
     margin: 0 auto;
     position: relative;
@@ -161,7 +161,7 @@
   h3 { font-family: "KaiTi", "STKaiti", "Kaiti SC", serif; font-size: 17px; color: #26303a; }
   .sub { color: #6f6a5e; }
   .tabs { border-bottom: 1px dashed rgba(60,60,60,.28); gap: 22px; }
-  .tabs button { border-radius: 0; padding: 6px 2px 9px; color: #5f5a50; background: transparent; }
+  .tabs button { border-radius: 0; padding: 6px 2px 9px; color: #5f5a50; background: transparent; box-shadow: none; }
   .tabs button.active { background: transparent; color: #1f4e79; box-shadow: none; border-bottom: 3px solid #2f5d8c; border-radius: 0; font-weight: 700; }
   .panel, .card {
     background: #fdfbf3; border: 1px solid #d8d1bf; border-radius: 2px;
@@ -187,10 +187,11 @@
   button { background: #fdfbf4; border: 1px solid #c9c2b1; border-radius: 2px; box-shadow: 2px 3px 0 rgba(90,80,60,.18); color: #3a3a3a; }
   button:hover { border-color: #2f5d8c; color: #1f4e79; }
   button.primary { background: #2f5d8c; border-color: #24496f; box-shadow: 2px 3px 0 rgba(36,73,111,.35); }
-  select, input[type="text"], input[type="number"], textarea {
+  select, input:not([type]), input[type="text"], input[type="number"], input[type="search"], input[type="url"], input[type="password"], textarea {
     background: #fffdf5; border: 1px solid #cfc8b6; border-radius: 2px;
     box-shadow: inset 1px 2px 4px rgba(120,105,80,.12); color: #3a3a3a;
   }
+  input:not([type]) { font: inherit; padding: 8px 10px; }
   th, td { border-bottom: 1px dashed rgba(60,60,60,.18); }
   th { color: #6f6a5e; font-weight: 400; border-bottom: 2px solid rgba(47,93,140,.5); }
   .badge { border-radius: 2px; transform: rotate(-1deg); }
@@ -211,6 +212,21 @@
     position: absolute; right: 28px; bottom: 12px;
     font: 10px Consolas, ui-monospace, monospace;
     color: #8b8577; letter-spacing: .08em;
+  }
+  /* 档案页：搜索行收紧，表格固定列宽，长内容只在自己列里换行 */
+  #view-archive .arc-search { flex-wrap: nowrap; gap: 8px; align-items: flex-end; }
+  #view-archive .arc-search .field { flex: 0 0 auto; margin-bottom: 0; }
+  #view-archive .arc-search input { width: 340px; }
+  #view-archive table { table-layout: fixed; min-width: 900px; }
+  #view-archive td { line-height: 1.6; }
+  #view-archive td.meta { white-space: nowrap; }
+  #view-archive th:nth-child(5), #view-archive td:nth-child(5) { padding-right: 14px; }
+  #view-archive th:nth-child(6), #view-archive td:nth-child(6) { padding-left: 14px; }
+  #view-archive .pager { flex-wrap: wrap; }
+  @media (max-width: 760px) {
+    #view-archive .arc-search { flex-wrap: wrap; }
+    #view-archive .arc-search .field { flex: 1 1 220px; }
+    #view-archive .arc-search input { width: 100%; }
   }
   @media (max-width: 620px) {
     body { padding: 12px; }
@@ -363,8 +379,8 @@
   <div class="view" id="view-archive">
     <div class="panel">
       <h2>检索档案</h2>
-      <div class="row">
-        <div class="field" style="flex:2 1 340px;"><label for="arcQ">搜索词或内容</label><input id="arcQ" type="text" placeholder="留空看全部" /></div>
+      <div class="row arc-search">
+        <div class="field" style="flex:0 0 340px;"><label for="arcQ">搜索词或内容</label><input id="arcQ" type="text" placeholder="留空看全部" /></div>
         <div class="field" style="flex:0 0 auto;"><button class="primary" id="arcSearch">搜索</button></div>
         <div class="field" style="flex:0 0 auto;"><button id="arcReset">清空搜索</button></div>
       </div>
@@ -386,7 +402,7 @@
         <button id="arcJumpGo" class="mini">跳转</button>
       </div>
       <div class="tableWrap">
-        <table><thead><tr><th style="width:160px">词</th><th style="width:80px">状态</th><th style="width:110px">来源</th><th style="width:110px">命中/想问</th><th style="width:150px">更新时间</th><th>内容</th><th style="width:185px"></th></tr></thead>
+        <table><thead><tr><th style="width:150px">词</th><th style="width:70px">状态</th><th style="width:84px">来源</th><th style="width:84px">命中/想问</th><th style="width:105px">更新时间</th><th>内容</th><th style="width:180px"></th></tr></thead>
         <tbody id="arcBody"><tr><td colspan="7" class="empty">加载中…</td></tr></tbody></table>
       </div>
     </div>
