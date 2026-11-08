@@ -3998,6 +3998,11 @@ class MemeWiki(Star):
         scope = self._scope_of(event)
         uid = str(self._sender_identity(event)[0] or "")
 
+        # 猜梗局内不查词条，避免 answer 被 /梗 提前泄底。
+        if self._guess.get(scope):
+            yield event.plain_result("这题正在猜，等公布再查。")
+            return
+
         # P2 三段式：精确命中 → 候选列表 → 未命中。标题包含不算精确。
         exact = self._local_exact(term, scope)
         if exact:
