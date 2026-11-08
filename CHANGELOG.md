@@ -1,3 +1,21 @@
+## 未发布 — P8 面板闭环（2026-11-08）
+
+- 投稿连接面板新增「领取/更换凭证」表单，`POST /contrib/connect` 直连站方
+  `POST /api/v1/integrations/clients`；429 提示换出口，成功后面板仍只显示掩码。
+- 投稿队列新增「补一条」表单，`POST /contrib/create`；发前做本地/站上查重，
+  202 只回「已提交，等待审核」；`submissions` 加 `source` 列（旧库自动 ALTER），
+  面板来源记 `panel`。
+- 新增「猜梗榜」面板块：`GET /guess/top?period=month`，本群近 30 天累计分 Top10。
+- 查不到的词：支持近 7/30 天/全部、≥3/≥5 次筛选；每行可「补一条」（带标题进表单）、
+  「复制指令」、忽略/恢复。
+- 别名待上传：每条叫法可单独删除（`POST /alias/delete`），站上已有/本地失效的照旧跳过。
+- 出处覆盖：新增「最近收录」卡片与百分比；接口补 `total` / `with_bvid` /
+  `with_creator` / `latest_published`。
+- 仪表盘：梗榜由 Top5 扩到 Top10；候选 Top3 显示次数/天数并可在行内采纳，
+  标题旁显示当前阈值；采纳成功记 `candidate.accepted` 指标。
+- 测试 190 → 193（submissions source 往返 + 旧表迁移、guess_top 天数过滤）；
+  win_smoke 2/2；面板内联 JS `node --check` 通过；改动已在 dashboard iframe 验过。
+
 ## 未发布 — P7 删屏蔽与仪表盘（2026-11-08）
 
 - 移除整条「梗屏蔽」功能：`/梗屏蔽` 指令、面板「屏蔽」tab、3 个 `blocked` 面板接口、
