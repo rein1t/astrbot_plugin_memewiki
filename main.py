@@ -5101,7 +5101,7 @@ class MemeWiki(Star):
         except Exception:  # noqa: BLE001
             pass
         if not mine:
-            await self._guess_send(state, event.plain_result("记下了").chain)
+            await self._guess_send(state, event.plain_result("记下了"))
 
     @staticmethod
     def _parse_scores(text: str, ids: list[str]) -> dict[str, tuple[int, str]]:
@@ -5356,7 +5356,7 @@ class MemeWiki(Star):
             if self._guess.get(scope) is state and time.monotonic() < deadline:
                 hint = self._guess_hint(state["row"])
                 if hint:
-                    await self._guess_send(state, event.plain_result(hint).chain)
+                    await self._guess_send(state, event.plain_result(hint))
                 await asyncio.sleep(max(0.0, deadline - time.monotonic()))
             if self._guess.get(scope) is not state:
                 return
@@ -5380,12 +5380,12 @@ class MemeWiki(Star):
             if self._want_image():
                 try:
                     path = await asyncio.to_thread(self._render_doc, "quiz_result", spec)
-                    await self._guess_send(state, event.image_result(path.resolve().as_posix()).chain)
+                    await self._guess_send(state, event.image_result(path.resolve().as_posix()))
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f"[memewiki] 猜梗结果图渲染失败，回退文字: {exc}")
-                    await self._guess_send(state, event.plain_result(text).chain)
+                    await self._guess_send(state, event.plain_result(text))
             else:
-                await self._guess_send(state, event.plain_result(text).chain)
+                await self._guess_send(state, event.plain_result(text))
             if ranked:
                 await asyncio.to_thread(self._guess_score_save, scope, ranked)
         except asyncio.CancelledError:
