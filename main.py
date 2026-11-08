@@ -265,25 +265,30 @@ _FONT_BUNDLED_BOLD = _FONT_DIR / "NotoSansSC-Bold.otf"   # 目前没有（单字
 
 _font_source: str | None = None     # 第一次解析后记下来，供日志/排查用
 _font_warned = False
-
-
-def _bundled_fonts(bold: bool) -> list[Path]:
-    """随包字体，按优先级排。粗体面不存在时返回常规面（由调用方描边模拟）。"""
-    out: list[Path] = []
-    if bold and _FONT_BUNDLED_BOLD.exists():
-        out.append(_FONT_BUNDLED_BOLD)
-    out.append(_FONT_BUNDLED_REG)
-    return out
+_bold_face_state: bool | None = None    # 是否真的找到了独立粗体面
 
 
 def _font_paths(bold: bool) -> list[str]:
-    system = _FONT_CANDIDATES_BOLD if bold else _FONT_CANDIDATES_REG
-    return [str(p) for p in _bundled_fonts(bold)] + system + _FONT_CANDIDATES_REG
+    if bold:
+        # 粗体：先内置粗体、再系统粗体，最后才退回内置常规（此时靠描边模拟）。
+        out = [str(_FONT_BUNDLED_BOLD)] if _FONT_BUNDLED_BOLD.exists() else []
+        out += _FONT_CANDIDATES_BOLD
+        out.append(str(_FONT_BUNDLED_REG))
+        return out
+    return [str(_FONT_BUNDLED_REG)] + _FONT_CANDIDATES_REG
 
 
 def bold_is_synthetic() -> bool:
-    """没有随包粗体面时为 True：粗体靠 stroke_width=1 描边模拟。"""
-    return not _FONT_BUNDLED_BOLD.exists()
+    """没有独立粗体面时为 True：粗体靠 stroke_width=1 描边模拟。"""
+    global _bold_face_state
+    if _bold_face_state is None:
+        try:
+            reg_path = str(getattr(_font(24), "path", "") or "")
+            bold_path = str(getattr(_font(24, bold=True), "path", "") or "")
+            _bold_face_state = bool(bold_path) and bold_path != reg_path
+        except Exception:
+            _bold_face_state = False
+    return not _bold_face_state
 
 
 def font_source() -> str:
@@ -316,11 +321,14 @@ def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
 
 
 def _draw_text(draw, xy, text: str, font, fill, bold: bool = False) -> None:
-    """粗体优先用真粗体面；没有随包粗体时用 1px 描边模拟（随包只有常规面）。"""
-    if bold and font is not None and bold_is_synthetic():
-        draw.text(xy, text, font=font, fill=fill, stroke_width=1, stroke_fill=fill)
-    else:
-        draw.text(xy, text, font=font, fill=fill)
+    """粗体优先用真粗体面；没有独立粗体面时用 1px 描边模拟（随包只有常规面）。"""
+    if bold and font is not None:
+        if bold_is_synthetic():
+            draw.text(xy, text, font=font, fill=fill, stroke_width=1, stroke_fill=fill)
+            return
+        size = int(getattr(font, "size", 24) or 24)
+        font = _font(size, bold=True)
+    draw.text(xy, text, font=font, fill=fill)
 
 
 _MD_BOLD_RE = re.compile(r"\*\*([^*]+)\*\*")
