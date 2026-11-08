@@ -317,8 +317,23 @@ class FakeImageResult:
 
 
 class FakeEvent:
-    def __init__(self):
+    def __init__(self, message: str = "", uid: str = "u1", gid: str = ""):
         self.sent = []
+        self.message_str = message
+        self.unified_msg_origin = (
+            f"aiocqhttp:GroupMessage:{gid}" if gid else f"aiocqhttp:FriendMessage:{uid}"
+        )
+        self._gid = gid
+        self._uid = uid
+
+    def get_group_id(self):
+        return self._gid
+
+    def get_sender_id(self):
+        return self._uid
+
+    def get_sender_name(self):
+        return "小明"
 
     def plain_result(self, text):
         self.sent.append(("text", text))
@@ -363,6 +378,34 @@ class EntryReplyTests(unittest.TestCase):
             self.assertEqual(results[0].parts[0][0], "image")
             self.assertEqual(results[0].parts[1][0], "text")
             self.assertIn("https://www.bilibili.com/video/BV1xx411c7mD", results[0].parts[1][1])
+
+
+class SingleDigitLookupTests(unittest.TestCase):
+    def test_meme_command_looks_up_single_digit(self):
+        """「/梗 6」要像普通词一样查，不能再说「单个数字不算梗」。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            probe, db = _make_probe(Path(tmp))
+            conn = sqlite3.connect(db)
+            with conn:
+                conn.execute(
+                    "INSERT INTO memes VALUES ('6','six','数字','单独发 6 表示无语','出处', '', '')"
+                )
+            conn.close()
+            probe._guess = {}
+            probe._cfg = lambda key, default=None: (
+                "text" if key == "reply_mode" else default
+            )
+            probe._archive_put = lambda *args, **kwargs: None
+            event = FakeEvent(message="/梗 6", uid="u1")
+
+            async def collect():
+                return [item async for item in probe.meme_cmd(event, term="6")]
+
+            results = asyncio.run(collect())
+            texts = [item[1] for item in results if item[0] == "text"]
+            self.assertTrue(texts)
+            self.assertIn("6", texts[0])
+            self.assertNotIn("单个数字不算梗", texts[0])
 
 
 if __name__ == "__main__":

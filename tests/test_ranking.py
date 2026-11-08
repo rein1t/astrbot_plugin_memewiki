@@ -78,7 +78,7 @@ class RankingBufferTests(unittest.TestCase):
         self.assertEqual(hits.get("早八"), 2)   # 老八 → 早八，同一词只算一次
 
     def test_single_alnum_counts_only_when_alone(self):
-        self.p._titles = {"6": "a", "飞八分钱": "b"}
+        self.p._titles = {"6": "a", "飞八分钱": "b", "梗": "c"}
         self.p._titles_cache = None
         self.p._titles_lower_cache = None
         self.p._slang = {"给": "群里的话"}
@@ -91,22 +91,24 @@ class RankingBufferTests(unittest.TestCase):
         self.p._scope_tries["g1"] = self.p._trie_terms_for("g1")[1]
         self.p._buffer_ranking("g1", "6")
         self.p._buffer_ranking("g1", "我6点下班")
+        self.p._buffer_ranking("g1", "这个梗我懂")
         self.p._buffer_ranking("g1", "给 批 飞八分钱")
         hits = {term: n for (_scope, term, _day), n in self.p._rank_buffer.items()}
         self.assertEqual(hits.get("6"), 1)   # 单独发才算
+        self.assertNotIn("梗", hits)
         self.assertNotIn("给", hits)
         self.assertNotIn("批", hits)
         self.assertEqual(hits.get("飞八分钱"), 1)
 
     def test_ranking_rows_hide_non_wiki_terms_keep_single_alnum(self):
-        self.p._titles = {"6": "a", "飞八分钱": "b"}
+        self.p._titles = {"6": "a", "飞八分钱": "b", "梗": "c"}
         self.p._titles_cache = None
         self.p._titles_lower_cache = None
         self.p._community().close()  # 触发建表
         conn = sqlite3.connect(self.p._community_path)
         try:
             with conn:
-                for term, hits in (("6", 100), ("黑话词", 50), ("飞八分钱", 3)):
+                for term, hits in (("6", 100), ("梗", 40), ("黑话词", 50), ("飞八分钱", 3)):
                     conn.execute(
                         "INSERT INTO term_daily(scope, term, day, hits) VALUES('g1',?,?,?)",
                         (term, Probe._day_str(), hits),

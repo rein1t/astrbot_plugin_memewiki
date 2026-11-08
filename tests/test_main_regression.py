@@ -77,6 +77,7 @@ def _load_main_probes():
         "_contrib_counts",
         "_build_term_indexes", "_local_exact", "_pick_candidates",
         "_pending_pick_put", "_pending_pick_get", "_pick_data", "_entry_reply",
+        "meme_cmd", "_sender_identity",
         "_keyword_pick_list", "_pick_list_reply",
         "_db_row_data", "_user_term_data",
         "_guess_on", "_guess_seconds", "_guess_hash", "_parse_scores",
@@ -90,6 +91,7 @@ def _load_main_probes():
         "_STOP_WORDS", "_PREFIX_SKIP", "_CHAT_EXACT", "_CHAT_PHRASES",
         "_SENTQ_PATTERN", "_DEREF_PATTERN", "_SCOPE_RE",
         "CACHE_TTL", "CACHE_MAX", "API_BASE",
+        "_RANKING_SKIP_TERMS",
         "_CJK_RUN", "_ASCII_RUN", "_CANDIDATE_STOP", "_CANDIDATE_REPEAT",
         "_CANDIDATE_PUNCT",
         "_STYLE_LABELS", "_HELP_SECTIONS", "_LEGACY_CONFIG", "_LEGACY_MISSING",
@@ -108,8 +110,21 @@ def _load_main_probes():
             if names & wanted_constants:
                 module_consts.append(node)
     body = []
+    def _is_filter_decorator(node):
+        target = node.func if isinstance(node, ast.Call) else node
+        return (
+            isinstance(target, ast.Attribute)
+            and isinstance(target.value, ast.Name)
+            and target.value.id == "filter"
+        )
+
     for node in cls.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in wanted_methods:
+            # 命令方法带 @filter.command 装饰器；Probe 里没有 AstrBot 的 filter，
+            # 只去掉它，保留 @staticmethod 之类的语义。
+            node.decorator_list = [
+                deco for deco in node.decorator_list if not _is_filter_decorator(deco)
+            ]
             body.append(node)
         elif isinstance(node, ast.Assign):
             names = {t.id for t in node.targets if isinstance(t, ast.Name)}

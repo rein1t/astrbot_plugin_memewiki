@@ -359,6 +359,10 @@ def _is_single_alnum(text: str) -> bool:
     return s.isdigit() or (s.isascii() and s.isalpha())
 
 
+# 单个汉字「梗」几乎每句话都会带，进榜只会刷屏；查词不受影响。
+_RANKING_SKIP_TERMS = frozenset({"梗"})
+
+
 def _fs_path(path) -> str:
     r"""给 Windows 长路径加 `\\?\` 前缀，POSIX 上原样返回。
 
@@ -4177,19 +4181,6 @@ class MemeWiki(Star):
             yield event.plain_result("这题正在猜，等公布再查。")
             return
 
-        # 单个数字不是梗：不查词库、不记 miss、不进梗榜；只保留「候选列表序号」用法。
-        if _is_single_digit(term):
-            items = self._pending_pick_get(scope, uid)
-            index = int(term)
-            if items and 1 <= index <= len(items):
-                data = self._pick_data(items[index - 1], scope)
-                if data:
-                    async for item in self._entry_reply(event, data):
-                        yield item
-                    return
-            yield event.plain_result("单个数字不算梗，不查也不记。")
-            return
-
         # P2 三段式：精确命中 → 候选列表 → 未命中。标题包含不算精确。
         exact = self._local_exact(term, scope)
         if exact:
@@ -4207,20 +4198,18 @@ class MemeWiki(Star):
                     yield item
                 return
 
-        # 数字先按标题精确查过（上面）；没查到才当序号。
+        # 数字先按标题精确查过（上面）；候选列表在等序号时才当序号。
         if term.isdigit():
             items = self._pending_pick_get(scope, uid)
             index = int(term)
-            if not items or index < 1 or index > len(items):
-                yield event.plain_result("没有待选的列表，发 /梗 词 搜一下")
+            if items and 1 <= index <= len(items):
+                data = self._pick_data(items[index - 1], scope)
+                if not data:
+                    yield event.plain_result("这条已经没了，重新发 /梗 词")
+                    return
+                async for item in self._entry_reply(event, data):
+                    yield item
                 return
-            data = self._pick_data(items[index - 1], scope)
-            if not data:
-                yield event.plain_result("这条已经没了，重新发 /梗 词")
-                return
-            async for item in self._entry_reply(event, data):
-                yield item
-            return
 
         # 本地没有精确命中时，再给在线严格模式一次机会（本地缺 extras 也能命中站上别名）。
         data = await self._search_online(term, strict=True, scope=scope)
@@ -7774,6 +7763,8 @@ class MemeWiki(Star):
                 term = self._alias_target(matched, scope) or matched
                 if term in seen:
                     continue
+                if term in _RANKING_SKIP_TERMS:
+                    continue
                 # 单个数字/字母只有「整条消息就是它」时才进榜；
                 # 夹在句子里的 6、A 不算（「6」单独发才算梗）。
                 if _is_single_alnum(term) and text.casefold() != term.casefold():
@@ -7939,6 +7930,8 @@ class MemeWiki(Star):
                 term = str(row["term"])
                 hits = int(row["hits"] or 0)
                 if self._is_blocked(term, scope):
+                    continue
+                if term in _RANKING_SKIP_TERMS:
                     continue
                 # 历史数据里可能还留着黑话/联网补录的词；只展示 memes.wiki 里
                 # 现在仍然存在的标题，避免旧账继续霸榜。
