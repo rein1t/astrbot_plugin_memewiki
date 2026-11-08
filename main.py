@@ -510,6 +510,8 @@ class MemeWiki(Star):
         self._aliases: dict[str, str] = {}
         # 「前缀 → 标题列表」索引，懒构建（6684 条实测 ~45ms），换库时置空重建。
         self._prefix_cache: dict[str, list[str]] | None = None
+        # extras 表探测结果：None=未探测，False=老库没有出处表（相关功能降级）。
+        self._extras_ok: bool | None = None
         self._load_local_index()
         self._user_terms_groups: dict[str, dict[str, dict]] = {}
         self._user_terms: dict[str, dict] = self._load_user_terms()
@@ -2407,6 +2409,53 @@ class MemeWiki(Star):
             )
             return None
 
+    def _extras_enabled(self) -> bool:
+        """当前词库有没有 extras 表；没有时所有出处功能静默降级。
+
+        只探测一次：`_load_local_index()` 换库时会把 `_extras_ok` 置 None 重探。
+        """
+        if self._extras_ok is None:
+            ok = False
+            conn = self._db()
+            if conn is not None:
+                try:
+                    conn.execute("SELECT 1 FROM extras LIMIT 1")
+                    ok = True
+                except sqlite3.Error:
+                    ok = False
+                finally:
+                    conn.close()
+            self._extras_ok = ok
+        return bool(self._extras_ok)
+
+    def _source_of(self, title: str) -> dict:
+        """按标题取出处；没有该条、没有字段或老库没表时返回 `{}`。"""
+        if not title or not self._extras_enabled():
+            return {}
+        conn = self._db()
+        if conn is None:
+            return {}
+        try:
+            row = conn.execute(
+                "SELECT bvid, video_title, creator, published, updated_at "
+                "FROM extras WHERE title = ?",
+                (title,),
+            ).fetchone()
+        except sqlite3.Error:
+            return {}
+        finally:
+            conn.close()
+        if not row:
+            return {}
+        bvid, video_title, creator, published, updated_at = row
+        return {
+            "bvid": str(bvid or ""),
+            "video_title": str(video_title or ""),
+            "creator": str(creator or ""),
+            "published": str(published or ""),
+            "updated_at": str(updated_at or ""),
+        }
+
     def _reload_db(self) -> None:
         """同步完换库：连接不缓存，重新指向新文件即可（下次查询会重开）。"""
         self._load_local_index()
@@ -2419,6 +2468,8 @@ class MemeWiki(Star):
     def _load_local_index(self):
         # 换库之后前缀索引与别名表都可能变，跟着一起刷新。
         self._prefix_cache = None
+        # 换库也可能把一个没有 extras 的老库换成新库，探测结果必须重来。
+        self._extras_ok = None
         self._titles_cache = None
         self._titles_lower_cache = None
         self._aliases = self._load_aliases()
@@ -2884,6 +2935,28 @@ class MemeWiki(Star):
         lines.append(data.get("custom") or f"cnmeme.wiki/词条/{data['slug']}")
         return "\n".join(lines)
 
+    @staticmethod
+    def _hit_exact(item: dict, q: str) -> bool:
+        """标题精确，或 q 正好等于站上某个别名/关键词。
+
+        只做列表成员判断，不做子串：`kskbl` 是别名，`ksk` 不是。
+        标签太宽（`游戏梗` 能匹配几千条），不算精确命中。
+        """
+        if not isinstance(item, dict):
+            return False
+        query = (q or "").strip()
+        if not query:
+            return False
+        if str(item.get("title") or "").strip() == query:
+            return True
+        for key in ("aliases", "keywords"):
+            values = item.get(key) or []
+            if isinstance(values, (list, tuple)) and query in {
+                str(value).strip() for value in values
+            }:
+                return True
+        return False
+
     async def _search_online(self, query: str, strict: bool = False, scope: str = "") -> dict | None:
         data = await self._api_get(API_BASE, {"q": query, "limit": 5})
         if not data:
@@ -2897,17 +2970,33 @@ class MemeWiki(Star):
             return None
 
         q = query.strip()
-        exact = [it for it in items if (it.get("title") or "").strip() == q]
-        picked = exact[0] if exact else None
+        picked = None
+        hit_kind = ""  # title / alias / keyword / contains
+        for it in items:
+            if not self._hit_exact(it, q):
+                continue
+            picked = it
+            title = str(it.get("title") or "").strip()
+            aliases = it.get("aliases")
+            if title == q:
+                hit_kind = "title"
+            elif isinstance(aliases, (list, tuple)) and q in {
+                str(value).strip() for value in aliases
+            }:
+                hit_kind = "alias"
+            else:
+                hit_kind = "keyword"
+            break
         if picked is None:
             # 同样只认"完整标题出现在查询里"，不做前缀式模糊匹配
             for it in items:
                 title = (it.get("title") or "").strip()
                 if len(title) >= 2 and title in q:
                     picked = it
+                    hit_kind = "contains"
                     break
 
-        # 预查模式更严格：只接受标题与查询词有明确包含关系的条目，
+        # 预查模式更严格：只接受标题/别名/关键词明确命中的条目，
         # 否则会把"我真的特别爱你"这种普通短句当成梗，注入无关内容。
         if picked is None and strict:
             return None
@@ -2916,7 +3005,11 @@ class MemeWiki(Star):
         if picked is None:
             picked = items[0]
             note = f"（词库里没有完全同名的条目，最接近的是「{picked.get('title')}」）\n"
-        elif not exact:
+        elif hit_kind == "alias":
+            note = f"「{q}」是「{picked.get('title')}」的别称\n"
+        elif hit_kind == "keyword":
+            note = f"「{q}」是「{picked.get('title')}」的关键词之一\n"
+        elif hit_kind == "contains":
             note = f"（没有同名条目，这条标题是「{picked.get('title')}」）\n"
 
         # 1.7.3 直接 picked["slug"]：API 返回里没有 slug 的条目会 KeyError，
@@ -2924,7 +3017,7 @@ class MemeWiki(Star):
         slug = str(picked.get("slug") or "")
         item = (await self._detail_cached(slug) if slug else None) or picked
         extra = None
-        if not exact:
+        if hit_kind != "title":
             others = [it.get("title") for it in items if it.get("slug") != picked.get("slug")]
             extra = [t for t in others if t][:3] or None
         return self._entry_data(item, q, note, extra)

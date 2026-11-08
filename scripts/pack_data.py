@@ -4,11 +4,14 @@
 用法：
     python scripts/pack_data.py --source /root/cnmeme --out data/memes.db
 
-产物 `memes.db` 含一张表：
+产物 `memes.db` 含两张表：
     memes(title PRIMARY KEY, slug, tags, usage, origin, other, summary)
-以及 meta(built_at, count)。
+    extras(title PRIMARY KEY, bvid, video_title, creator, published,
+           updated_at, aliases, keywords)
+以及 meta(built_at, count, extras_count)。
 
-「用法 / 出处」在这里就拆好，运行时不用再解析 HTML。
+「用法 / 出处」在这里就拆好，运行时不用再解析 HTML；`extras` 存站上给出的
+视频出处与别名/关键词，运行时按标题一次查询，老库没有这张表时自动降级。
 """
 
 from __future__ import annotations
@@ -94,6 +97,60 @@ def _join_tags(value) -> str:
     return "、".join(str(t).strip() for t in value if str(t).strip())
 
 
+def _json_list(value) -> str:
+    """把 aliases / keywords 统一成 JSON 数组文本，空值写 ``[]``。
+
+    对账要按**完整字符串**比对，所以不能用「、」拼接——别名本身可能含顿号。
+    站方偶尔把字段给成字符串：能按 JSON 解析成数组就解析，否则当单个值。
+    """
+    if isinstance(value, str):
+        text = value.strip()
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                parsed = None
+            value = parsed if isinstance(parsed, list) else ([text] if text else [])
+        else:
+            value = [text] if text else []
+    if not isinstance(value, (list, tuple, set)):
+        return "[]"
+    items = [str(item).strip() for item in value if str(item).strip()]
+    return json.dumps(items, ensure_ascii=False)
+
+
+def _extras_row(item: dict, it: dict) -> tuple:
+    """抽一条词条的出处与检索字段；纯函数，任何字段缺失都不能抛。
+
+    返回顺序与建表一致：bvid, video_title, creator, published, updated_at,
+    aliases(JSON), keywords(JSON)。`item` 是详情响应，`it` 是列表项兜底。
+    """
+    src = item if isinstance(item, dict) else {}
+    fallback = it if isinstance(it, dict) else {}
+    sv = src.get("source_video") or {}
+    if not isinstance(sv, dict):
+        sv = {}
+    fb_sv = fallback.get("source_video") or {}
+    if not isinstance(fb_sv, dict):
+        fb_sv = {}
+
+    def pick(key: str) -> str:
+        """详情缺某个字段时用列表项补；两边都没有就空串。"""
+        return str(sv.get(key) or fb_sv.get(key) or "").strip()
+
+    aliases = src.get("aliases") or fallback.get("aliases") or []
+    keywords = src.get("keywords") or fallback.get("keywords") or []
+    return (
+        pick("bvid"),
+        pick("title"),
+        pick("creator_name"),
+        pick("published_at"),
+        str(src.get("updated_at") or fallback.get("updated_at") or "").strip(),
+        _json_list(aliases),
+        _json_list(keywords),
+    )
+
+
 def html_to_text(raw: str) -> str:
     s = re.sub(r"<h2[^>]*>", "\n## ", raw or "", flags=re.I)
     s = re.sub(r"<li[^>]*>", "\n- ", s, flags=re.I)
@@ -164,6 +221,17 @@ def main() -> int:
         "title TEXT PRIMARY KEY, slug TEXT, tags TEXT, usage TEXT, origin TEXT, other TEXT, summary TEXT)"
     )
     conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    # 出处与检索字段单独一张表：没有的字段留空串，行数始终与 memes 对齐，
+    # 覆盖率直接 COUNT(*) / COUNT(bvid != '')，不用再 JOIN 判空。
+    conn.execute(
+        "CREATE TABLE extras ("
+        "title TEXT PRIMARY KEY, bvid TEXT NOT NULL DEFAULT '',"
+        " video_title TEXT NOT NULL DEFAULT '', creator TEXT NOT NULL DEFAULT '',"
+        " published TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '',"
+        " aliases TEXT NOT NULL DEFAULT '', keywords TEXT NOT NULL DEFAULT '')"
+    )
+    conn.execute("CREATE INDEX idx_extras_creator ON extras(creator) WHERE creator != ''")
+    conn.execute("CREATE INDEX idx_extras_pub ON extras(published)")
 
     written = missing = corrupt = 0
     for idx, it in enumerate(items, 1):
@@ -218,6 +286,11 @@ def main() -> int:
                 summary,
             ),
         )
+        # 没有详情的词条也要写一行空 extras：行数与 memes 对齐，覆盖率才算得准。
+        conn.execute(
+            "INSERT OR REPLACE INTO extras VALUES (?,?,?,?,?,?,?,?)",
+            (title, *_extras_row(item, it)),
+        )
         written += 1
         if idx % 1000 == 0:
             print(f"  已处理 {idx}/{len(items)}")
@@ -237,6 +310,12 @@ def main() -> int:
     new_count = int(row[0]) if row else 0
     conn.execute("INSERT OR REPLACE INTO meta VALUES ('built_at', ?)", (time.strftime("%Y-%m-%d %H:%M:%S"),))
     conn.execute("INSERT OR REPLACE INTO meta VALUES ('count', ?)", (str(new_count),))
+    # 有 bvid 的条数（不是 extras 总行数）：面板「出处覆盖 6,102 / 6,684」的分子。
+    extra_row = conn.execute("SELECT COUNT(*) FROM extras WHERE bvid != ''").fetchone()
+    conn.execute(
+        "INSERT OR REPLACE INTO meta VALUES ('extras_count', ?)",
+        (str(int(extra_row[0]) if extra_row else 0),),
+    )
     conn.commit()
     conn.execute("VACUUM")
     check = conn.execute("PRAGMA integrity_check").fetchone()

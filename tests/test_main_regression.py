@@ -60,13 +60,14 @@ def _load_main_probes():
         "_api_archive_summarize", "_api_archive_summarize_status", "_summary_hint_usable",
         "_sync_today_count",
         "_sync_ts",
+        "_extras_enabled", "_source_of", "_hit_exact",
     }
     wanted_constants = {
         "_EDGE_CHARS", "_AT_MENTION", "_WAKE_WORDS", "_ASK_PATTERN",
         "_BARE_PATTERN", "_BARE_STRIP", "_ASK_ABOUT", "_TERM_MISS",
         "_STOP_WORDS", "_PREFIX_SKIP", "_CHAT_EXACT", "_CHAT_PHRASES",
         "_SENTQ_PATTERN", "_DEREF_PATTERN", "_SCOPE_RE",
-        "CACHE_TTL", "CACHE_MAX",
+        "CACHE_TTL", "CACHE_MAX", "API_BASE",
         "_CJK_RUN", "_ASCII_RUN", "_CANDIDATE_STOP", "_CANDIDATE_REPEAT",
         "_CANDIDATE_PUNCT",
         "_STYLE_LABELS", "_HELP_SECTIONS", "_LEGACY_CONFIG", "_LEGACY_MISSING",
