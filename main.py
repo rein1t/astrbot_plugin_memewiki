@@ -323,6 +323,66 @@ def _draw_text(draw, xy, text: str, font, fill, bold: bool = False) -> None:
         draw.text(xy, text, font=font, fill=fill)
 
 
+_MD_BOLD_RE = re.compile(r"\*\*([^*]+)\*\*")
+
+
+def _md_inline_runs(text: str) -> list[tuple[str, bool]]:
+    """把一行 Markdown 拆成 (片段, 是否粗体)：去掉行首 # 与 `code` 标记。"""
+    s = re.sub(r"^\s*#{1,6}\s*", "", str(text or "")).strip().replace("`", "")
+    if not s:
+        return []
+    runs: list[tuple[str, bool]] = []
+    pos = 0
+    for match in _MD_BOLD_RE.finditer(s):
+        if match.start() > pos:
+            runs.append((s[pos:match.start()], False))
+        runs.append((match.group(1), True))
+        pos = match.end()
+    if pos < len(s):
+        runs.append((s[pos:], False))
+    return [(t, b) for t, b in runs if t]
+
+
+def _md_wrap(text: str, font, width: int) -> list[list[tuple[str, bool]]]:
+    """按字符宽度折行，保留每段的粗体标记；卡片正文用。"""
+    lines: list[list[tuple[str, bool]]] = []
+    cur: list[tuple[str, bool]] = []
+    cur_w = 0.0
+    for seg, bold in _md_inline_runs(text):
+        buf = ""
+        for ch in seg:
+            w = font.getlength(ch)
+            if cur and cur_w + w > width:
+                if buf:
+                    cur.append((buf, bold))
+                    buf = ""
+                lines.append(cur)
+                cur, cur_w = [], 0.0
+            buf += ch
+            cur_w += w
+        if buf:
+            cur.append((buf, bold))
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def _md_paragraphs(text: str) -> list[tuple[str, str]]:
+    """Markdown 正文 -> [(kind, 行)]；kind 为 p（段落）/li（列表）/h（小标题）。"""
+    out: list[tuple[str, str]] = []
+    for raw in str(text or "").split("\n"):
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith(("- ", "* ")):
+            out.append(("li", line[2:].strip()))
+        elif line.startswith("#"):
+            out.append(("h", line.lstrip("#").strip()))
+        else:
+            out.append(("p", line))
+    return [(k, v) for k, v in out if v]
+
+
 def _source_video_line(source: dict) -> str:
     """把 source.bvid 拼成可点的 B 站原文链接；没有 bvid 时返回空串。"""
     if not isinstance(source, dict):
@@ -5878,6 +5938,23 @@ class MemeWiki(Star):
             # 位图字体（ImageFont.load_default()）没有 .size 属性，1.7.3 直接读会 AttributeError。
             return int(getattr(font, "size", 16) * 1.5)
 
+        def md_body(text: str, color: tuple[int, int, int]) -> list[tuple]:
+            """按 Markdown 结构拆段落/列表/小标题，卡片里不出现 ## 与 **。"""
+            out: list[tuple] = []
+            for kind, line in _md_paragraphs(text):
+                if kind == "h" and line in ("来源", "用法", "含义", "补充"):
+                    continue  # 外层已经有同名小标题，正文里重复的不再画
+                if kind == "li":
+                    line = "· " + line
+                lines = _md_wrap(line, font_body, inner)
+                if not lines:
+                    continue
+                if kind == "h":
+                    out.append(("sub", lines, font_body, (17, 24, 39), 16))
+                else:
+                    out.append(("body", lines, font_body, color, 8))
+            return out
+
         blocks: list[tuple] = []   # (kind, lines, font, color, gap)
         blocks.append(("title", wrap(data["title"], font_title, inner), font_title, (17, 24, 39), 0))
         if data["tags"]:
@@ -5893,13 +5970,14 @@ class MemeWiki(Star):
                            font_small, (107, 114, 128), 8))
         if data["origin"]:
             blocks.append(("sec", ["来源"], font_sec, (37, 99, 235), 26))
-            blocks.append(("body", wrap(self._clip(data["origin"], 520), font_body, inner),
-                           font_body, (55, 65, 81), 10))
+            blocks.extend(md_body(self._clip(data["origin"], 520), (55, 65, 81)))
         if data["usage"]:
             sec_title = "含义" if data.get("custom") else "用法"
             blocks.append(("sec", [sec_title], font_sec, (37, 99, 235), 22))
-            blocks.append(("body", wrap(self._clip(data["usage"], 700), font_body, inner),
-                           font_body, (31, 41, 55), 10))
+            blocks.extend(md_body(self._clip(data["usage"], 700), (31, 41, 55)))
+        if data.get("other"):
+            blocks.append(("sec", ["补充"], font_sec, (37, 99, 235), 22))
+            blocks.extend(md_body(self._clip(data["other"], 800), (55, 65, 81)))
         if data["note"]:
             blocks.append(("meta", wrap(data["note"], font_meta, inner),
                            font_meta, (146, 64, 14), 14))
@@ -5942,7 +6020,14 @@ class MemeWiki(Star):
             y += gap
             lh = line_h(font)
             for line in lines:
-                _draw_text(draw, (PAD, y), line, font, color, bold=(kind in ("title", "sec")))
+                if isinstance(line, str):
+                    _draw_text(draw, (PAD, y), line, font, color,
+                               bold=(kind in ("title", "sec", "sub")))
+                else:
+                    x = PAD
+                    for seg, bold in line:
+                        _draw_text(draw, (x, y), seg, font, color, bold=bold)
+                        x += font.getlength(seg)
                 y += lh
             if kind == "title":
                 draw.line([(PAD, y + 10), (W - PAD, y + 10)], fill=(229, 231, 235), width=2)
