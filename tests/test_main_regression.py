@@ -52,7 +52,7 @@ def _load_main_probes():
         "_is_single_digit", "_is_single_alnum",
         "_scope_label", "_annual_data", "_annual_summary", "_archive_conn",
         "_spec_to_text", "_render_doc", "_render_doc_columns", "_help_spec", "_rich",
-        "_archive_page", "_archive_search_summary", "_summarize_search",
+        "_archive_page", "_archive_search_summary", "_summarize_search", "_summary_prompt",
         "_schedule_search_summary", "_find", "_local_lookup", "_search_online",
         "_pick_gate_provider", "_group_label", "_set_group_label", "_scope_overview",
         "_worth_search", "_archive_summary_rows", "_run_archive_summary",

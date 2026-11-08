@@ -282,7 +282,7 @@
       <div class="hint">档案是联网搜到后留下的内容，可人工修正；改完立即生效，不需要重启。删除只在面板里删这一条。</div>
       <div class="row" style="margin-top:10px;">
         <div class="field" style="flex:0 0 auto;"><button class="primary" id="arcSummarize">一键 LLM 总结</button></div>
-        <div class="field" style="flex:1 1 320px;"><div class="hint" id="arcSummaryStatus">把联网原文整理成「来源（怎么演化）+ 用法」，不覆盖人工编辑。</div></div>
+        <div class="field" style="flex:1 1 320px;"><div class="hint" id="arcSummaryStatus">把联网原文整理成 Markdown 的「## 来源」+「## 用法」，不覆盖人工编辑。</div></div>
       </div>
       <div class="status" id="arcStatus"></div>
     </div>
@@ -494,6 +494,14 @@
     return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
       return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
     });
+  }
+  function mdPreview(s) {
+    return String(s == null ? "" : s)
+      .replace(/^#{1,6}\s*/gm, "")
+      .replace(/\*\*(.+?)\*\*/g, "$1")
+      .replace(/`([^`]+)`/g, "$1")
+      .replace(/\s*\n\s*/g, " ")
+      .trim();
   }
   function fmtTime(ts) {
     if (!ts) return "–";
@@ -939,7 +947,7 @@
       $("arcPageInfo").textContent = "第 " + currentPage + " / " + archivePages + " 页 · 共 " + (payload.total || 0) + " 条";
       $("arcBody").innerHTML = items.length ? items.map(function (it, idx) {
         var badge = it.status === "ok" ? '<span class="badge ok">ok</span>' : '<span class="badge miss">miss</span>';
-        var preview = it.hint ? esc(String(it.hint).slice(0, 120)) : '<span class="hint">（空）</span>';
+        var preview = it.hint ? esc(mdPreview(String(it.hint)).slice(0, 120)) : '<span class="hint">（空）</span>';
         var srcLabel = it.source === "manual" ? "人工" : (it.source === "llm" ? "LLM 整理" : (it.source === "search" ? "联网" : (it.source || "–")));
         return '<tr data-idx="' + idx + '"><td class="name">' + esc(it.term) + '</td><td>' + badge + '</td>' +
           '<td class="meta">' + esc(srcLabel) + '</td><td class="meta">' + (it.hits || 0) + " / " + (it.searches || 0) + '</td>' +

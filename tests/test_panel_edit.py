@@ -67,6 +67,7 @@ class PanelEditMarkupTests(unittest.TestCase):
             'id="arcUploadModal"',
             'id="arcUploadGo"',
             "openArcUpload",
+            "mdPreview",
             "archive/summarize",
         ):
             self.assertIn(token, html)

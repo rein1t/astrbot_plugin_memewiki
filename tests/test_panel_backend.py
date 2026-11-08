@@ -102,5 +102,20 @@ class ArchivePageTests(unittest.TestCase):
         self.assertEqual(item["chars"], 0)
 
 
+class SummaryPromptTests(unittest.TestCase):
+    def setUp(self):
+        self.p = Probe()
+
+    def test_prompt_asks_for_markdown_sections(self):
+        prompt = self.p._summary_prompt("如其人", "搜索结果原文")
+        self.assertIn("## 来源", prompt)
+        self.assertIn("## 用法", prompt)
+        self.assertIn("Markdown", prompt)
+        self.assertIn("如其人", prompt)
+
+    def test_markdown_summary_with_empty_origin_is_usable(self):
+        self.assertTrue(self.p._summary_hint_usable("## 来源\n无\n## 用法\n群里用来调侃。"))
+
+
 if __name__ == "__main__":
     unittest.main()

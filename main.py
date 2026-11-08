@@ -7158,22 +7158,28 @@ class MemeWiki(Star):
         self._summary_tasks[key] = task
         task.add_done_callback(_done)
 
-    async def _summarize_search(self, query: str, ref: str) -> str:
-        """用当前 provider 把搜索结果压成「来源 + 用法」；失败返回空串。"""
-        provider = self._pick_gate_provider()
-        if provider is None:
-            return ""
-        prompt = (
+    def _summary_prompt(self, query: str, ref: str) -> str:
+        """联网档案摘要的提示词：按站方词条的 Markdown 结构输出。"""
+        return (
             "你在整理一个网络梗的资料，供群聊机器人直接使用。\n"
-            "不要复述词条名称，不要列网站/链接，不要写「以下是」。\n"
-            "按两行输出：\n"
-            "来源：这个词是怎么演化出来的——最早形态、谐音/缩写、事件由头、怎么扩散开；100-200 字。\n"
-            "如果搜索资料里没有可靠说法，只写「来源：无」。\n"
-            "用法：群里怎么用、什么语境、什么语气；80-150 字。\n"
+            "不要复述词条名称，不要列网站/链接，不要写「以下是」，不要用代码块。\n"
+            "按 cnmeme.wiki 词条的风格，用 Markdown 二级标题分段：\n"
+            "## 来源\n"
+            "这个词是怎么演化出来的——最早形态、谐音/缩写、事件由头、怎么扩散开；100-200 字。\n"
+            "如果搜索资料里没有可靠说法，这一节就写「无」。\n"
+            "## 用法\n"
+            "群里怎么用、什么语境、什么语气；80-150 字。\n"
             "总字数不超过 500。不要编造。\n\n"
             f"参考词条（仅用于理解，不要写进输出）：{query}\n"
             f"搜索结果：\n{ref[:4000]}"
         )
+
+    async def _summarize_search(self, query: str, ref: str) -> str:
+        """用当前 provider 把搜索结果压成 Markdown 的「## 来源 / ## 用法」；失败返回空串。"""
+        provider = self._pick_gate_provider()
+        if provider is None:
+            return ""
+        prompt = self._summary_prompt(query, ref)
         try:
             resp = await asyncio.wait_for(
                 provider.text_chat(
@@ -7201,8 +7207,9 @@ class MemeWiki(Star):
         ).strip()
         if "来源" not in text or "用法" not in text:
             return ""
-        # 「来源：无」是明确的“查不到演化”结论，不按低质量摘要丢弃。
-        if len(text) < 40 and "来源：无" not in text:
+        # 「来源：无」/「## 来源\n无」是明确的“查不到演化”结论，不按低质量摘要丢弃。
+        empty_origin = "来源：无" in text or re.search(r"##\s*来源\s*\n+\s*无", text)
+        if len(text) < 40 and not empty_origin:
             return ""
         return text[:1200]
 
