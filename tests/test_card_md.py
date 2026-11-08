@@ -37,6 +37,20 @@ class MdParseTests(unittest.TestCase):
             self.assertLessEqual(font.getlength(joined), 60 + 1)
 
 
+class PlainTextBoldTests(unittest.TestCase):
+    def test_plain_text_drops_bold_markers(self):
+        p = Probe()
+        p._cfg = lambda key, default=None: default
+        data = {
+            "title": "基米", "tags": [], "origin": "**菜农来辣** 的口癖",
+            "usage": "", "other": "", "note": "", "extra": [],
+            "slug": "jimi", "source": {}, "custom": "",
+        }
+        text = p._entry_text(data, for_llm=False)
+        self.assertIn("菜农来辣", text)
+        self.assertNotIn("**", text)
+
+
 class HtmlMarkdownTests(unittest.TestCase):
     def test_strong_becomes_bold_marker(self):
         text = Probe._html_to_text(

@@ -4019,7 +4019,11 @@ class MemeWiki(Star):
         if data["extra"]:
             lines.append("同批检索到的其它相关词条：" + "、".join(data["extra"]))
         lines.append(data.get("custom") or f"cnmeme.wiki/词条/{data['slug']}")
-        return "\n".join(lines)
+        text = "\n".join(lines)
+        if not for_llm:
+            # 纯文字模式不渲染 Markdown，别把 ** 原样发给用户。
+            text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+        return text
 
     @staticmethod
     def _hit_exact(item: dict, q: str) -> bool:

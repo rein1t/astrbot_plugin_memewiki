@@ -152,7 +152,9 @@ def _extras_row(item: dict, it: dict) -> tuple:
 
 
 def html_to_text(raw: str) -> str:
-    s = re.sub(r"<h2[^>]*>", "\n## ", raw or "", flags=re.I)
+    s = re.sub(r"<(strong|b)(?:\s[^>]*)?>(.*?)</\1>", r"**\2**", raw or "",
+               flags=re.I | re.S)
+    s = re.sub(r"<h2[^>]*>", "\n## ", s, flags=re.I)
     s = re.sub(r"<li[^>]*>", "\n- ", s, flags=re.I)
     s = re.sub(r"</p>|<br\s*/?>", "\n", s, flags=re.I)
     s = re.sub(r"<[^>]+>", "", s)
