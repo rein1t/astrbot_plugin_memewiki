@@ -360,7 +360,7 @@
         </div>
       </div>
       <div class="tableWrap" style="margin-top:10px;">
-        <table><thead><tr><th style="width:90px">编号</th><th style="width:190px">标题</th><th style="width:80px">类型</th><th style="width:120px">状态</th><th style="width:220px">审核意见</th><th style="width:150px">提交时间</th><th style="width:90px"></th></tr></thead>
+        <table><thead><tr><th style="width:90px">编号</th><th style="width:190px">标题</th><th style="width:80px">类型</th><th style="width:120px">状态</th><th style="width:220px">审核意见</th><th style="width:150px">提交时间</th><th style="width:150px">操作</th></tr></thead>
         <tbody id="subBody"><tr><td colspan="7" class="empty">加载中…</td></tr></tbody></table>
       </div>
       <div class="status" id="subStatus"></div>
@@ -455,6 +455,17 @@
       <div class="modalActions">
         <button id="arcUploadCancel">取消</button>
         <button class="primary" id="arcUploadGo">确认上传</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modalMask" id="subViewModal">
+    <div class="modalBox">
+      <h3 id="subViewTitle">投稿内容</h3>
+      <div class="hint" id="subViewMeta"></div>
+      <pre id="subViewBody" style="white-space:pre-wrap;word-break:break-word;max-height:52vh;overflow:auto;background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:12px;font-size:13px;line-height:1.6;margin:10px 0 0;"></pre>
+      <div class="modalActions">
+        <button id="subViewClose">关闭</button>
       </div>
     </div>
   </div>
@@ -1234,7 +1245,7 @@
           '<td><span class="badge">' + esc(it.status_label || it.status || "–") + '</span></td>' +
           '<td style="white-space:normal;word-break:break-word;font-size:12px;color:var(--muted)" title="' + esc(it.review_note || "") + '">' + esc(it.review_note || "–") + '</td>' +
           '<td class="meta">' + esc(fmtTime(it.created_at)) + '</td>' +
-          '<td><button class="mini sub-check" data-id="' + esc(it.request_id || "") + '">查询</button></td></tr>';
+          '<td><button class="mini sub-view" data-id="' + esc(it.request_id || "") + '">查看</button> <button class="mini sub-check" data-id="' + esc(it.request_id || "") + '">查询</button></td></tr>';
       }).join("") : '<tr><td colspan="7" class="empty">还没有投稿记录</td></tr>';
     } catch (e) {
       $("subBody").innerHTML = '<tr><td colspan="7" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
@@ -1409,7 +1420,31 @@
     if (!ok) setStatus($("contribStatusLine"), "再点一次确认续期；旧 token 会立即作废。", "warn");
   });
 
+  function closeSubView() { $("subViewModal").classList.remove("show"); }
+  function openSubView(it) {
+    $("subViewTitle").textContent = "投稿内容 · " + (it.title || "");
+    $("subViewMeta").textContent = "编号 " + (it.short_id || it.request_id || "–") + " · " +
+      (it.status_label || it.status || "–") + " · " + fmtTime(it.created_at);
+    var body = String(it.content_md || "").trim();
+    $("subViewBody").textContent = body || "这条是旧版本提交的，当时没有存正文，只剩标题；站方也不返回正文。之后的新投稿都会保存原文。";
+    $("subViewModal").classList.add("show");
+  }
+  $("subViewClose").addEventListener("click", closeSubView);
+  $("subViewModal").addEventListener("click", function (ev) {
+    if (ev.target === this) closeSubView();
+  });
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape" && $("subViewModal").classList.contains("show")) closeSubView();
+  });
+
   $("subBody").addEventListener("click", async function (ev) {
+    var view = ev.target.closest("button.sub-view");
+    if (view) {
+      var vid = view.getAttribute("data-id");
+      var item = (subItems || []).filter(function (x) { return String(x.request_id) === String(vid); })[0];
+      if (item) openSubView(item);
+      return;
+    }
     var btn = ev.target.closest("button.sub-check");
     if (!btn) return;
     btn.disabled = true;

@@ -70,6 +70,9 @@ class PanelEditMarkupTests(unittest.TestCase):
             "mdPreview",
             "审核意见",
             "review_note",
+            'class="mini sub-view"',
+            'id="subViewModal"',
+            "openSubView",
             "archive/summarize",
         ):
             self.assertIn(token, html)

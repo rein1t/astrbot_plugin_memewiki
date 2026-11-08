@@ -1653,7 +1653,14 @@ class MemeWiki(Star):
                 if old:
                     request_id = str(old.get("request_id") or request_id)
             self._submission_add(
-                request_id, idem, "create", title, scope, "queued", source="panel"
+                request_id,
+                idem,
+                "create",
+                title,
+                scope,
+                "queued",
+                source="panel",
+                content_md=body,
             )
             self._quota_add("create", "webui")
             return jsonify(
@@ -4858,7 +4865,9 @@ class MemeWiki(Star):
                 old = self._submission_find_idem(idem)
                 if old:
                     request_id = str(old.get("request_id") or request_id)
-            self._submission_add(request_id, idem, "create", title, scope, "queued")
+            self._submission_add(
+                request_id, idem, "create", title, scope, "queued", content_md=body
+            )
             self._quota_add("create", uid)
             short = self._short_id(request_id)
             if bool(data.get("duplicate")):
@@ -6558,6 +6567,7 @@ class MemeWiki(Star):
                     status     TEXT NOT NULL,
                     entry_slug TEXT NOT NULL DEFAULT '',
                     review_note TEXT NOT NULL DEFAULT '',
+                    content_md TEXT NOT NULL DEFAULT '',
                     source     TEXT NOT NULL DEFAULT 'command',
                     created_at REAL NOT NULL,
                     checked_at REAL NOT NULL DEFAULT 0
@@ -6583,6 +6593,10 @@ class MemeWiki(Star):
             if "review_note" not in sub_cols:
                 conn.execute(
                     "ALTER TABLE submissions ADD COLUMN review_note TEXT NOT NULL DEFAULT ''"
+                )
+            if "content_md" not in sub_cols:
+                conn.execute(
+                    "ALTER TABLE submissions ADD COLUMN content_md TEXT NOT NULL DEFAULT ''"
                 )
         except sqlite3.Error as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 初始化投稿库失败: {exc}")
@@ -6630,14 +6644,15 @@ class MemeWiki(Star):
         status: str,
         entry_slug: str = "",
         source: str = "command",
+        content_md: str = "",
     ) -> None:
         conn = self._submissions_conn()
         try:
             conn.execute(
                 "INSERT OR REPLACE INTO submissions"
                 " (request_id, idem_key, kind, title, scope, status, entry_slug, source,"
-                "  created_at, checked_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,0)",
+                "  content_md, created_at, checked_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,0)",
                 (
                     request_id,
                     idem,
@@ -6647,6 +6662,7 @@ class MemeWiki(Star):
                     status,
                     entry_slug,
                     source,
+                    content_md,
                     time.time(),
                 ),
             )

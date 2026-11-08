@@ -160,11 +160,20 @@ class SubmissionStoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p = make_probe(tmp)
             rid = "7f3a2c11-dead-beef-0000-000000000001"
-            p._submission_add(rid, "idem-1", "create", "康神开播了", "s1", "queued")
+            p._submission_add(
+                rid,
+                "idem-1",
+                "create",
+                "康神开播了",
+                "s1",
+                "queued",
+                content_md="## 来源\n直播间\n## 用法\n刷屏",
+            )
             rows = p._submission_recent(10)
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["request_id"], rid)
             self.assertEqual(rows[0]["status"], "queued")
+            self.assertIn("## 来源", rows[0]["content_md"])
             self.assertEqual(p._submission_by_prefix("7f3a")[0]["request_id"], rid)
             self.assertEqual(p._submission_by_prefix("9fff"), [])
             self.assertEqual(p._submission_find_idem("idem-1")["request_id"], rid)
