@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
@@ -1373,7 +1373,7 @@
     try {
       $("subBody").innerHTML = '<tr><td colspan="7" class="empty">加载中…</td></tr>';
       var filter = $("subFilter").value;
-      var path = "contrib/submissions?limit=20";
+      var path = "contrib/submissions?limit=50";
       if (filter) path += "&status=" + encodeURIComponent(filter);
       var p = unwrap(await api("GET", path));
       subItems = (p && p.items) || [];

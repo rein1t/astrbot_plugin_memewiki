@@ -1541,9 +1541,9 @@ class MemeWiki(Star):
             limit = int(request.args.get("limit") or 20)
         except (TypeError, ValueError):
             limit = 20
-        limit = max(1, min(limit, 50))
+        limit = max(1, min(limit, 200))
         wanted = str(request.args.get("status") or "").strip()
-        items = self._submission_recent(50)
+        items = self._submission_recent(200)
         if wanted:
             items = [item for item in items if str(item.get("status") or "") == wanted]
         items = items[:limit]
@@ -2160,6 +2160,12 @@ class MemeWiki(Star):
                             )
                     except Exception as exc:  # noqa: BLE001
                         logger.warning(f"[memewiki] 别名对账失败: {exc}")
+                    try:
+                        pruned = await asyncio.to_thread(self._submission_prune_synced)
+                        if pruned:
+                            state["log"].append(f"投稿对账：删 {pruned} 条已收录记录")
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(f"[memewiki] 投稿对账失败: {exc}")
                     path = await asyncio.to_thread(self._readable_db_path)
                     count = await asyncio.to_thread(self._db_count, path) if path else -1
                     self._state["last_sync_at"] = time.strftime(
@@ -6879,7 +6885,7 @@ class MemeWiki(Star):
             conn.close()
 
     def _submission_recent(self, limit: int = 10) -> list[dict]:
-        limit = max(1, min(int(limit or 10), 50))
+        limit = max(1, min(int(limit or 10), 200))
         conn = self._submissions_conn()
         try:
             rows = conn.execute(
@@ -6890,6 +6896,61 @@ class MemeWiki(Star):
         finally:
             conn.close()
         return [dict(row) for row in rows]
+
+    def _submission_prune_synced(self) -> int:
+        """词库更新成功后，只删「已确认进站」的投稿记录。
+
+        主人要求：上传的梗先在本地留着，等下一次词库更新证明站上真的收录了再删。
+        判据是更新后的 memes 表：
+        - `create`：标题已出现在词库 → 收录成功，删记录；
+        - `alias` / `keyword`：状态为 approved 且 entry_slug 已在词库 → 删记录。
+        其余（排队、待补充、被拒、暂时查不到）一律保留，方便重投和查进度。
+        """
+        db = getattr(self, "_db", None)
+        conn = db() if callable(db) else None
+        if conn is None:
+            return 0
+        try:
+            titles = {
+                str(row[0] or "").strip().casefold()
+                for row in conn.execute("SELECT title FROM memes")
+            }
+            slugs = {
+                str(row[0] or "").strip()
+                for row in conn.execute("SELECT slug FROM memes")
+            }
+        except sqlite3.Error:
+            return 0
+        finally:
+            conn.close()
+        if not titles and not slugs:
+            return 0
+        sub = self._submissions_conn()
+        try:
+            rows = sub.execute(
+                "SELECT request_id, kind, title, status, entry_slug FROM submissions"
+            ).fetchall()
+            dead: list[str] = []
+            for row in rows:
+                rid = str(row[0] or "")
+                kind = str(row[1] or "")
+                title = str(row[2] or "").strip().casefold()
+                status = str(row[3] or "")
+                slug = str(row[4] or "").strip()
+                if kind == "create" and title and title in titles:
+                    dead.append(rid)
+                elif kind in ("alias", "keyword") and status == "approved" and slug and slug in slugs:
+                    dead.append(rid)
+            for rid in dead:
+                sub.execute("DELETE FROM submissions WHERE request_id = ?", (rid,))
+            if dead:
+                sub.commit()
+            return len(dead)
+        except sqlite3.Error as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 清理已收录投稿失败: {exc}")
+            return 0
+        finally:
+            sub.close()
 
     def _quota_add(self, kind: str, uid: str = "") -> None:
         conn = self._submissions_conn()

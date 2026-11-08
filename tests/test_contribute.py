@@ -196,6 +196,25 @@ class SubmissionStoreTests(unittest.TestCase):
             p._submission_add("7f3a0002", "i2", "create", "B", "s", "queued")
             self.assertEqual(len(p._submission_by_prefix("7f3a")), 2)
 
+    def test_prune_only_after_sync_confirms_entry(self):
+        """上传成功的才删；没进词库的一律留在本地。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = make_probe(tmp)
+            p._db_path = p._data_dir / "memes.db"
+            conn = sqlite3.connect(str(p._db_path))
+            conn.execute("CREATE TABLE memes (title TEXT, slug TEXT)")
+            conn.execute("INSERT INTO memes VALUES ('康神开播了', 'kang-shen')")
+            conn.commit()
+            conn.close()
+            p._db = lambda: sqlite3.connect(str(p._db_path))
+            p._submission_add("r1", "i1", "create", "康神开播了", "s", "queued")
+            p._submission_add("r2", "i2", "create", "基米", "s", "needs_review")
+            p._submission_add("r3", "i3", "alias", "康神开播了", "s", "approved", "kang-shen")
+            p._submission_add("r4", "i4", "alias", "基米", "s", "queued", "jimi")
+            self.assertEqual(p._submission_prune_synced(), 2)
+            rows = p._submission_recent(10)
+            self.assertEqual({row["request_id"] for row in rows}, {"r2", "r4"})
+
     def test_quota_window_and_uid_filter(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = make_probe(tmp)

@@ -73,7 +73,7 @@ def _load_main_probes():
         "_contribute_admin", "_require_contrib", "_wiki_request",
         "_public_lookup", "_submissions_conn", "_submission_find_idem",
         "_submission_by_prefix", "_submission_add", "_submission_update",
-        "_submission_recent", "_quota_add", "_quota_count",
+        "_submission_recent", "_submission_prune_synced", "_quota_add", "_quota_count",
         "_contrib_quota_block", "_parse_upload", "_validate_contribution",
         "_merge_list", "_split_keywords", "_status_label", "_short_id",
         "_alias_pending", "_slug_of",
