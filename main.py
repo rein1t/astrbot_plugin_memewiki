@@ -6038,7 +6038,9 @@ class MemeWiki(Star):
                     continue  # 外层已经有同名小标题，正文里重复的不再画
                 if kind == "li":
                     line = "· " + line
-                lines = _md_wrap(line, font_body, inner)
+                # 正文不再做行内加粗（主人要求）：只去掉 ** 标记，按普通文字折行。
+                line = "".join(seg for seg, _bold in _md_inline_runs(line))
+                lines = wrap(line, font_body, inner)
                 if not lines:
                     continue
                 if kind == "h":
