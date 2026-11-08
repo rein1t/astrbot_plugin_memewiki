@@ -90,6 +90,13 @@ _HELP_SECTIONS = (
         ("/梗榜 月", "近 30 天", False),
         ("/梗榜 总", "全部", False),
     )),
+    ("玩法", (
+        ("/猜梗", "开一局：30 秒内 @我 接梗", False),
+        ("/猜梗 开|关", "管理员开关本群猜梗", True),
+        ("/梗昵称 <名字>", "改猜梗榜显示名", False),
+        ("/梗积分", "看本群猜梗榜", False),
+        ("/梗积分 清除", "删自己的猜梗记录", False),
+    )),
     ("屏蔽", (
         ("/梗屏蔽 <词>", "屏蔽到本群", True),
         ("/梗屏蔽 全局 <词>", "屏蔽到所有群", True),
@@ -190,6 +197,15 @@ def _scoped_payload(glob: dict, groups: dict[str, dict]) -> dict:
 # 4.29.x 有 EventMessageType.ALL；老版本没有时条件注册会失败，这里降级为
 # 只从 prefetch/指令计数（见 _watch_group_message 的注释）。
 _EVENT_ALL = getattr(getattr(filter, "EventMessageType", None), "ALL", None)
+
+_QUIZ_PROMPT = """你是群聊「猜梗」游戏的裁判。玩家在 30 秒内 @ 机器人，说出一个梗的来历或用法。
+按 0–3 分四档打分：
+3 接住了：给出这个梗的标准接法/原句，或造出语感一致的句子；
+2 说对了：说清出处（视频/作品/人物/UP 主）或用法；
+1 沾边：提到相关实体，但没说到点上；
+0 没接住：无关、复述题面、纯问句、闲聊。
+只输出 JSON，不要解释：{"scores":[{"id":"A1","score":3,"why":"接住了原句"}]}
+why 不超过 20 字。"""
 
 
 class _TermTrie:
@@ -482,6 +498,12 @@ class MemeWiki(Star):
         self._kw_index: dict[str, str] = {}
         self._pending_pick: dict[tuple[str, str], tuple[float, list[dict]]] = {}
         self._cand_online: dict[str, tuple[float, list[dict]]] = {}
+        # P3 猜梗：局状态只在内存，重启即丢；分数落 community.db。
+        self._guess: dict[str, dict] = {}
+        self._guess_recent: dict[str, deque] = {}
+        self._guess_last_end: dict[str, float] = {}
+        self._guess_rounds: dict[str, deque] = {}
+        self._guess_judging: set[str] = set()
         self._report_cache: dict[tuple[str, int], tuple[float, Path]] = {}
         # 2.0 榜单/指标/群活跃度：先写内存，5 秒批量落 community.db。
         # 群消息旁路绝不能碰数据库，否则一条消息卡住整个事件循环。
@@ -1219,7 +1241,14 @@ class MemeWiki(Star):
         scope = _valid_scope(str(data.get("scope") or ""))
         key = str(data.get("key") or "").strip()
         value = data.get("value")
-        if key not in ("reply_style", "ranking", "candidate", "manage_admin_only", "contribute"):
+        if key not in (
+            "reply_style",
+            "ranking",
+            "candidate",
+            "manage_admin_only",
+            "contribute",
+            "guess",
+        ):
             return jsonify({"status": "error", "message": "不支持的设置项"}), 400
         if key == "reply_style":
             raw = str(value or "").strip().lower()
@@ -4944,6 +4973,587 @@ class MemeWiki(Star):
         lines.append("查单条：/梗投稿 状态 <编号>")
         yield event.plain_result("\n".join(lines))
 
+    # ---------------- P3 猜梗 ----------------
+
+    def _guess_on(self, scope: str) -> bool:
+        return self._truthy(self._setting(scope, "guess", True), True)
+
+    def _guess_seconds(self) -> int:
+        try:
+            seconds = int(self._cfg("guess_seconds", 30) or 30)
+        except (TypeError, ValueError):
+            seconds = 30
+        return max(15, min(seconds, 300))
+
+    def _pick_judge_provider(self):
+        pid = str(self._cfg("guess_provider_id") or "").strip()
+        try:
+            if pid:
+                return self.context.get_provider_by_id(pid)
+            return self.context.get_using_provider()
+        except Exception:  # noqa: BLE001
+            return None
+
+    @staticmethod
+    def _guess_hash(scope: str, uid: str) -> str:
+        return hashlib.sha256(f"{scope}|{uid}".encode("utf-8")).hexdigest()[:16]
+
+    def _guess_entry(self, scope: str) -> dict | None:
+        reset = getattr(self, "_guess_recent", None)
+        recent = set(reset.get(scope) or ()) if isinstance(reset, dict) else set()
+        conn = self._db()
+        if conn is None:
+            return None
+        try:
+            rows = conn.execute(
+                "SELECT title, slug, tags, usage, origin, other, summary FROM memes"
+                " WHERE origin != '' OR usage != '' ORDER BY RANDOM() LIMIT 80"
+            ).fetchall()
+        except sqlite3.Error:
+            return None
+        finally:
+            conn.close()
+        for row in rows:
+            title = str(row[0] or "").strip()
+            if not title or title in recent or self._is_blocked(title, scope):
+                continue
+            return self._db_row_data(row)
+        return None
+
+    def _guess_hint(self, data: dict) -> str:
+        source = data.get("source") or {}
+        published = str(source.get("published") or "")
+        if published[:4].isdigit():
+            return f"提示：出自 B 站 · {published[:4]} 年"
+        title = str(data.get("title") or "")
+        tags = [t for t in (data.get("tags") or []) if t and t not in title]
+        if tags:
+            return f"提示：跟「{tags[0]}」有关"
+        return ""
+
+    def _guess_quiz_spec(self, data: dict, seconds: int) -> tuple[dict, str]:
+        title = str(data.get("title") or "")
+        tags = " / ".join((data.get("tags") or [])[:3])
+        spec = {
+            "title": f"猜梗 · {title}",
+            "subtitle": tags or "这梗你接得住吗",
+            "sections": [
+                {"type": "text", "text": "@我 说这是哪来的、怎么用，接得住的加分。"}
+            ],
+            "footer": f"{seconds} 秒内作答",
+        }
+        text = (
+            f"猜梗：{title}\n"
+            "@我 说这是哪来的、怎么用，接得住的加分。\n"
+            f"{seconds} 秒内作答"
+        )
+        return spec, text
+
+    async def _guess_send(self, state: dict, chain) -> None:
+        try:
+            await state["event"].send(chain)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 猜梗消息发送失败: {exc}")
+
+    async def _guess_on_message(self, event: AstrMessageEvent) -> None:
+        """局内只认 @bot 的作答；其它消息零动作。"""
+        scope = self._scope_of(event)
+        if not scope:
+            return
+        state = self._guess.get(scope)
+        if not state or self._is_self(event):
+            return
+        if not bool(getattr(event, "is_at_or_wake_command", False)):
+            return
+        text = self._strip_mentions(str(getattr(event, "message_str", "") or "")).strip()
+        if not text or text.startswith(("/", "!")):
+            return
+        if len(re.sub(r"[\W_]+", "", text)) < 2:
+            return
+        if time.monotonic() > float(state.get("deadline") or 0):
+            return
+        uid, nick = self._sender_identity(event)
+        if not uid:
+            return
+        answers = state["answers"]
+        if len(answers) >= 30:
+            return
+        mine = [item for item in answers if item["uid"] == uid]
+        if len(mine) >= 3:
+            return
+        if any(item["uid"] == uid and item["text"] == text for item in answers):
+            return
+        answers.append(
+            {
+                "uid": uid,
+                "text": text[:200],
+                "ts": time.time(),
+                "seq": len(answers),
+                "nick": nick,
+            }
+        )
+        try:
+            event.stop_event()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            event.should_call_llm(False)
+        except Exception:  # noqa: BLE001
+            pass
+        if not mine:
+            await self._guess_send(state, event.plain_result("记下了").chain)
+
+    @staticmethod
+    def _parse_scores(text: str, ids: list[str]) -> dict[str, tuple[int, str]]:
+        raw = str(text or "")
+        m = re.search(r"\{.*\}", raw, re.S)
+        if not m:
+            return {}
+        try:
+            data = json.loads(m.group(0))
+        except (TypeError, ValueError):
+            return {}
+        rows = data.get("scores") if isinstance(data, dict) else None
+        if not isinstance(rows, list):
+            return {}
+        out: dict[str, tuple[int, str]] = {key_id: (0, "") for key_id in ids}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            key = str(row.get("id") or "").strip().upper()
+            if key not in out:
+                continue
+            try:
+                score = int(row.get("score") or 0)
+            except (TypeError, ValueError):
+                score = 0
+            out[key] = (max(0, min(score, 3)), str(row.get("why") or "")[:20])
+        return out
+
+    def _quiz_prompt(self, data: dict, answers: list[dict]) -> str:
+        source = data.get("source") or {}
+        lines = [
+            f"梗名：{data.get('title') or ''}",
+            "标签：" + "、".join((data.get("tags") or [])[:6]),
+            f"出处：{source.get('video_title') or ''} · UP 主 {source.get('creator') or ''}"
+            f" · {str(source.get('published') or '')[:7]}",
+            "标准用法：" + str(data.get("usage") or "")[:300],
+            "作答：",
+        ]
+        for index, answer in enumerate(answers, 1):
+            lines.append(f"A{index} {str(answer.get('text') or '')[:120]}")
+        return "\n".join(lines)
+
+    def _judge_by_keywords(self, data: dict, answers: list[dict]) -> list[dict]:
+        usage = str(data.get("usage") or "")
+        origin = str(data.get("origin") or "")
+        tags = [str(t) for t in (data.get("tags") or []) if t]
+        phrases = [p for p in re.findall(r"[「“\"]([^」”\"]{2,})[」”\"]", usage) if p]
+        words = [
+            w
+            for w in re.split(r"[\s，,。.、；;：:（）()《》·/～~-]+", " ".join([usage, origin]))
+            if len(w) >= 2
+        ]
+        out: list[dict] = []
+        for answer in answers:
+            text = str(answer.get("text") or "")
+            score, why = 0, "没接住"
+            if any(phrase in text for phrase in phrases):
+                score, why = 3, "接住了原句"
+            elif any(word in text for word in words):
+                score, why = 2, "说对了出处"
+            elif any(tag in text for tag in tags):
+                score, why = 1, "沾边"
+            out.append({**answer, "score": score, "why": why, "by": "keyword"})
+        return out
+
+    async def _judge_round(self, data: dict, answers: list[dict]) -> list[dict]:
+        mode = str(self._cfg("guess_judge", "llm") or "llm").strip().lower()
+        if mode != "keyword":
+            provider = self._pick_judge_provider()
+            if provider is not None:
+                ids = [f"A{index}" for index in range(1, len(answers) + 1)]
+                prompt = self._quiz_prompt(data, answers)
+                try:
+                    resp = await asyncio.wait_for(
+                        provider.text_chat(
+                            prompt=prompt,
+                            contexts=[],
+                            system_prompt=_QUIZ_PROMPT,
+                            extra_user_content_parts=[],
+                        ),
+                        timeout=8,
+                    )
+                    parsed = self._parse_scores(
+                        getattr(resp, "completion_text", "") or "", ids
+                    )
+                    if parsed:
+                        return [
+                            {
+                                **answer,
+                                "score": parsed[key][0],
+                                "why": parsed[key][1] or "没接住",
+                                "by": "llm",
+                            }
+                            for key, answer in zip(ids, answers)
+                        ]
+                except asyncio.TimeoutError:
+                    logger.info("[memewiki] 猜梗判分超时，改用本地关键词评分")
+                except Exception as exc:  # noqa: BLE001
+                    logger.info(f"[memewiki] 猜梗判分失败，改用本地关键词评分: {exc}")
+        return self._judge_by_keywords(data, answers)
+
+    def _guess_ranking(self, scored: list[dict]) -> list[dict]:
+        """一人多个作答取最高分；手速只给最早拿到 ≥2 分的人，且至少两人得分。"""
+        by_uid: dict[str, dict] = {}
+        for item in scored:
+            uid = str(item.get("uid") or "")
+            if not uid:
+                continue
+            best = by_uid.get(uid)
+            if best is None or item["score"] > best["score"]:
+                by_uid[uid] = dict(item)
+        eligible = [item for item in by_uid.values() if item["score"] >= 2]
+        bonus_ok = len([item for item in by_uid.values() if item["score"] >= 1]) >= 2
+        fastest = min(eligible, key=lambda item: (item["ts"], item["seq"])) if eligible else None
+        ranked: list[dict] = []
+        for item in by_uid.values():
+            total = int(item["score"]) + (
+                1 if bonus_ok and fastest is not None and item is fastest else 0
+            )
+            ranked.append({**item, "total": total})
+        ranked.sort(key=lambda item: (-item["total"], item["ts"], item["seq"]))
+        return ranked
+
+    def _guess_names(self, scope: str, uids: list[str]) -> dict[str, str]:
+        if not uids:
+            return {}
+        conn = self._community()
+        try:
+            marks = ",".join("?" * len(uids))
+            rows = conn.execute(
+                f"SELECT uid, name FROM guess_score WHERE scope = ? AND uid IN ({marks})",
+                (scope, *uids),
+            ).fetchall()
+        finally:
+            conn.close()
+        return {str(row[0]): str(row[1] or "") for row in rows}
+
+    def _guess_top(self, scope: str, limit: int = 10) -> list[dict]:
+        conn = self._community()
+        try:
+            rows = conn.execute(
+                "SELECT uid, name, score, rounds, best FROM guess_score"
+                " WHERE scope = ? ORDER BY score DESC, last_ts ASC LIMIT ?",
+                (scope, max(1, min(int(limit or 10), 50))),
+            ).fetchall()
+        finally:
+            conn.close()
+        return [
+            {
+                "uid": str(row[0]),
+                "name": str(row[1] or ""),
+                "score": int(row[2] or 0),
+                "rounds": int(row[3] or 0),
+                "best": int(row[4] or 0),
+            }
+            for row in rows
+        ]
+
+    def _guess_score_save(self, scope: str, ranked: list[dict]) -> None:
+        if not ranked:
+            return
+        now = time.time()
+        conn = self._community()
+        try:
+            for item in ranked:
+                uid = str(item.get("uid") or "")
+                if not uid:
+                    continue
+                conn.execute(
+                    "INSERT INTO guess_score(scope, uid, name, score, rounds, best, last_ts)"
+                    " VALUES(?, ?, '', ?, 1, ?, ?)"
+                    " ON CONFLICT(scope, uid) DO UPDATE SET"
+                    "  score = guess_score.score + excluded.score,"
+                    "  rounds = guess_score.rounds + 1,"
+                    "  best = MAX(guess_score.best, excluded.best),"
+                    "  last_ts = excluded.last_ts",
+                    (scope, self._guess_hash(scope, uid), int(item["total"]), int(item["total"]), now),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _guess_result_spec(self, data: dict, scored: list[dict], ranked: list[dict]) -> tuple[dict, str]:
+        title = str(data.get("title") or "")
+        answer = self._entry_text(data, for_llm=False)
+        sections: list[dict] = [{"type": "text", "text": self._clip(answer, 220)}]
+        if ranked:
+            sections.append({"type": "section", "title": "排名"})
+            scope = str(data.get("scope") or "")
+            hashed = {
+                str(item["uid"]): self._guess_hash(scope, str(item["uid"]))
+                for item in ranked[:3]
+            }
+            raw_names = self._guess_names(scope, list(hashed.values()))
+            names = {raw: raw_names.get(key, "") for raw, key in hashed.items()}
+            rows = []
+            for index, item in enumerate(ranked[:3], 1):
+                name = names.get(str(item["uid"])) or f"玩家 {str(item['uid'])[-4:]}"
+                rows.append(
+                    {
+                        "label": f"{index}. {name}  {item['total']} 分",
+                        "value": str(item.get("why") or ""),
+                    }
+                )
+            sections.append({"type": "list", "rows": rows})
+            if len(ranked) > 3:
+                sections.append({"type": "note", "text": f"另有 {len(ranked) - 3} 人参与。"})
+            best = ranked[0]
+            if best.get("text"):
+                sections.append(
+                    {"type": "note", "text": f"最佳接梗：{self._clip(str(best['text']), 40)}"}
+                )
+            footer = "本地评分" if any(s.get("by") == "keyword" for s in scored) else "模型评分"
+        else:
+            sections.append({"type": "note", "text": "这局没人接住，答案在上面。"})
+            footer = "猜梗"
+        spec = {
+            "title": f"猜梗结果 · {title}",
+            "subtitle": "标准答案",
+            "sections": sections,
+            "footer": footer,
+        }
+        text = self._spec_to_text(spec)
+        if ranked:
+            lines = [f"猜梗结果 · {title}", "", self._clip(answer, 300), "", "排名："]
+            scope = str(data.get("scope") or "")
+            hashed = {
+                str(item["uid"]): self._guess_hash(scope, str(item["uid"]))
+                for item in ranked[:3]
+            }
+            raw_names = self._guess_names(scope, list(hashed.values()))
+            names = {raw: raw_names.get(key, "") for raw, key in hashed.items()}
+            for index, item in enumerate(ranked[:3], 1):
+                name = names.get(str(item["uid"])) or f"玩家 {str(item['uid'])[-4:]}"
+                lines.append(f"{index}. {name}  {item['total']} 分 · {item.get('why') or ''}")
+            if len(ranked) > 3:
+                lines.append(f"另有 {len(ranked) - 3} 人参与。")
+            lines.append(f"（{footer}）")
+            text = "\n".join(lines)
+        return spec, text
+
+    async def _guess_finish(self, scope: str) -> None:
+        state = self._guess.get(scope)
+        if not state:
+            return
+        event = state["event"]
+        try:
+            seconds = float(state.get("seconds") or 30)
+            deadline = float(state.get("deadline") or 0)
+            hint_at = max(1.0, min(15.0, seconds / 2))
+            await asyncio.sleep(max(0.0, min(hint_at, deadline - time.monotonic())))
+            if self._guess.get(scope) is state and time.monotonic() < deadline:
+                hint = self._guess_hint(state["row"])
+                if hint:
+                    await self._guess_send(state, event.plain_result(hint).chain)
+                await asyncio.sleep(max(0.0, deadline - time.monotonic()))
+            if self._guess.get(scope) is not state:
+                return
+            self._guess.pop(scope, None)
+            self._guess_last_end[scope] = time.time()
+            answers = list(state["answers"])
+            data = dict(state["row"])
+            data["scope"] = scope
+            title = str(data.get("title") or "")
+            if not answers:
+                await self._guess_send(
+                    state,
+                    event.plain_result(
+                        f"这局没人作答。答案是：{title}\n{self._clip(self._entry_text(data, for_llm=False), 300)}"
+                    ).chain,
+                )
+                return
+            scored = await self._judge_round(data, answers)
+            ranked = self._guess_ranking(scored)
+            spec, text = self._guess_result_spec(data, scored, ranked)
+            if self._want_image():
+                try:
+                    path = await asyncio.to_thread(self._render_doc, "quiz_result", spec)
+                    await self._guess_send(state, event.image_result(path.resolve().as_posix()).chain)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[memewiki] 猜梗结果图渲染失败，回退文字: {exc}")
+                    await self._guess_send(state, event.plain_result(text).chain)
+            else:
+                await self._guess_send(state, event.plain_result(text).chain)
+            if ranked:
+                await asyncio.to_thread(self._guess_score_save, scope, ranked)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 猜梗收尾失败: {exc}")
+        finally:
+            if self._guess.get(scope) is state:
+                self._guess.pop(scope, None)
+            self._guess_judging.discard(scope)
+
+    @filter.command("猜梗")
+    async def guess_cmd(self, event: AstrMessageEvent, arg: str = ""):
+        """开一局猜梗；群里开局，管理员可开关。"""
+        scope = self._scope_of(event)
+        raw = re.sub(r"^/?猜梗\s*", "", (event.message_str or "").strip()).strip()
+        if not scope:
+            yield event.plain_result("猜梗只能在群里玩。")
+            return
+        if raw in ("开", "关"):
+            if not self._may_manage(event, scope):
+                yield event.plain_result(self._refuse_manage())
+                return
+            enabled = raw == "开"
+            self._set_group_setting(scope, "guess", enabled)
+            await asyncio.to_thread(self._save_state)
+            yield event.plain_result(
+                "这个群已开启猜梗，发 /猜梗 开一局。"
+                if enabled
+                else "这个群已关闭猜梗；进行中的局会跑完。"
+            )
+            return
+        if raw:
+            yield event.plain_result("用法：/猜梗 开一局；/猜梗 开|关（管理员）")
+            return
+        if not self._guess_on(scope):
+            yield event.plain_result("这个群没开猜梗，管理员发 `/猜梗 开` 就能玩。")
+            return
+        if scope in self._guess:
+            yield event.plain_result("这局还没结束，等公布。")
+            return
+        now = time.time()
+        try:
+            cooldown = int(self._cfg("guess_cooldown", 60) or 60)
+        except (TypeError, ValueError):
+            cooldown = 60
+        last_end = self._guess_last_end.get(scope, 0.0)
+        if last_end and now - last_end < max(0, cooldown):
+            wait = int(max(0, cooldown) - (now - last_end)) + 1
+            yield event.plain_result(f"刚开过一局，{wait} 秒后再来。")
+            return
+        rounds = self._guess_rounds.setdefault(scope, deque())
+        while rounds and now - rounds[0] > 600:
+            rounds.popleft()
+        if len(rounds) >= 2:
+            yield event.plain_result("这个群 10 分钟内最多玩 2 局，歇一会儿。")
+            return
+        data = await asyncio.to_thread(self._guess_entry, scope)
+        if not data:
+            yield event.plain_result("抽不到题，可能词库还没同步，发 /梗同步 更新一下。")
+            return
+        seconds = self._guess_seconds()
+        state = {
+            "row": data,
+            "deadline": time.monotonic() + seconds,
+            "answers": [],
+            "event": event,
+            "title": str(data.get("title") or ""),
+            "started": now,
+            "seconds": seconds,
+            "task": None,
+        }
+        self._guess[scope] = state
+        recent = self._guess_recent.setdefault(scope, deque(maxlen=20))
+        recent.append(str(data.get("title") or ""))
+        rounds.append(now)
+        state["task"] = asyncio.create_task(self._guess_finish(scope))
+        spec, text = self._guess_quiz_spec(data, seconds)
+        async for item in self._rich(event, spec, text, "quiz"):
+            yield item
+
+    @filter.command("梗昵称")
+    async def guess_nick_cmd(self, event: AstrMessageEvent, arg: str = ""):
+        """设置猜梗榜显示名：/梗昵称 小明"""
+        scope = self._scope_of(event)
+        if not scope:
+            yield event.plain_result("猜梗昵称只能在群里设置。")
+            return
+        raw = re.sub(r"^/?梗昵称\s*", "", (event.message_str or "").strip()).strip()
+        name = re.sub(r"[\x00-\x1f\x7f]", "", raw)[:12].strip()
+        if not name:
+            yield event.plain_result("用法：/梗昵称 <名字>，最多 12 个字。")
+            return
+        uid, _ = self._sender_identity(event)
+        if not uid:
+            yield event.plain_result("识别不到你的身份，换个号再试。")
+            return
+
+        def _save() -> None:
+            conn = self._community()
+            try:
+                conn.execute(
+                    "INSERT INTO guess_score(scope, uid, name, score, rounds, best, last_ts)"
+                    " VALUES(?, ?, ?, 0, 0, 0, 0)"
+                    " ON CONFLICT(scope, uid) DO UPDATE SET name = excluded.name",
+                    (scope, self._guess_hash(scope, uid), name),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+        await asyncio.to_thread(_save)
+        yield event.plain_result(f"猜梗榜昵称已设为「{name}」。")
+
+    @filter.command("梗积分")
+    async def guess_score_cmd(self, event: AstrMessageEvent, arg: str = ""):
+        """看猜梗积分；/梗积分 清除 删自己的记录。"""
+        scope = self._scope_of(event)
+        if not scope:
+            yield event.plain_result("猜梗积分按群统计，去群里发 /梗积分。")
+            return
+        raw = re.sub(r"^/?梗积分\s*", "", (event.message_str or "").strip()).strip()
+        uid, _ = self._sender_identity(event)
+        if raw in ("清除", "删除", "清空"):
+            if not uid:
+                yield event.plain_result("识别不到你的身份，换个号再试。")
+                return
+            conn = self._community()
+            try:
+                cur = conn.execute(
+                    "DELETE FROM guess_score WHERE scope = ? AND uid = ?",
+                    (scope, self._guess_hash(scope, uid)),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            yield event.plain_result(
+                "已清除你的猜梗积分。" if cur.rowcount else "你还没在这个群玩过猜梗。"
+            )
+            return
+        rows = await asyncio.to_thread(self._guess_top, scope, 10)
+        mine = next((row for row in rows if uid and row["uid"] == self._guess_hash(scope, uid)), None)
+        lines = ["猜梗榜（本群）："]
+        if mine:
+            lines.append(
+                f"你：{mine['name'] or '未命名'}  {mine['score']} 分 / {mine['rounds']} 局 / 最高 {mine['best']} 分"
+            )
+        if not rows:
+            lines.append("还没人玩过，发 /猜梗 开一局。")
+        else:
+            for index, row in enumerate(rows, 1):
+                lines.append(
+                    f"{index}. {row['name'] or ('玩家' + row['uid'][-4:])}  {row['score']} 分 / {row['rounds']} 局"
+                )
+        lines.append("改榜上名字：/梗昵称 <名字>；清自己的记录：/梗积分 清除")
+        yield event.plain_result("\n".join(lines))
+
+    if _EVENT_ALL is not None:
+
+        @filter.event_message_type(_EVENT_ALL)
+        async def guess_watch(self, event: AstrMessageEvent):
+            await self._guess_on_message(event)
+
+    else:
+
+        async def guess_watch(self, event: AstrMessageEvent):
+            await self._guess_on_message(event)
+
     # ---------------- 检索存档 ----------------
 
     @filter.command("梗档案")
@@ -7044,6 +7654,16 @@ class MemeWiki(Star):
                     rc INTEGER NOT NULL DEFAULT 0,
                     summary TEXT NOT NULL DEFAULT ''
                 );
+                CREATE TABLE IF NOT EXISTS guess_score (
+                    scope TEXT NOT NULL,
+                    uid TEXT NOT NULL,
+                    name TEXT NOT NULL DEFAULT '',
+                    score INTEGER NOT NULL DEFAULT 0,
+                    rounds INTEGER NOT NULL DEFAULT 0,
+                    best INTEGER NOT NULL DEFAULT 0,
+                    last_ts REAL NOT NULL DEFAULT 0,
+                    PRIMARY KEY (scope, uid)
+                );
                 """
             )
             conn.commit()
@@ -8058,6 +8678,9 @@ class MemeWiki(Star):
                 return
             if self._is_self(event):
                 return
+            # 猜梗局内：群里其它消息一律不统计、不接话，避免插卡和泄题。
+            if getattr(self, "_guess", {}).get(scope):
+                return
             text = str(getattr(event, "message_str", "") or "").strip()
             if not text or text.startswith("/"):
                 return
@@ -8398,6 +9021,9 @@ class MemeWiki(Star):
         try:
             scope = self._scope_of(event)
             self._metric("prefetch.total")
+            # 猜梗局内不注入、不查梗：题面只给名字，别把答案提前端上来。
+            if getattr(self, "_guess", {}).get(scope):
+                return
             raw = getattr(event, "message_str", "") or ""
             # ① 标题直通旁路：整句（或去掉 @/唤醒词后）正好是库里的标题就直接查，
             #    不再过形状判断。线上 702/6683 条标题因为太长/带标点/带空格被

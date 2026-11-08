@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import contextlib
+import hashlib
 import importlib.util
 import json
 import os
@@ -80,6 +81,10 @@ def _load_main_probes():
         "_build_term_indexes", "_local_exact", "_pick_candidates",
         "_pending_pick_put", "_pending_pick_get", "_pick_data", "_entry_reply",
         "_db_row_data", "_user_term_data",
+        "_guess_on", "_guess_seconds", "_guess_hash", "_parse_scores",
+        "_judge_by_keywords", "_guess_ranking", "_guess_hint", "_guess_quiz_spec",
+        "_guess_result_spec", "_guess_names", "_guess_top", "_guess_score_save",
+        "_guess_entry", "_pick_judge_provider",
     }
     wanted_constants = {
         "_EDGE_CHARS", "_AT_MENTION", "_WAKE_WORDS", "_ASK_PATTERN",
@@ -117,7 +122,7 @@ def _load_main_probes():
     from PIL import Image, ImageDraw, ImageFont
     ns = {"os": os, "Path": Path, "contextlib": contextlib, "time": time,
           "re": re, "sqlite3": sqlite3, "asyncio": asyncio, "json": json,
-          "datetime": datetime, "logger": mock.Mock(),
+          "hashlib": hashlib, "datetime": datetime, "logger": mock.Mock(),
           "parsedate_to_datetime": parsedate_to_datetime,
           "Image": Image, "ImageDraw": ImageDraw, "ImageFont": ImageFont,
           "_font": lambda *a, **k: ImageFont.load_default(),
