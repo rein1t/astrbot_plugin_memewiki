@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import tempfile
 import time
 import unittest
@@ -59,9 +60,13 @@ class PanelEditMarkupTests(unittest.TestCase):
             'id="todayRate"',
             'id="dashMissTop"',
             'id="arcSummarize"',
+            'id="arcJump"',
+            'id="arcJumpGo"',
+            "jumpArchivePage",
             "archive/summarize",
         ):
             self.assertIn(token, html)
+        self.assertLess(html.index('id="arcPrev"'), html.index('<tbody id="arcBody"'))
 
 
 if __name__ == "__main__":
@@ -143,3 +148,14 @@ class BatchArchiveSummaryTests(unittest.IsolatedAsyncioTestCase):
         await self.p._run_archive_summary()
         self.assertEqual(captured, [])
         self.assertEqual(self.p._archive_summary_state["failed"], 1)
+
+
+class GuessProviderSchemaTests(unittest.TestCase):
+    def test_guess_provider_is_a_provider_picker(self):
+        schema = json.loads(
+            (Path(__file__).resolve().parents[1] / "_conf_schema.json").read_text(encoding="utf-8")
+        )
+        field = schema["game"]["items"]["guess_provider_id"]
+        self.assertEqual(field["type"], "string")
+        self.assertEqual(field["_special"], "select_provider")
+        self.assertEqual(field["default"], "")

@@ -251,6 +251,7 @@
       "guess_provider_id": {
         "description": "猜梗评分用哪个模型",
         "type": "string",
+        "_special": "select_provider",
         "default": "",
         "hint": "留空用当前对话模型。评分质量直接影响游戏体验，建议配一个小而快的模型。"
       },

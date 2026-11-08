@@ -283,6 +283,15 @@
       <div class="status" id="arcStatus"></div>
     </div>
     <div class="panel">
+      <div class="pager" style="margin:0 0 10px;">
+        <button id="arcPrev" class="mini">上一页</button>
+        <span id="arcPageInfo">–</span>
+        <button id="arcNext" class="mini">下一页</button>
+        <label for="arcJump" style="font-size:12px;color:var(--muted);margin-left:8px;">跳到</label>
+        <input id="arcJump" type="number" min="1" step="1" style="width:76px;padding:4px 6px;" />
+        <span>页</span>
+        <button id="arcJumpGo" class="mini">跳转</button>
+      </div>
       <div class="tableWrap">
         <table><thead><tr><th style="width:160px">词</th><th style="width:80px">状态</th><th style="width:110px">来源</th><th style="width:110px">命中/想问</th><th style="width:150px">更新时间</th><th>内容</th><th style="width:120px"></th></tr></thead>
         <tbody id="arcBody"><tr><td colspan="7" class="empty">加载中…</td></tr></tbody></table>
@@ -930,7 +939,12 @@
       var payload = unwrap(await api("GET", path));
       var items = (payload && payload.items) || [];
       archivePages = payload.pages || 1;
-      $("arcPageInfo").textContent = "第 " + (payload.page || 1) + " / " + archivePages + " 页 · 共 " + (payload.total || 0) + " 条";
+      var currentPage = payload.page || 1;
+      archivePage = currentPage;
+      $("arcJump").value = currentPage;
+      $("arcJump").max = archivePages;
+      $("arcJumpGo").disabled = archivePages <= 1;
+      $("arcPageInfo").textContent = "第 " + currentPage + " / " + archivePages + " 页 · 共 " + (payload.total || 0) + " 条";
       $("arcBody").innerHTML = items.length ? items.map(function (it, idx) {
         var badge = it.status === "ok" ? '<span class="badge ok">ok</span>' : '<span class="badge miss">miss</span>';
         var preview = it.hint ? esc(String(it.hint).slice(0, 120)) : '<span class="hint">（空）</span>';
@@ -942,8 +956,8 @@
           '<button class="mini del arc-del" data-term="' + esc(it.term) + '">删除</button></td></tr>';
       }).join("") : '<tr><td colspan="7" class="empty">没有匹配的档案</td></tr>';
       window.__arcItems = items;
-      $("arcPrev").disabled = (payload.page || 1) <= 1;
-      $("arcNext").disabled = (payload.page || 1) >= archivePages;
+      $("arcPrev").disabled = currentPage <= 1;
+      $("arcNext").disabled = currentPage >= archivePages;
     } catch (e) {
       $("arcBody").innerHTML = '<tr><td colspan="7" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
     }
@@ -964,6 +978,19 @@
   });
   $("arcNext").addEventListener("click", function () {
     if (archivePage < archivePages) { archivePage += 1; loadArchive(); }
+  });
+  function jumpArchivePage() {
+    var raw = $("arcJump").value;
+    var n = parseInt(raw, 10);
+    if (!isFinite(n)) { $("arcJump").value = archivePage; return; }
+    n = Math.max(1, Math.min(archivePages, n));
+    if (n === archivePage) { $("arcJump").value = n; return; }
+    archivePage = n;
+    loadArchive();
+  }
+  $("arcJumpGo").addEventListener("click", jumpArchivePage);
+  $("arcJump").addEventListener("keydown", function (ev) {
+    if (ev.key === "Enter") { ev.preventDefault(); jumpArchivePage(); }
   });
 
   var arcSummaryTimer = null;
