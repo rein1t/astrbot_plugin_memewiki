@@ -1,4 +1,4 @@
-﻿"""P2：/梗 一体化检索（精确档、候选打分、序号列表、本地卡片数据）。
+"""P2：/梗 一体化检索（精确档、候选打分、序号列表、本地卡片数据）。
 
 覆盖：
 1. `_build_term_indexes` 从 extras 建别名/关键词索引，缺 extras 时清空；
@@ -281,6 +281,28 @@ class DbRowDataTests(unittest.TestCase):
                 ("康神开播了", "kskbl", "", "", "", "", "")
             )
             self.assertEqual(data["aliases"], [])
+
+
+class KeywordPickListTests(unittest.TestCase):
+    def test_many_contains_becomes_list_with_keyword_first(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            probe, _ = _make_probe(Path(tmp))
+            data = {
+                "title": "康神开播了", "tags": [], "usage": "", "origin": "",
+                "other": "", "note": "",
+            }
+            rows = probe._keyword_pick_list("开播", "", data)
+            self.assertIsNotNone(rows)
+            self.assertEqual(rows[0]["title"], "康神开播了")
+            self.assertEqual(rows[0]["reason"], "关键词")
+            self.assertGreaterEqual(len(rows), 3)
+            self.assertIs(probe._pick_data(rows[0], ""), data)
+
+    def test_few_others_stays_single_card(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            probe, _ = _make_probe(Path(tmp))
+            data = {"title": "康神开播了"}
+            self.assertIsNone(probe._keyword_pick_list("kskbl", "", data))
 
 
 class FakeEvent:

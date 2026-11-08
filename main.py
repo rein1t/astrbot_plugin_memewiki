@@ -3628,6 +3628,9 @@ class MemeWiki(Star):
         title = str(item.get("title") or "").strip()
         if not title:
             return None
+        # 关键词命中的条目可能只存在于站上，列表里带着完整 data 走，选中时直接复用。
+        if item.get("kind") == "data" and isinstance(item.get("data"), dict):
+            return item["data"]
         if item.get("kind") == "slang":
             tables: list[dict] = []
             if scope:
@@ -3664,6 +3667,40 @@ class MemeWiki(Star):
             finally:
                 conn.close()
         return self._db_row_data(row) if row else None
+
+    def _keyword_pick_list(self, term: str, scope: str, data: dict) -> list[dict] | None:
+        """关键词精确命中但还有多条标题包含时，改出候选列表。
+
+        关键词往往很宽（`直播`、`英雄联盟`），单卡会让人以为搜错了；
+        标题/别名精确仍直接出卡，只有关键词这一档放宽。
+        """
+        title = str(data.get("title") or "").strip()
+        others = [c for c in self._pick_candidates(term, scope, limit=5)
+                  if c.get("title") != title]
+        if len(others) < 2:
+            return None
+        head = {"title": title, "reason": "关键词", "kind": "data", "score": 100, "data": data}
+        return [head] + others[:4]
+
+    async def _pick_list_reply(self, event: AstrMessageEvent, term: str, scope: str,
+                               uid: str, items: list[dict], title: str = ""):
+        self._pending_pick_put(scope, uid, items)
+        spec = {
+            "title": title or f"没找到「{term}」这个词条，可能是这些",
+            "sections": [
+                {
+                    "type": "list",
+                    "rows": [
+                        {"label": item["title"], "value": item["reason"]}
+                        for item in items
+                    ],
+                }
+            ],
+            "footer": "回复 /梗 序号 看详情（120 秒内有效）",
+        }
+        text = self._spec_to_text(spec) + "\n回复 /梗 序号 看详情（120 秒内有效）"
+        async for item in self._rich(event, spec, text, "pick"):
+            yield item
 
     async def _entry_reply(self, event: AstrMessageEvent, data: dict):
         mode = str(self._cfg("reply_mode") or "image").strip().lower()
@@ -4068,7 +4105,9 @@ class MemeWiki(Star):
         if hit_kind != "title":
             others = [it.get("title") for it in items if it.get("slug") != picked.get("slug")]
             extra = [t for t in others if t][:3] or None
-        return self._entry_data(item, q, note, extra)
+        data = self._entry_data(item, q, note, extra)
+        data["hit_kind"] = hit_kind
+        return data
 
     async def _local_lookup(self, query: str, strict: bool = False, scope: str = "") -> dict | None:
         """本地词库命中则秒回；命中但库里没正文时才补一次 API。"""
@@ -4225,6 +4264,14 @@ class MemeWiki(Star):
         if exact:
             data = self._pick_data(exact, scope)
             if data:
+                if exact.get("reason") == "关键词":
+                    listed = self._keyword_pick_list(term, scope, data)
+                    if listed:
+                        async for item in self._pick_list_reply(
+                                event, term, scope, uid, listed,
+                                title=f"「{term}」可能是这些"):
+                            yield item
+                        return
                 async for item in self._entry_reply(event, data):
                     yield item
                 return
@@ -4247,6 +4294,14 @@ class MemeWiki(Star):
         # 本地没有精确命中时，再给在线严格模式一次机会（本地缺 extras 也能命中站上别名）。
         data = await self._search_online(term, strict=True, scope=scope)
         if data:
+            if data.get("hit_kind") == "keyword":
+                listed = self._keyword_pick_list(term, scope, data)
+                if listed:
+                    async for item in self._pick_list_reply(
+                            event, term, scope, uid, listed,
+                            title=f"「{term}」可能是这些"):
+                        yield item
+                    return
             async for item in self._entry_reply(event, data):
                 yield item
             return
@@ -4265,22 +4320,7 @@ class MemeWiki(Star):
                     yield item
                 return
 
-        self._pending_pick_put(scope, uid, candidates)
-        spec = {
-            "title": f"没找到「{term}」这个词条，可能是这些",
-            "sections": [
-                {
-                    "type": "list",
-                    "rows": [
-                        {"label": item["title"], "value": item["reason"]}
-                        for item in candidates
-                    ],
-                }
-            ],
-            "footer": "回复 /梗 序号 看详情（120 秒内有效）",
-        }
-        text = self._spec_to_text(spec) + "\n回复 /梗 序号 看详情（120 秒内有效）"
-        async for item in self._rich(event, spec, text, "pick"):
+        async for item in self._pick_list_reply(event, term, scope, uid, candidates):
             yield item
 
     # ---------------- 自定义黑话（独立于 wiki 字典） ----------------

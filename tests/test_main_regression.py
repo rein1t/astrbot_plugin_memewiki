@@ -79,6 +79,7 @@ def _load_main_probes():
         "_contrib_counts",
         "_build_term_indexes", "_local_exact", "_pick_candidates",
         "_pending_pick_put", "_pending_pick_get", "_pick_data", "_entry_reply",
+        "_keyword_pick_list", "_pick_list_reply",
         "_db_row_data", "_user_term_data",
         "_guess_on", "_guess_seconds", "_guess_hash", "_parse_scores",
         "_judge_by_keywords", "_guess_ranking", "_guess_hint", "_guess_quiz_spec",

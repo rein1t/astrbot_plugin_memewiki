@@ -15,6 +15,8 @@
   标题旁显示当前阈值；采纳成功记 `candidate.accepted` 指标。
 - 测试 190 → 193（submissions source 往返 + 旧表迁移、guess_top 天数过滤）；
   win_smoke 2/2；面板内联 JS `node --check` 通过；改动已在 dashboard iframe 验过。
+- 关键词命中放宽：`/梗 直播` 这类宽词若还有 ≥2 条标题包含候选，改出候选列表，
+  关键词那条排第一并标「关键词」；标题/别名精确仍直接出单卡（195 tests）。
 
 ## 未发布 — P7 删屏蔽与仪表盘（2026-11-08）
 
