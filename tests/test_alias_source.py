@@ -256,11 +256,11 @@ class EntryTextTests(unittest.TestCase):
         self.assertIn("https://www.bilibili.com/video/BV1xx", text)
         self.assertIn("UP主 UP主", text)
 
-    def test_plain_text_skips_llm_only_lines(self):
+    def test_plain_text_has_video_but_no_age(self):
         p = Probe()
         text = p._entry_text(self._data(), for_llm=False)
         self.assertNotIn("这是 2019 年的梗", text)
-        self.assertNotIn("出处视频", text)
+        self.assertIn("【出处视频】https://www.bilibili.com/video/BV1xx", text)
 
     def test_missing_source_is_silent(self):
         p = Probe()
@@ -275,6 +275,8 @@ class EntryTextTests(unittest.TestCase):
         p._cfg = lambda key, default=None: False
         text = p._entry_text(self._data(), for_llm=True)
         self.assertNotIn("2019 年的梗", text)
+        self.assertNotIn("出处视频", text)
+        text = p._entry_text(self._data(), for_llm=False)
         self.assertNotIn("出处视频", text)
 
 

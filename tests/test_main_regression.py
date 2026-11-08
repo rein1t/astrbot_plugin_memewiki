@@ -51,9 +51,9 @@ def _load_main_probes():
         "_candidate_rows", "_candidate_accept_sync", "_candidate_ignore",
         "_candidate_cleanup",
         "_style_of", "_fit_hint", "_budget_hint", "_guidance_text",
-        "_miss_hint", "_dict_hint", "_entry_text", "_clip",
+        "_miss_hint", "_dict_hint", "_entry_text", "_clip", "_source_video_line",
         "_scope_label", "_annual_data", "_annual_summary", "_archive_conn",
-        "_spec_to_text", "_render_doc", "_help_spec", "_rich",
+        "_spec_to_text", "_render_doc", "_render_doc_columns", "_help_spec", "_rich",
         "_archive_page", "_archive_search_summary", "_summarize_search",
         "_schedule_search_summary", "_find", "_local_lookup", "_search_online",
         "_pick_gate_provider", "_group_label", "_set_group_label", "_candidate_rename", "_scope_overview",
@@ -84,7 +84,7 @@ def _load_main_probes():
         "_guess_on", "_guess_seconds", "_guess_hash", "_parse_scores",
         "_judge_by_keywords", "_guess_ranking", "_guess_hint", "_guess_quiz_spec",
         "_guess_result_spec", "_guess_names", "_guess_top", "_guess_score_save",
-        "_guess_entry", "_pick_judge_provider",
+        "_guess_entry", "_pick_judge_provider", "_guess_on_message",
     }
     wanted_constants = {
         "_EDGE_CHARS", "_AT_MENTION", "_WAKE_WORDS", "_ASK_PATTERN",

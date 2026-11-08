@@ -305,6 +305,17 @@ class KeywordPickListTests(unittest.TestCase):
             self.assertIsNone(probe._keyword_pick_list("kskbl", "", data))
 
 
+class FakeImageResult:
+    def __init__(self, path, sent):
+        self.parts = [("image", path)]
+        self._sent = sent
+
+    def message(self, text):
+        self.parts.append(("text", text))
+        self._sent.append(("image_text", text))
+        return self
+
+
 class FakeEvent:
     def __init__(self):
         self.sent = []
@@ -315,7 +326,7 @@ class FakeEvent:
 
     def image_result(self, path):
         self.sent.append(("image", path))
-        return ("image", path)
+        return FakeImageResult(path, self.sent)
 
 
 class EntryReplyTests(unittest.TestCase):
@@ -331,6 +342,27 @@ class EntryReplyTests(unittest.TestCase):
             results = asyncio.run(collect())
             self.assertEqual(results[0][0], "text")
             self.assertIn("康神开播了", results[0][1])
+
+    def test_image_mode_appends_video_link_same_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            probe, _ = _make_probe(Path(tmp))
+            probe._cards_dir = Path(tmp) / "cards"
+            probe._cfg = lambda key, default=None: "image" if key == "reply_mode" else default
+            data = probe._pick_data({"kind": "entry", "title": "康神开播了"}, "")
+            data["source"] = {
+                "bvid": "BV1xx411c7mD",
+                "creator": "UP主",
+                "published": "2025-10-03T12:00:00+08:00",
+            }
+            event = FakeEvent()
+
+            async def collect():
+                return [item async for item in probe._entry_reply(event, data)]
+
+            results = asyncio.run(collect())
+            self.assertEqual(results[0].parts[0][0], "image")
+            self.assertEqual(results[0].parts[1][0], "text")
+            self.assertIn("https://www.bilibili.com/video/BV1xx411c7mD", results[0].parts[1][1])
 
 
 if __name__ == "__main__":

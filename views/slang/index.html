@@ -245,10 +245,10 @@
   <div class="view" id="view-candidates">
     <div class="panel">
       <h2>自动挖出的候选 <span class="badge" id="candCount">0</span></h2>
-      <div class="hint" id="candHint">候选只在群里统计；默认关闭，需要先在配置里开启「黑话自动候选」。</div>
+      <div class="hint" id="candHint">列出全部群的全部候选，不按次数/天数门槛过滤；可直接在表里采纳或忽略。</div>
       <div class="tableWrap">
-        <table><thead><tr><th style="width:120px">词</th><th style="width:90px">次数</th><th style="width:90px">天数</th><th>含义</th><th style="width:230px"></th></tr></thead>
-        <tbody id="candBody"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody></table>
+        <table><thead><tr><th style="width:110px">群号</th><th style="width:150px">群昵称</th><th style="width:120px">词</th><th style="width:70px">次数</th><th style="width:70px">天数</th><th>含义</th><th style="width:230px"></th></tr></thead>
+        <tbody id="candBody"><tr><td colspan="7" class="empty">加载中…</td></tr></tbody></table>
       </div>
       <div class="status" id="candStatus"></div>
     </div>
@@ -271,6 +271,19 @@
         <tbody id="rankBody"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody></table>
       </div>
       <div class="status" id="rankStatus"></div>
+    </div>
+
+    <div class="panel">
+      <div class="row" style="justify-content:space-between;">
+        <h2 style="margin:0;">猜梗榜 <span class="badge" id="guessBadge">–</span></h2>
+        <button id="guessReload">刷新</button>
+      </div>
+      <div class="hint">只显示昵称或哈希前 4 位；按累计分排序，同分先到先排。需先选一个群。</div>
+      <div class="tableWrap" style="margin-top:10px;">
+        <table><thead><tr><th style="width:60px">#</th><th>玩家</th><th style="width:80px">总分</th><th style="width:80px">局数</th><th style="width:100px">单局最高</th></tr></thead>
+        <tbody id="guessBody"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody></table>
+      </div>
+      <div class="status" id="guessStatus"></div>
     </div>
   </div>
 
@@ -428,19 +441,6 @@
       <div class="status" id="pendStatus"></div>
       <div class="hint" id="reconcileHint"></div>
     </div>
-
-    <div class="panel">
-      <div class="row" style="justify-content:space-between;">
-        <h2 style="margin:0;">猜梗榜 <span class="badge" id="guessBadge">–</span></h2>
-        <button id="guessReload">刷新</button>
-      </div>
-      <div class="hint">只显示昵称或哈希前 4 位；按累计分排序，同分先到先排。需先选一个群。</div>
-      <div class="tableWrap" style="margin-top:10px;">
-        <table><thead><tr><th style="width:60px">#</th><th>玩家</th><th style="width:80px">总分</th><th style="width:80px">局数</th><th style="width:100px">单局最高</th></tr></thead>
-        <tbody id="guessBody"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody></table>
-      </div>
-      <div class="status" id="guessStatus"></div>
-    </div>
   </div>
 
   <!-- 群名 -->
@@ -579,9 +579,7 @@
     if ($("termScopeHint")) $("termScopeHint").textContent = groupHint;
     if ($("aliasScopeHint")) $("aliasScopeHint").textContent = groupHint;
     if ($("setScopeHint")) $("setScopeHint").textContent = isGroup() ? "当前群：" + scopeLabel() : "当前是全局默认；选一个群可单独覆盖。";
-    if ($("candHint")) $("candHint").textContent = isGroup()
-      ? "候选只在群里统计；默认关闭，需要先在配置里开启「黑话自动候选」。"
-      : "候选按群统计，请先在顶部选一个群。";
+    if ($("candHint")) $("candHint").textContent = "列出全部群的全部候选，不按次数/天数门槛过滤；可直接在表里采纳或忽略。";
     if ($("rankHint")) $("rankHint").textContent = isGroup() ? "" : "梗榜按群统计，请先在顶部选一个群。";
   }
 
@@ -644,7 +642,7 @@
     else if (tab === "terms") loadTerms();
     else if (tab === "aliases") loadAliases();
     else if (tab === "candidates") loadCandidates();
-    else if (tab === "ranking") loadRanking();
+    else if (tab === "ranking") { loadRanking(); loadGuessTop(); }
     else if (tab === "archive") loadArchive();
     else if (tab === "sync") loadSync();
     else if (tab === "contribute") loadContribute();
@@ -929,38 +927,37 @@
   var candItems = [];
 
   async function loadCandidates() {
-    if (!isGroup()) {
-      $("candBody").innerHTML = '<tr><td colspan="5" class="empty">请先在顶部选一个群</td></tr>';
-      $("candCount").textContent = "0";
-      return;
-    }
     try {
-      $("candBody").innerHTML = '<tr><td colspan="5" class="empty">加载中…</td></tr>';
-      var payload = unwrap(await api("GET", withScope("candidates")));
+      $("candBody").innerHTML = '<tr><td colspan="7" class="empty">加载中…</td></tr>';
+      var payload = unwrap(await api("GET", "candidates"));
       var items = (payload && payload.items) || [];
       candItems = items;
       $("candCount").textContent = items.length;
       $("candBody").innerHTML = items.length ? items.map(function (it) {
-        return '<tr><td class="name">' + esc(it.word) + '</td><td>' + (it.count || 0) + '</td><td>' + (it.days || 0) + '</td>' +
-          '<td><input type="text" maxlength="300" class="cand-meaning" data-word="' + esc(it.word) + '" placeholder="填含义后点采纳" /></td>' +
-          '<td><button class="mini cand-edit" data-word="' + esc(it.word) + '">改词</button> ' +
-          '<button class="mini primary cand-accept" data-word="' + esc(it.word) + '">采纳</button> ' +
-          '<button class="mini del cand-ignore" data-word="' + esc(it.word) + '">忽略</button></td></tr>';
-      }).join("") : '<tr><td colspan="5" class="empty">还没有达到门槛的候选</td></tr>';
+        var s = esc(it.scope || "");
+        return '<tr data-scope="' + s + '"><td>' + esc(it.group_id || "全局") + '</td><td class="name">' + esc(it.group_name || "") + '</td>' +
+          '<td class="name">' + esc(it.word) + '</td><td>' + (it.count || 0) + '</td><td>' + (it.days || 0) + '</td>' +
+          '<td><input type="text" maxlength="300" class="cand-meaning" data-word="' + esc(it.word) + '" data-scope="' + s + '" placeholder="填含义后点采纳" /></td>' +
+          '<td><button class="mini cand-edit" data-word="' + esc(it.word) + '" data-scope="' + s + '">改词</button> ' +
+          '<button class="mini primary cand-accept" data-word="' + esc(it.word) + '" data-scope="' + s + '">采纳</button> ' +
+          '<button class="mini del cand-ignore" data-word="' + esc(it.word) + '" data-scope="' + s + '">忽略</button></td></tr>';
+      }).join("") : '<tr><td colspan="7" class="empty">还没有候选</td></tr>';
     } catch (e) {
-      $("candBody").innerHTML = '<tr><td colspan="5" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
+      $("candBody").innerHTML = '<tr><td colspan="7" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
     }
   }
 
-  function openCandidateEdit(word, tr) {
+  function openCandidateEdit(word, tr, itemScope) {
     var item = null;
-    for (var i = 0; i < candItems.length; i++) if (candItems[i].word === word) { item = candItems[i]; break; }
+    for (var i = 0; i < candItems.length; i++) {
+      if (candItems[i].word === word && (candItems[i].scope || "") === (itemScope || "")) { item = candItems[i]; break; }
+    }
     if (!item) return;
     var next = tr.nextElementSibling;
     if (next && next.classList.contains("cand-edit-row")) { next.remove(); return; }
     var row = document.createElement("tr");
     row.className = "cand-edit-row";
-    row.innerHTML = '<td colspan="5"><div style="display:flex;gap:8px;align-items:center;">' +
+    row.innerHTML = '<td colspan="7"><div style="display:flex;gap:8px;align-items:center;">' +
       '<span class="hint">改成：</span><input class="edit-input" type="text" maxlength="16" value="' + esc(word) + '">' +
       '<button class="mini primary cand-save">保存</button><button class="mini cand-cancel">取消</button>' +
       '<span class="hint">只改词，次数和天数保留。</span></div></td>';
@@ -971,7 +968,7 @@
       if (newWord.length < 2) return setStatus($("candStatus"), "词至少 2 个字", "err");
       this.disabled = true;
       try {
-        var p = unwrap(await api("POST", "candidates/save", { scope: scope, word: word, new_word: newWord }));
+        var p = unwrap(await api("POST", "candidates/save", { scope: itemScope || "", word: word, new_word: newWord }));
         if (p && p.status === "error") throw new Error(p.message || "保存失败");
         setStatus($("candStatus"), "已改成「" + newWord + "」", "ok");
         await loadCandidates();
@@ -985,18 +982,19 @@
   $("candBody").addEventListener("click", function (ev) {
     var edit = ev.target.closest("button.cand-edit");
     if (edit) {
-      openCandidateEdit(edit.getAttribute("data-word"), edit.closest("tr"));
+      openCandidateEdit(edit.getAttribute("data-word"), edit.closest("tr"), edit.getAttribute("data-scope"));
       return;
     }
     var accept = ev.target.closest("button.cand-accept");
     var ignore = ev.target.closest("button.cand-ignore");
     if (accept) {
       var word = accept.getAttribute("data-word");
-      var input = $("candBody").querySelector('input.cand-meaning[data-word="' + CSS.escape(word) + '"]');
+      var itemScope = accept.getAttribute("data-scope") || "";
+      var input = accept.closest("tr").querySelector("input.cand-meaning");
       var meaning = input ? input.value.trim() : "";
       if (!meaning) return setStatus($("candStatus"), "先填「" + word + "」的含义", "err");
       accept.disabled = true;
-      api("POST", "candidates/accept", { scope: scope, word: word, meaning: meaning })
+      api("POST", "candidates/accept", { scope: itemScope, word: word, meaning: meaning })
         .then(unwrap).then(function (p) {
           if (p && p.status === "error") throw new Error(p.message || "采纳失败");
           setStatus($("candStatus"), "已采纳「" + word + "」", "ok");
@@ -1007,8 +1005,9 @@
         });
     } else if (ignore) {
       var w = ignore.getAttribute("data-word");
+      var ignoreScope = ignore.getAttribute("data-scope") || "";
       var ok = confirmInline(ignore, function () {
-        api("POST", "candidates/ignore", { scope: scope, word: w })
+        api("POST", "candidates/ignore", { scope: ignoreScope, word: w })
           .then(unwrap).then(function (p) {
             if (p && p.status === "error") throw new Error(p.message || "忽略失败");
             setStatus($("candStatus"), "已忽略「" + w + "」", "ok");
@@ -1249,8 +1248,7 @@
       loadSubmissions(),
       loadCoverage(),
       loadMiss(),
-      loadAliasPending(),
-      loadGuessTop()
+      loadAliasPending()
     ]);
   }
 

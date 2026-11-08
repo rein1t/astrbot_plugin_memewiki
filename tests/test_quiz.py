@@ -1,9 +1,11 @@
-﻿"""P3 猜梗：判分、排名、积分与抽题。"""
+"""P3 猜梗：判分、排名、积分与抽题。"""
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -159,6 +161,30 @@ class HintAndSpecTests(unittest.TestCase):
             self.assertIn("猜梗结果", spec["title"])
             self.assertIn("排名", " ".join(str(s) for s in spec["sections"]))
             self.assertIn("4 分", text)
+            self.assertEqual(spec["sections"][0]["title"], "排名")
+            self.assertEqual(spec["sections"][-2]["title"], "标准答案")
+            self.assertIn("【梗百科】康神开播了", spec["sections"][-1]["text"])
+            self.assertLess(text.index("排名："), text.index("标准答案："))
+            self.assertNotIn("…", text)
+
+    def test_result_spec_keeps_long_answer_whole(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = make_probe(Path(tmp))
+            long_usage = "这是一段很长的用法说明，用来确认公布答案时不会被截断。" * 20
+            data = dict(
+                SAMPLE,
+                slug="k",
+                other="",
+                note="",
+                extra=[],
+                summary="",
+                usage=long_usage,
+            )
+            spec, text = probe._guess_result_spec(dict(data, scope="s"), [], [])
+            self.assertEqual(spec["sections"][-2]["title"], "标准答案")
+            self.assertEqual(spec["sections"][-1]["text"], text.split("标准答案：\n", 1)[1].rsplit("\n\n（", 1)[0])
+            self.assertIn(long_usage, text)
+            self.assertNotIn("…", text)
 
 
 class ScoreStoreTests(unittest.TestCase):
@@ -217,6 +243,70 @@ class EntryPickTests(unittest.TestCase):
             probe = make_probe(Path(tmp))
             make_memes(probe._db_path, [("甲", "a", "", "", "", "", "")])
             self.assertIsNone(probe._guess_entry("s"))
+
+
+class _FakeMessageEvent:
+    def __init__(self, text: str):
+        self.message_str = text
+        self.is_at_or_wake_command = True
+        self.stopped = False
+
+    def stop_event(self) -> None:
+        self.stopped = True
+
+    def should_call_llm(self, value: bool) -> None:
+        pass
+
+    def plain_result(self, text: str):
+        return ("plain", text)
+
+
+class GuessWatcherTests(unittest.TestCase):
+    def _probe(self):
+        probe = Probe()
+        probe._guess = {}
+        probe._scope_of = lambda event: "s"
+        probe._is_self = lambda event: False
+        probe._sender_identity = lambda event: ("u1", "发起人")
+        return probe
+
+    def _run(self, probe, event):
+        return asyncio.run(probe._guess_on_message(event))
+
+    def test_starter_message_is_not_counted(self) -> None:
+        probe = self._probe()
+        state = {
+            "answers": [],
+            "deadline": time.monotonic() + 30,
+            "starter_uid": "u1",
+            "event": None,
+        }
+        probe._guess["s"] = state
+        self._run(probe, _FakeMessageEvent("猜梗"))
+        self.assertEqual(state["answers"], [])
+
+    def test_other_member_message_is_counted(self) -> None:
+        probe = self._probe()
+        probe._sender_identity = lambda event: ("u2", "群友")
+        sent = []
+
+        async def fake_send(state, result):
+            sent.append(result)
+
+        probe._guess_send = fake_send
+        state = {
+            "answers": [],
+            "deadline": time.monotonic() + 30,
+            "starter_uid": "u1",
+            "event": None,
+        }
+        probe._guess["s"] = state
+        event = _FakeMessageEvent("真的假的")
+        self._run(probe, event)
+        self.assertEqual([item["uid"] for item in state["answers"]], ["u2"])
+        self.assertEqual(state["answers"][0]["text"], "真的假的")
+        self.assertTrue(event.stopped)
+        self.assertEqual(sent, [("plain", "记下了")])
 
 
 if __name__ == "__main__":

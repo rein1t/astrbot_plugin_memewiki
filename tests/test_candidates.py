@@ -100,6 +100,19 @@ class CandidateBufferTests(unittest.TestCase):
         rows = self.p._candidate_rows("g1", status="accepted", min_count=1, min_days=1)
         self.assertEqual([r["word"] for r in rows], ["阿伟"])
 
+    def test_all_scopes_rows_keep_own_scope_and_ignore_thresholds(self):
+        now = time.time()
+        self.p._cand_buffer[("g1", "阿伟")] = {
+            "count": 1, "days": 1, "last_day": Probe._day_str(), "first_ts": now, "last_ts": now
+        }
+        self.p._cand_buffer[("g2", "阿强")] = {
+            "count": 2, "days": 1, "last_day": Probe._day_str(), "first_ts": now, "last_ts": now
+        }
+        self.p._flush_stats_blocking()
+        rows = self.p._candidate_rows("", "new", 0, 0, 0)
+        got = {(r["scope"], r["word"]) for r in rows}
+        self.assertEqual(got, {("g1", "阿伟"), ("g2", "阿强")})
+
     def test_ignore_hides_candidate_and_cleanup_removes_stale(self):
         now = time.time()
         self.p._cand_buffer[("g1", "阿伟")] = {

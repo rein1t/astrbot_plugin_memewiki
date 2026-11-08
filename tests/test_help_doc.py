@@ -144,7 +144,18 @@ class HelpCoverageTests(unittest.TestCase):
         }
         self.assertIn("管理员", badges)
         self.assertIn("所有人", badges)
-        self.assertEqual(spec["max_rows"], 40)
+        self.assertEqual(spec.get("columns"), 2)
+        self.assertNotIn("max_rows", spec)
+
+    def test_render_doc_columns_is_wide_and_short(self):
+        p = Probe()
+        with tempfile.TemporaryDirectory(prefix="memewiki-doc-") as tmp:
+            p._cards_dir = Path(tmp)
+            path = p._render_doc("help", p._help_spec())
+            self.assertTrue(path.exists())
+            with Image.open(path) as img:
+                self.assertEqual(img.width, 1240)
+                self.assertLess(img.height, 2000)
 
 
 if __name__ == "__main__":
