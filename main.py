@@ -334,6 +334,75 @@ def _draw_text(draw, xy, text: str, font, fill, bold: bool = False) -> None:
 _MD_BOLD_RE = re.compile(r"\*\*([^*]+)\*\*")
 
 
+# ── 出图视觉：briefing-board 白板 / 纸条 / 蓝铅笔 ──────────────────
+_PAPER_BG = (245, 242, 231)
+_PAPER_GRID = (238, 233, 220)
+_PAPER_EDGE = (217, 211, 197)
+_INK = (43, 43, 43)
+_INK_TITLE = (35, 35, 35)
+_INK_SOFT = (95, 90, 80)
+_INK_FAINT = (139, 133, 119)
+_ACCENT = (47, 93, 140)
+_LINE = (207, 200, 182)
+_NOTE = (165, 55, 43)
+
+_FONT_CANDIDATES_SERIF = [
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+    "C:/Windows/Fonts/simsun.ttc",
+]
+_FONT_CANDIDATES_SERIF_BOLD = [
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc",
+    "C:/Windows/Fonts/simsun.ttc",
+]
+
+
+def _font_serif(size: int, bold: bool = False):
+    """标题/小标题用的衬线面（服务器上是 Noto Serif CJK）；找不到就退回正文字体。"""
+    candidates = _FONT_CANDIDATES_SERIF_BOLD if bold else _FONT_CANDIDATES_SERIF
+    for path in candidates:
+        try:
+            return ImageFont.truetype(path, size)
+        except Exception:
+            continue
+    return _font(size, bold)
+
+
+def _paper_image(w: int, h: int) -> Image.Image:
+    """暖纸底 + 细网格 + 双层纸边，卡片/说明图共用。"""
+    img = Image.new("RGB", (w, h), _PAPER_BG)
+    draw = ImageDraw.Draw(img)
+    for x in range(0, w, 28):
+        draw.line([(x, 0), (x, h)], fill=_PAPER_GRID)
+    for y in range(0, h, 28):
+        draw.line([(0, y), (w, y)], fill=_PAPER_GRID)
+    draw.rectangle([0, 0, w - 1, h - 1], outline=_PAPER_EDGE, width=3)
+    draw.rectangle([7, 7, w - 8, h - 8], outline=(233, 227, 211), width=1)
+    return img
+
+
+def _paper_decor(draw, w: int) -> None:
+    """顶部胶带 + 两枚蓝磁钉。"""
+    draw.rectangle([w // 2 - 48, 0, w // 2 + 48, 9], fill=(228, 216, 166))
+    for x in (24, w - 24):
+        draw.ellipse([x - 7, 8, x + 7, 22], fill=(32, 74, 112))
+        draw.ellipse([x - 3, 11, x + 1, 15], fill=(126, 167, 205))
+
+
+def _dashed_line(draw, x0: int, y0: int, x1: int, y1: int,
+                 fill=_LINE, width: int = 2, dash: int = 9, gap: int = 7) -> None:
+    if y0 == y1:
+        x = x0
+        while x < x1:
+            draw.line([(x, y0), (min(x + dash, x1), y0)], fill=fill, width=width)
+            x += dash + gap
+        return
+    y = y0
+    while y < y1:
+        draw.line([(x0, y), (x0, min(y + dash, y1))], fill=fill, width=width)
+        y += dash + gap
+
+
+
 def _md_inline_runs(text: str) -> list[tuple[str, bool]]:
     """把一行 Markdown 拆成 (片段, 是否粗体)：去掉行首 # 与 `code` 标记。"""
     s = re.sub(r"^\s*#{1,6}\s*", "", str(text or "")).strip().replace("`", "")
@@ -5923,8 +5992,8 @@ class MemeWiki(Star):
 
     def _render_card(self, data: dict) -> Path:
         W, PAD = 900, 44
-        font_title = _font(42, bold=True)
-        font_sec = _font(26, bold=True)
+        font_title = _font_serif(42, bold=True)
+        font_sec = _font_serif(26, bold=True)
         font_body = _font(24)
         font_meta = _font(20)
         font_small = _font(18)
@@ -5964,16 +6033,16 @@ class MemeWiki(Star):
                 if not lines:
                     continue
                 if kind == "h":
-                    out.append(("sub", lines, font_body, (17, 24, 39), 16))
+                    out.append(("sub", lines, font_body, _INK_TITLE, 16))
                 else:
                     out.append(("body", lines, font_body, color, 8))
             return out
 
         blocks: list[tuple] = []   # (kind, lines, font, color, gap)
-        blocks.append(("title", wrap(data["title"], font_title, inner), font_title, (17, 24, 39), 0))
+        blocks.append(("title", wrap(data["title"], font_title, inner), font_title, _INK_TITLE, 0))
         if data["tags"]:
             blocks.append(("meta", wrap("、".join(data["tags"][:8]), font_meta, inner),
-                           font_meta, (107, 114, 128), 12))
+                           font_meta, _INK_SOFT, 12))
         also: list[str] = []
         for name in list(data.get("aliases") or []) + list(data.get("keywords") or []):
             text = str(name).strip()
@@ -5981,23 +6050,23 @@ class MemeWiki(Star):
                 also.append(text)
         if also:
             blocks.append(("meta", wrap("也叫 " + "、".join(also[:3]), font_small, inner),
-                           font_small, (107, 114, 128), 8))
+                           font_small, _INK_SOFT, 8))
         if data["origin"]:
-            blocks.append(("sec", ["来源"], font_sec, (37, 99, 235), 26))
-            blocks.extend(md_body(self._clip(data["origin"], 520), (55, 65, 81)))
+            blocks.append(("sec", ["来源"], font_sec, _ACCENT, 26))
+            blocks.extend(md_body(self._clip(data["origin"], 520), _INK_SOFT))
         if data["usage"]:
             sec_title = "含义" if data.get("custom") else "用法"
-            blocks.append(("sec", [sec_title], font_sec, (37, 99, 235), 22))
-            blocks.extend(md_body(self._clip(data["usage"], 700), (31, 41, 55)))
+            blocks.append(("sec", [sec_title], font_sec, _ACCENT, 22))
+            blocks.extend(md_body(self._clip(data["usage"], 700), _INK))
         if data.get("other"):
-            blocks.append(("sec", ["补充"], font_sec, (37, 99, 235), 22))
-            blocks.extend(md_body(self._clip(data["other"], 800), (55, 65, 81)))
+            blocks.append(("sec", ["补充"], font_sec, _ACCENT, 22))
+            blocks.extend(md_body(self._clip(data["other"], 800), _INK_SOFT))
         if data["note"]:
             blocks.append(("meta", wrap(data["note"], font_meta, inner),
-                           font_meta, (146, 64, 14), 14))
+                           font_meta, _NOTE, 14))
         if data["extra"]:
             blocks.append(("meta", wrap("相关：" + "、".join(data["extra"]), font_meta, inner),
-                           font_meta, (107, 114, 128), 14))
+                           font_meta, _INK_SOFT, 14))
         if self._cfg("show_source", True):
             source = data.get("source") if isinstance(data.get("source"), dict) else {}
             bvid = str(source.get("bvid") or "").strip()
@@ -6008,10 +6077,10 @@ class MemeWiki(Star):
                 if source.get("published"):
                     meta += f" · {str(source['published'])[:7]}"
                 blocks.append(("meta", wrap(meta, font_small, inner),
-                               font_small, (156, 163, 175), 14))
+                               font_small, _INK_FAINT, 14))
             elif source.get("updated_at"):
                 blocks.append(("meta", [f"收录 {str(source['updated_at'])[:7]}"],
-                               font_small, (156, 163, 175), 14))
+                               font_small, _INK_FAINT, 14))
 
         footer = data.get("custom") or f"cnmeme.wiki/词条/{data.get('slug', '')}"
         heights = []
@@ -6025,9 +6094,9 @@ class MemeWiki(Star):
             total += h
         total += 22 + line_h(font_small) + PAD
 
-        img = Image.new("RGB", (W, total), (255, 255, 255))
+        img = _paper_image(W, total)
         draw = ImageDraw.Draw(img)
-        draw.rectangle([0, 0, W, 8], fill=(37, 99, 235))
+        _paper_decor(draw, W)
 
         y = PAD
         for (kind, lines, font, color, gap), h in zip(blocks, heights):
@@ -6044,11 +6113,11 @@ class MemeWiki(Star):
                         x += font.getlength(seg)
                 y += lh
             if kind == "title":
-                draw.line([(PAD, y + 10), (W - PAD, y + 10)], fill=(229, 231, 235), width=2)
+                _dashed_line(draw, PAD, y + 10, W - PAD, y + 10)
                 y += 12
 
-        draw.line([(PAD, total - PAD - 26), (W - PAD, total - PAD - 26)], fill=(229, 231, 235), width=2)
-        _draw_text(draw, (PAD, total - PAD - 20), footer, font=font_small, fill=(156, 163, 175))
+        _dashed_line(draw, PAD, total - PAD - 26, W - PAD, total - PAD - 26)
+        _draw_text(draw, (PAD, total - PAD - 20), footer, font=font_small, fill=_INK_FAINT)
 
         # 1.7.3 把卡片写进系统临时目录（Linux 是 /tmp，Windows 是用户 Temp）：
         # 一来 Temp 可能被系统清掉导致发图失败，二来容器里 /tmp 常常不可写。
@@ -7587,8 +7656,8 @@ class MemeWiki(Star):
 
         data = self._annual_data(scope, year)
         W, PAD = 900, 44
-        font_title = _font(42, bold=True)
-        font_sec = _font(26, bold=True)
+        font_title = _font_serif(42, bold=True)
+        font_sec = _font_serif(26, bold=True)
         font_body = _font(22)
         font_meta = _font(20)
         font_small = _font(18)
@@ -7647,39 +7716,39 @@ class MemeWiki(Star):
 
         total = PAD + sum(item_h(it) for it in items) + 34 + PAD
         total = max(1100, total)
-        img = Image.new("RGB", (W, total), (255, 255, 255))
+        img = _paper_image(W, total)
         draw = ImageDraw.Draw(img)
-        draw.rectangle([0, 0, W, 8], fill=(37, 99, 235))
+        _paper_decor(draw, W)
 
         y = PAD
         for item in items:
             kind = item[0]
             if kind == "title":
-                _draw_text(draw, (PAD, y), item[1], font_title, (17, 24, 39), bold=True)
+                _draw_text(draw, (PAD, y), item[1], font_title, _INK_TITLE, bold=True)
                 y += line_h(font_title)
-                draw.line([(PAD, y + 8), (W - PAD, y + 8)], fill=(229, 231, 235), width=2)
+                _dashed_line(draw, PAD, y + 8, W - PAD, y + 8)
                 y += 26
             elif kind == "sub":
-                _draw_text(draw, (PAD, y), item[1], font_meta, (107, 114, 128))
+                _draw_text(draw, (PAD, y), item[1], font_meta, _INK_SOFT)
                 y += line_h(font_meta) + 8
             elif kind == "hr":
                 y += 18
             elif kind == "section":
-                _draw_text(draw, (PAD, y), item[1], font_sec, (37, 99, 235), bold=True)
+                _draw_text(draw, (PAD, y), item[1], font_sec, _ACCENT, bold=True)
                 y += line_h(font_sec) + 18
             elif kind == "text":
-                _draw_text(draw, (PAD, y), self._clip(item[1], 64), font_body, (31, 41, 55))
+                _draw_text(draw, (PAD, y), self._clip(item[1], 64), font_body, _INK)
                 y += line_h(font_body) + 8
             elif kind == "rank":
                 idx, term, hits, ratio = item[1]
                 label = f"{idx}. {self._clip(term, 24)}"
-                _draw_text(draw, (PAD, y), label, font_body, (31, 41, 55))
+                _draw_text(draw, (PAD, y), label, font_body, _INK)
                 value = f"{hits} 次"
                 tw = draw.textlength(value, font=font_meta)
-                _draw_text(draw, (W - PAD - tw, y + 2), value, font_meta, (107, 114, 128))
+                _draw_text(draw, (W - PAD - tw, y + 2), value, font_meta, _INK_SOFT)
                 bar_w = max(8, int(620 * max(0.0, min(1.0, ratio))))
                 draw.rectangle(
-                    [PAD, y + 32, PAD + bar_w, y + 36], fill=(37, 99, 235)
+                    [PAD, y + 32, PAD + bar_w, y + 36], fill=_ACCENT
                 )
                 y += 54
             elif kind == "trend":
@@ -7690,17 +7759,17 @@ class MemeWiki(Star):
                     x = PAD + i * 66
                     h = int(70 * val / peak) if val else 0
                     draw.rectangle(
-                        [x, base - h, x + 44, base], fill=(37, 99, 235) if val else (229, 231, 235)
+                        [x, base - h, x + 44, base], fill=_ACCENT if val else _LINE
                     )
                     _draw_text(draw, (x + 14, base + 6), f"{i + 1}月", font_small, (107, 114, 128))
                 y += 120
             elif kind == "note":
-                _draw_text(draw, (PAD, y), item[1], font_small, (156, 163, 175))
+                _draw_text(draw, (PAD, y), item[1], font_small, _INK_FAINT)
                 y += line_h(font_small) + 12
 
-        draw.line([(PAD, total - PAD - 26), (W - PAD, total - PAD - 26)], fill=(229, 231, 235), width=2)
+        _dashed_line(draw, PAD, total - PAD - 26, W - PAD, total - PAD - 26)
         footer = "梗百科 v2.0.0 · 年度报告"
-        _draw_text(draw, (PAD, total - PAD - 20), footer, font_small, (156, 163, 175))
+        _draw_text(draw, (PAD, total - PAD - 20), footer, font_small, _INK_FAINT)
 
         self._cards_dir.mkdir(parents=True, exist_ok=True)
         tag = hashlib.sha1((scope or "global").encode("utf-8")).hexdigest()[:8]
@@ -8210,17 +8279,17 @@ class MemeWiki(Star):
         if int(spec.get("columns") or 1) >= 2:
             return self._render_doc_columns(kind, spec)
         W, PAD = 900, 44
-        font_title = _font(42, bold=True)
+        font_title = _font_serif(42, bold=True)
         font_sub = _font(20)
-        font_sec = _font(26, bold=True)
+        font_sec = _font_serif(26, bold=True)
         font_label = _font(22)
         font_body = _font(21)
         font_meta = _font(19)
         font_small = _font(17)
-        accent = (37, 99, 235)
-        dark = (31, 41, 55)
-        gray = (107, 114, 128)
-        line_color = (229, 231, 235)
+        accent = _ACCENT
+        dark = _INK
+        gray = _INK_SOFT
+        line_color = _LINE
         inner = W - PAD * 2
 
         def line_h(font) -> int:
@@ -8318,17 +8387,17 @@ class MemeWiki(Star):
 
         footer = str(spec.get("footer") or "梗百科 v2.0.0")
         total_h = PAD + sum(measure(op) for op in ops) + 34 + PAD
-        img = Image.new("RGB", (W, total_h), (255, 255, 255))
+        img = _paper_image(W, total_h)
         draw = ImageDraw.Draw(img)
-        draw.rectangle([0, 0, W, 8], fill=accent)
+        _paper_decor(draw, W)
 
         y = PAD
         for op in ops:
             k = op[0]
             if k == "title":
-                _draw_text(draw, (PAD, y), clip_px(op[1], font_title, inner), font_title, (17, 24, 39), bold=True)
+                _draw_text(draw, (PAD, y), clip_px(op[1], font_title, inner), font_title, _INK_TITLE, bold=True)
                 y += line_h(font_title)
-                draw.line([(PAD, y + 8), (W - PAD, y + 8)], fill=line_color, width=2)
+                _dashed_line(draw, PAD, y + 8, W - PAD, y + 8)
                 y += 26
             elif k == "sub":
                 _draw_text(draw, (PAD, y), clip_px(op[1], font_sub, inner), font_sub, gray)
@@ -8379,7 +8448,7 @@ class MemeWiki(Star):
                 y += line_h(font_body) + 8
             elif k == "note":
                 for line in wrap(op[1], font_small, inner):
-                    _draw_text(draw, (PAD, y), line, font_small, (156, 163, 175))
+                    _draw_text(draw, (PAD, y), line, font_small, _INK_FAINT)
                     y += line_h(font_small)
                 y += 10
             else:
@@ -8388,8 +8457,8 @@ class MemeWiki(Star):
                     y += line_h(font_body)
                 y += 8
 
-        draw.line([(PAD, total_h - PAD - 26), (W - PAD, total_h - PAD - 26)], fill=line_color, width=2)
-        _draw_text(draw, (PAD, total_h - PAD - 20), footer, font_small, (156, 163, 175))
+        _dashed_line(draw, PAD, total_h - PAD - 26, W - PAD, total_h - PAD - 26)
+        _draw_text(draw, (PAD, total_h - PAD - 20), footer, font_small, _INK_FAINT)
 
         self._cards_dir.mkdir(parents=True, exist_ok=True)
         safe_kind = re.sub(r"[^A-Za-z0-9_-]+", "_", kind or "doc")[:24]
@@ -8408,18 +8477,18 @@ class MemeWiki(Star):
         """两列说明卡片：按 section 分组，顺序切成左右两栏，两栏尽量等高。"""
         W, PAD, GAP = 1240, 48, 44
         col_w = (W - PAD * 2 - GAP) // 2
-        font_title = _font(40, bold=True)
+        font_title = _font_serif(40, bold=True)
         font_sub = _font(19)
-        font_sec = _font(23, bold=True)
+        font_sec = _font_serif(23, bold=True)
         font_label = _font(19)
         font_meta = _font(16)
         font_badge = _font(14)
         font_small = _font(15)
-        accent = (37, 99, 235)
-        dark = (31, 41, 55)
-        gray = (107, 114, 128)
-        faint = (156, 163, 175)
-        line_color = (229, 231, 235)
+        accent = _ACCENT
+        dark = _INK
+        gray = _INK_SOFT
+        faint = _INK_FAINT
+        line_color = _LINE
 
         def line_h(font) -> int:
             return int(getattr(font, "size", 16) * 1.45)
@@ -8517,18 +8586,18 @@ class MemeWiki(Star):
             head_h += line_h(font_sub) + 8
         head_h += 18
         total_h = head_h + body_h + 18 + 26 + PAD
-        img = Image.new("RGB", (W, total_h), (255, 255, 255))
+        img = _paper_image(W, total_h)
         draw = ImageDraw.Draw(img)
-        draw.rectangle([0, 0, W, 8], fill=accent)
+        _paper_decor(draw, W)
 
         y = PAD
         if title:
-            _draw_text(draw, (PAD, y), fit(title, font_title, W - PAD * 2), font_title, (17, 24, 39), bold=True)
+            _draw_text(draw, (PAD, y), fit(title, font_title, W - PAD * 2), font_title, _INK_TITLE, bold=True)
             y += line_h(font_title) + 12
         if subtitle:
             _draw_text(draw, (PAD, y), fit(subtitle, font_sub, W - PAD * 2), font_sub, gray)
             y += line_h(font_sub) + 8
-        draw.line([(PAD, y + 4), (W - PAD, y + 4)], fill=line_color, width=2)
+        _dashed_line(draw, PAD, y + 4, W - PAD, y + 4)
         y += 18
 
         for index, column in enumerate(columns):
@@ -8567,7 +8636,7 @@ class MemeWiki(Star):
                         cy += 7
                 cy += 12
 
-        draw.line([(PAD, total_h - PAD - 26), (W - PAD, total_h - PAD - 26)], fill=line_color, width=2)
+        _dashed_line(draw, PAD, total_h - PAD - 26, W - PAD, total_h - PAD - 26)
         _draw_text(draw, (PAD, total_h - PAD - 20), footer, font_small, faint)
 
         self._cards_dir.mkdir(parents=True, exist_ok=True)

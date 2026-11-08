@@ -37,6 +37,13 @@ class MdParseTests(unittest.TestCase):
             self.assertLessEqual(font.getlength(joined), 60 + 1)
 
 
+class PaperStyleTests(unittest.TestCase):
+    def test_paper_canvas_has_border_and_grid(self):
+        img = Probe._paper_image(300, 200)
+        self.assertEqual(img.size, (300, 200))
+        self.assertNotEqual(img.getpixel((0, 0)), img.getpixel((150, 100)))
+
+
 class PlainTextBoldTests(unittest.TestCase):
     def test_plain_text_drops_bold_markers(self):
         p = Probe()
