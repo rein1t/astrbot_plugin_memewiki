@@ -72,6 +72,8 @@ class PanelEditMarkupTests(unittest.TestCase):
         ):
             self.assertIn(token, html)
         self.assertLess(html.index('id="arcPrev"'), html.index('<tbody id="arcBody"'))
+        self.assertEqual(html.count('id="arcPrev"'), 1)
+        self.assertEqual(html.count('id="arcNext"'), 1)
         self.assertNotIn('data-tab="settings"', html)
         self.assertNotIn('id="view-settings"', html)
 
