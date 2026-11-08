@@ -252,6 +252,15 @@
   .form-row .field input { width: 280px; }
   .form-row .field.wide input { width: 440px; }
   .form-row .field.btn { display: flex; align-items: flex-end; }
+  /* 仪表盘下方四块：两列网格，左右严格对齐 */
+  #view-dashboard .dash-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.9fr) minmax(0, 1fr);
+    gap: 14px;
+    margin-top: 14px;
+    align-items: stretch;
+  }
+  #view-dashboard .dash-grid > .panel { margin: 0; min-width: 0; }
   @media (max-width: 760px) {
     #view-archive .arc-search { flex-wrap: wrap; }
     #view-archive .arc-search .field { flex: 1 1 220px; }
@@ -299,24 +308,22 @@
       <div class="card"><div class="k">今日注入字数</div><div class="v" id="todayChars">–</div><div class="h">按注入块累计</div></div>
       <div class="card"><div class="k">今日同步</div><div class="v" id="todaySync">–</div><div class="h" id="todaySyncHint">词条</div></div>
     </div>
-    <div class="row" style="gap:14px;margin-top:14px;">
-      <div class="panel" style="flex:2 1 520px;margin-top:0;">
+    <div class="dash-grid">
+      <div class="panel">
         <h2>近 14 天预查趋势</h2>
         <div class="trend" id="trend"></div>
         <div class="hint">蓝柱 = 预查次数（含本地命中与联网），悬停看每天明细。</div>
       </div>
-      <div class="panel" style="flex:1 1 280px;margin-top:0;">
+      <div class="panel">
         <h2>同步状态</h2>
         <div id="dashSync" class="hint">读取中…</div>
         <div class="hint">词库更新会自动热加载，不需要重启。</div>
       </div>
-    </div>
-    <div class="row" style="gap:14px;">
-      <div class="panel" style="flex:1 1 460px;">
+      <div class="panel">
         <h2>本群梗榜 <span class="badge" id="dashRankPeriod">近 7 天</span></h2>
         <div id="dashRank"></div>
       </div>
-      <div class="panel" style="flex:1 1 300px;">
+      <div class="panel">
         <h2>最常查不到 Top 5</h2>
         <div id="dashMissTop" class="hint">加载中…</div>
       </div>
