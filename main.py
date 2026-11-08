@@ -4067,7 +4067,7 @@ class MemeWiki(Star):
             slug = str(item.get("slug") or "") if isinstance(item, dict) else ""
             if slug:
                 with contextlib.suppress(Exception):
-                    await asyncio.to_thread(self._detail_cached, slug)
+                    await self._detail_cached(slug)
             yield event.plain_result(
                 f"站上已经收录了「{title}」，不用重复投稿。发 /梗 {title} 试试。"
             )
