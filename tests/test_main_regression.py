@@ -19,6 +19,7 @@ import tempfile
 import time
 import unittest
 from datetime import datetime
+from email.utils import parsedate_to_datetime
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -65,6 +66,15 @@ def _load_main_probes():
         "_alias_entry", "_aliases_bucket", "_effective_aliases",
         "_load_aliases", "_save_aliases", "_reconcile_aliases",
         "_reconcile_aliases_locked", "_render_card",
+        "_parse_expires", "_read_credentials", "_write_credentials",
+        "_mark_token_invalid", "_credential_state", "_contribute_on",
+        "_contribute_admin", "_require_contrib", "_wiki_request",
+        "_public_lookup", "_submissions_conn", "_submission_find_idem",
+        "_submission_by_prefix", "_submission_add", "_submission_update",
+        "_submission_recent", "_quota_add", "_quota_count",
+        "_contrib_quota_block", "_parse_upload", "_validate_contribution",
+        "_merge_list", "_split_keywords", "_status_label", "_short_id",
+        "_alias_pending", "_slug_of",
     }
     wanted_constants = {
         "_EDGE_CHARS", "_AT_MENTION", "_WAKE_WORDS", "_ASK_PATTERN",
@@ -75,7 +85,9 @@ def _load_main_probes():
         "_CJK_RUN", "_ASCII_RUN", "_CANDIDATE_STOP", "_CANDIDATE_REPEAT",
         "_CANDIDATE_PUNCT",
         "_STYLE_LABELS", "_HELP_SECTIONS", "_LEGACY_CONFIG", "_LEGACY_MISSING",
-        "_SOCIAL_PHRASES", "_ARCHIVE_JUNK",
+        "_SOCIAL_PHRASES", "_ARCHIVE_JUNK", "_SUBMIT_LABELS",
+        "WIKI_ORIGIN", "INTEGRATION_ENTRY_PATH", "INTEGRATION_REQUEST_PATH",
+        "PUBLIC_MEMES_PATH",
     }
     helpers = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted_methods]
     module_classes = [
@@ -101,6 +113,7 @@ def _load_main_probes():
     ns = {"os": os, "Path": Path, "contextlib": contextlib, "time": time,
           "re": re, "sqlite3": sqlite3, "asyncio": asyncio, "json": json,
           "datetime": datetime, "logger": mock.Mock(),
+          "parsedate_to_datetime": parsedate_to_datetime,
           "Image": Image, "ImageDraw": ImageDraw, "ImageFont": ImageFont,
           "_font": lambda *a, **k: ImageFont.load_default(),
           "_draw_text": lambda draw, xy, text, font=None, fill=None, bold=False: draw.text(xy, text, font=font, fill=fill)}

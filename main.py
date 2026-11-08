@@ -36,6 +36,10 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, register
 
 API_BASE = "https://cnmeme.wiki/api/v1/public/memes"
+WIKI_ORIGIN = "https://cnmeme.wiki"
+INTEGRATION_ENTRY_PATH = "/api/v1/integrations/entry-requests"
+INTEGRATION_REQUEST_PATH = "/api/v1/integrations/requests/"
+PUBLIC_MEMES_PATH = "/api/v1/public/memes"
 PLUGIN_DIR = Path(__file__).parent
 BUNDLED_DB_PATH = PLUGIN_DIR / "data" / "memes.db"   # 随插件分发的只读快照
 DEFAULT_DATA_DIR = PLUGIN_DIR / "data"               # 兜底（拿不到 plugin_data 时）
@@ -73,6 +77,13 @@ _HELP_SECTIONS = (
         ("/梗别名 列表", "看本群 + 全局", False),
         ("/梗别名 删除 <叫法>", "管理员或添加者删", True),
         ("/梗别名 全局 <叫法> <词条>", "写全局别名（管理员）", True),
+    )),
+    ("投稿", (
+        ("/梗上传 <标题>=<正文>", "投稿新词条（人工审核）", True),
+        ("/梗关键词 <词条>=<词1,词2>", "补充关键词，一次最多 5 个", True),
+        ("/梗别名 上传 [叫法…]", "把全局别名提交到站上", True),
+        ("/梗投稿", "最近 10 条投稿", False),
+        ("/梗投稿 状态 <编号>", "查单条审核进度", False),
     )),
     ("榜单", (
         ("/梗榜", "近 7 天", False),
@@ -459,6 +470,11 @@ class MemeWiki(Star):
         self._archive_path = self._data_dir / "search_archive.db"
         # 2.0 群维度统计（屏蔽/榜单/候选/指标/同步日志）：只增不改，删了只丢这些数据。
         self._community_path = self._data_dir / "community.db"
+        # 4.x 投稿回流：凭证与本地投稿记录。凭证 600 权限，token 不进日志/DOM/模型。
+        self._credentials_path = self._data_dir / "credentials.json"
+        self._submissions_path = self._data_dir / "submissions.db"
+        # /梗别名 上传 的两段确认（120 秒内有效），key = scope|uid。
+        self._contrib_confirm: dict[str, tuple[float, dict]] = {}
         self._blocked_cache: dict[str, dict[str, float]] = {}
         self._pending_confirm: dict[str, tuple[float, str]] = {}
         self._report_cache: dict[tuple[str, int], tuple[float, Path]] = {}
@@ -1188,7 +1204,7 @@ class MemeWiki(Star):
         scope = _valid_scope(str(data.get("scope") or ""))
         key = str(data.get("key") or "").strip()
         value = data.get("value")
-        if key not in ("reply_style", "ranking", "candidate", "manage_admin_only"):
+        if key not in ("reply_style", "ranking", "candidate", "manage_admin_only", "contribute"):
             return jsonify({"status": "error", "message": "不支持的设置项"}), 400
         if key == "reply_style":
             raw = str(value or "").strip().lower()
@@ -3663,6 +3679,11 @@ class MemeWiki(Star):
             )
             return
 
+        if raw.startswith("上传"):
+            async for item in self._alias_upload_flow(event, scope, raw[2:].strip()):
+                yield item
+            return
+
         if raw in ("列表", "list", "清单"):
             group = (self._aliases_groups.get(scope) or {}) if scope else {}
             if not group and not self._aliases:
@@ -3814,6 +3835,477 @@ class MemeWiki(Star):
             f"以后有人只说「{alias}」，就按「{target}」这条词条理解。共 {len(bucket)} 条{where}别名。"
             + self._actor_suffix(event, scope)
         )
+
+    # ---------------- 投稿回流（P4）：/梗上传 /梗关键词 /梗投稿 ----------------
+
+    async def _alias_upload_flow(self, event: AstrMessageEvent, scope: str, rest: str):
+        """把本地全局别名提交成站上 edit 请求：先清单，再「确认」。"""
+        alias_arg = (rest or "").strip()
+        confirmed = False
+        if alias_arg.startswith("确认"):
+            confirmed = True
+            alias_arg = alias_arg[2:].strip()
+        targets = [
+            part.strip()
+            for part in re.split(r"[,，、\s]+", alias_arg)
+            if part.strip()
+        ]
+        pending = self._alias_pending(targets)
+        if not pending:
+            if targets:
+                yield event.plain_result(
+                    "这几条没有待上传的本地别名（可能已提交、目标已下架，或不是全局别名）。"
+                )
+            else:
+                yield event.plain_result(
+                    "没有待上传的全局别名。先用 /梗别名 全局 <叫法> <标题> 加几条。"
+                )
+            return
+        blocked = self._require_contrib(scope)
+        if blocked:
+            yield event.plain_result(blocked)
+            return
+        if not self._contribute_admin(event, scope):
+            yield event.plain_result(self._refuse_manage())
+            return
+        uid, _nick = self._sender_identity(event)
+        key = f"{scope or 'global'}|{uid}"
+        if confirmed:
+            cached = self._contrib_confirm.pop(key, None)
+            if not cached or cached[0] < time.monotonic():
+                yield event.plain_result("确认过期了，请重新发 /梗别名 上传 看一眼清单。")
+                return
+            if not targets:
+                targets = [str(item) for item in (cached[1].get("targets") or [])]
+                pending = self._alias_pending(targets)
+                if not pending:
+                    yield event.plain_result("这批别名状态变了，没有可上传的了。")
+                    return
+        used = self._quota_count(24)
+        if used >= 100:
+            yield event.plain_result("今天的投稿配额用完了（100 条/天），明天再试。")
+            return
+        remaining = 100 - used
+        daily = int(self._cfg("alias_upload_daily", 5) or 0)
+        if daily > 0 and len(pending) > daily:
+            yield event.plain_result(
+                f"一次最多上传 {daily} 条词条（现在 {len(pending)} 条），分批发吧。"
+            )
+            return
+        if len(pending) > remaining:
+            yield event.plain_result(
+                f"今天只剩 {remaining} 条配额，这批有 {len(pending)} 条，整批不发；明天再试。"
+            )
+            return
+        if not confirmed:
+            self._contrib_confirm[key] = (time.monotonic() + 120, {"targets": targets})
+            lines = ["将上传这些全局别名（一条词条一次请求）："]
+            for target, aliases in pending.items():
+                head = "、".join(aliases[:6])
+                if len(aliases) > 6:
+                    head += "…"
+                lines.append(f"· {target}：{head}")
+            lines.append("确认发 /梗别名 上传 确认（120 秒内有效）")
+            yield event.plain_result("\n".join(lines))
+            return
+        token = str(self._read_credentials().get("token") or "")
+        if not token:
+            yield event.plain_result("投稿凭证不见了，请管理员检查 credentials.json。")
+            return
+        async for item in self._alias_upload_execute(event, scope, uid, pending, token):
+            yield item
+
+    async def _alias_upload_execute(
+        self, event: AstrMessageEvent, scope: str, uid: str, pending: dict, token: str
+    ):
+        ok = 0
+        skipped: list[str] = []
+        failed: list[str] = []
+        stop_reason = ""
+        touched = False
+        for target, aliases in pending.items():
+            slug = self._slug_of(target)
+            if not slug:
+                skipped.append(f"{target}（词库里找不到）")
+                continue
+            status, data = await self._wiki_request(
+                "GET",
+                PUBLIC_MEMES_PATH,
+                params={"q": target, "limit": 3},
+                token=token,
+                timeout=8.0,
+            )
+            if status in (401, 403):
+                self._mark_token_invalid()
+                stop_reason = "投稿凭证失效，已停止"
+                break
+            if status == 429:
+                stop_reason = "站方限流（429），已停止，剩下的留到明天"
+                break
+            if status == 0 or status >= 500:
+                stop_reason = "站方暂时不可用，已停止"
+                break
+            item = None
+            for candidate in data.get("items") or []:
+                if isinstance(candidate, dict) and str(candidate.get("title") or "") == target:
+                    item = candidate
+                    break
+            if not item:
+                skipped.append(f"{target}（站上还查不到）")
+                continue
+            existing = [str(value) for value in (item.get("aliases") or [])]
+            added = [alias for alias in aliases if alias not in existing]
+            if not added:
+                skipped.append(f"{target}（站上都有了）")
+                continue
+            merged = self._merge_list(existing, added)
+            if merged is None:
+                skipped.append(f"{target}（站上别名已满 30 个）")
+                continue
+            idem = hashlib.sha256(
+                f"{slug}|{','.join(sorted(added))}".encode("utf-8")
+            ).hexdigest()[:40]
+            payload = {
+                "kind": "edit",
+                "entry_slug": slug,
+                "changes": {"aliases": merged},
+                "reason": "群友反馈常用叫法搜不到，补充别名",
+                "search_query": added[0],
+            }
+            st, resp = await self._wiki_request(
+                "POST",
+                INTEGRATION_ENTRY_PATH,
+                payload,
+                token=token,
+                idem=idem,
+                timeout=15.0,
+            )
+            if st in (401, 403):
+                self._mark_token_invalid()
+                stop_reason = "投稿凭证失效，已停止"
+                break
+            if st == 429:
+                stop_reason = "站方限流（429），已停止，剩下的留到明天"
+                break
+            if st == 202:
+                request_id = str(resp.get("request_id") or "")
+                self._submission_add(request_id, idem, "alias", target, scope, "queued", slug)
+                now = time.strftime("%Y-%m-%d %H:%M:%S")
+                touched = True
+                for alias in added:
+                    entry = self._alias_entry(self._aliases.get(alias))
+                    if not entry:
+                        continue
+                    entry["upload"] = {
+                        "state": "queued",
+                        "request_id": request_id,
+                        "at": now,
+                    }
+                    self._aliases[alias] = entry
+                self._quota_add("alias", uid)
+                ok += 1
+                continue
+            if 400 <= st < 500:
+                failed.append(f"{target}（HTTP {st}）")
+                continue
+            stop_reason = "站方暂时不可用，已停止"
+            break
+        if touched:
+            async with self._aliases_lock:
+                await asyncio.to_thread(self._save_aliases)
+            self._invalidate_term_cache()
+        lines: list[str] = []
+        if ok:
+            lines.append(f"已提交 {ok} 条词条的别名，等待审核。")
+        if skipped:
+            head = "；".join(skipped[:6])
+            if len(skipped) > 6:
+                head += "…"
+            lines.append("跳过：" + head)
+        if failed:
+            lines.append("失败：" + "；".join(failed[:6]))
+        if stop_reason:
+            lines.append(stop_reason)
+        if not lines:
+            lines.append("这批没有可上传的别名。")
+        lines.append("审核结果可发 /梗投稿 查看。")
+        yield event.plain_result("\n".join(lines))
+
+    @filter.command("梗上传")
+    async def contribute_upload_cmd(self, event: AstrMessageEvent):
+        """投稿新词条：/梗上传 <标题>=<正文>（进人工审核，不等于已收录）"""
+        raw = re.sub(r"^/?梗上传\s*", "", (event.message_str or "").strip())
+        scope = self._scope_of(event)
+        if not self._contribute_on(scope):
+            yield event.plain_result(
+                "投稿回流没开。管理员可在插件配置里打开「开启投稿回流」（contribute_enable）。"
+            )
+            return
+        if not self._contribute_admin(event, scope):
+            yield event.plain_result(self._refuse_manage())
+            return
+        title, body = self._parse_upload(raw)
+        err = self._validate_contribution(title, body)
+        if err:
+            yield event.plain_result(err)
+            return
+        blocked = self._require_contrib(scope)
+        if blocked:
+            yield event.plain_result(blocked)
+            return
+        uid, _nick = self._sender_identity(event)
+        quota = self._contrib_quota_block(uid)
+        if quota:
+            yield event.plain_result(quota)
+            return
+        hit = await asyncio.to_thread(self._local_match, title, scope)
+        if hit:
+            yield event.plain_result(f"词库里已经有了：《{hit}》。直接发 /梗 {hit} 看看。")
+            return
+        state, item = await self._public_lookup(title)
+        if state == "hit":
+            slug = str(item.get("slug") or "") if isinstance(item, dict) else ""
+            if slug:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(self._detail_cached, slug)
+            yield event.plain_result(
+                f"站上已经收录了「{title}」，不用重复投稿。发 /梗 {title} 试试。"
+            )
+            return
+        if state == "error":
+            yield event.plain_result("现在连不上梗Wiki，60 秒后再试（这次没有提交）。")
+            return
+        token = str(self._read_credentials().get("token") or "")
+        idem = hashlib.sha256(os.urandom(16)).hexdigest()[:40]
+        payload = {
+            "kind": "create",
+            "changes": {"title": title, "content_md": body, "tags_csv": ""},
+            "reason": "群友在群里找不到这个词，提交给梗百科",
+        }
+        status, data = await self._wiki_request(
+            "POST",
+            INTEGRATION_ENTRY_PATH,
+            payload,
+            token=token,
+            idem=idem,
+            timeout=15.0,
+        )
+        if status in (401, 403):
+            self._mark_token_invalid()
+            yield event.plain_result("投稿凭证失效了，请管理员重新领取后再试。")
+            return
+        if status == 429:
+            yield event.plain_result("站方限流了（429），过一会儿再试；这次没有提交。")
+            return
+        if status == 409:
+            yield event.plain_result("这个标题正在审核或已存在，先别重复提交。")
+            return
+        if status == 202:
+            request_id = str(data.get("request_id") or "")
+            if bool(data.get("duplicate")):
+                old = self._submission_find_idem(idem)
+                if old:
+                    request_id = str(old.get("request_id") or request_id)
+            self._submission_add(request_id, idem, "create", title, scope, "queued")
+            self._quota_add("create", uid)
+            short = self._short_id(request_id)
+            if bool(data.get("duplicate")):
+                yield event.plain_result(
+                    f"这条你已经提交过了（编号 {short}），还在等审核。"
+                )
+            else:
+                yield event.plain_result(
+                    "已提交，等待审核（编号 %s）。\n"
+                    "审核通过后发 /梗 就能查到；跟进进度发 /梗投稿 状态 %s" % (short, short)
+                )
+            logger.info(f"[memewiki] 投稿已提交 request={request_id} title={title} by {uid}")
+            return
+        if status == 0 or status >= 500:
+            yield event.plain_result("站方暂时不可用，这次没有提交成功，60 秒后再试。")
+            return
+        message = str(data.get("detail") or data.get("message") or "").strip()
+        yield event.plain_result(
+            "提交失败（HTTP %d）%s" % (status, f"：{message}" if message else "")
+        )
+
+    @filter.command("梗关键词")
+    async def contribute_keyword_cmd(self, event: AstrMessageEvent):
+        """补充关键词：/梗关键词 <词条>=<词1,词2>（read-merge-write，最多 30 个）"""
+        raw = re.sub(r"^/?梗关键词\s*", "", (event.message_str or "").strip())
+        scope = self._scope_of(event)
+        if not self._contribute_on(scope):
+            yield event.plain_result("投稿回流没开。管理员可在插件配置里打开「开启投稿回流」。")
+            return
+        if not self._contribute_admin(event, scope):
+            yield event.plain_result(self._refuse_manage())
+            return
+        title, kw_raw = self._parse_upload(raw)
+        words = self._split_keywords(kw_raw)
+        if not title or not words:
+            yield event.plain_result("格式：/梗关键词 <词库标题>=<相关词1,相关词2>，一次最多 5 个。")
+            return
+        if not self._title_exists(title):
+            yield event.plain_result(f"词库里没有「{title}」这条，先在本地收录再补关键词。")
+            return
+        if len(words) > 5:
+            yield event.plain_result(f"一次最多 5 个关键词（现在 {len(words)} 个）。")
+            return
+        bad = [word for word in words if not (2 <= len(word) <= 20)]
+        if bad:
+            yield event.plain_result("关键词要 2–20 个字：" + "、".join(bad[:5]))
+            return
+        blocked = self._require_contrib(scope)
+        if blocked:
+            yield event.plain_result(blocked)
+            return
+        slug = self._slug_of(title)
+        if not slug:
+            yield event.plain_result("本地查不到这个词条的 slug，没法提交修改。")
+            return
+        state, item = await self._public_lookup(title)
+        if state == "error":
+            yield event.plain_result("现在连不上梗Wiki，60 秒后再试（这次没有提交）。")
+            return
+        if state != "hit" or not isinstance(item, dict) or str(item.get("title") or "") != title:
+            yield event.plain_result(f"站上还没有「{title}」这条，等它被收录后再补关键词。")
+            return
+        existing = [str(value) for value in (item.get("keywords") or [])]
+        added = [word for word in words if word not in existing]
+        if not added:
+            yield event.plain_result("这几个站上都有了，不用提交。")
+            return
+        merged = self._merge_list(existing, added)
+        if merged is None:
+            yield event.plain_result(f"站上关键词已经满 30 个了，加不进去：{title}")
+            return
+        idem = hashlib.sha256(
+            f"{slug}|kw|{','.join(sorted(added))}".encode("utf-8")
+        ).hexdigest()[:40]
+        token = str(self._read_credentials().get("token") or "")
+        payload = {
+            "kind": "edit",
+            "entry_slug": slug,
+            "changes": {"keywords": merged},
+            "reason": "群友反馈这些词也能叫它，补充关键词",
+            "search_query": added[0],
+        }
+        status, data = await self._wiki_request(
+            "POST",
+            INTEGRATION_ENTRY_PATH,
+            payload,
+            token=token,
+            idem=idem,
+            timeout=15.0,
+        )
+        if status in (401, 403):
+            self._mark_token_invalid()
+            yield event.plain_result("投稿凭证失效了，请管理员重新领取后再试。")
+            return
+        if status == 429:
+            yield event.plain_result("站方限流了（429），过一会儿再试；这次没有提交。")
+            return
+        if status == 202:
+            request_id = str(data.get("request_id") or "")
+            uid, _nick = self._sender_identity(event)
+            self._submission_add(request_id, idem, "keyword", title, scope, "queued", slug)
+            self._quota_add("keyword", uid)
+            short = self._short_id(request_id)
+            yield event.plain_result(
+                f"关键词已提交，等待审核（编号 {short}）。跟进发 /梗投稿 状态 {short}"
+            )
+            logger.info(
+                f"[memewiki] 关键词已提交 request={request_id} title={title} words={added}"
+            )
+            return
+        if status == 0 or status >= 500:
+            yield event.plain_result("站方暂时不可用，这次没有提交成功，60 秒后再试。")
+            return
+        message = str(data.get("detail") or data.get("message") or "").strip()
+        yield event.plain_result(
+            "提交失败（HTTP %d）%s" % (status, f"：{message}" if message else "")
+        )
+
+    @filter.command("梗投稿")
+    async def contribute_status_cmd(self, event: AstrMessageEvent):
+        """看自己的投稿：/梗投稿 | /梗投稿 状态 <编号>"""
+        raw = re.sub(r"^/?梗投稿\s*", "", (event.message_str or "").strip())
+        scope = self._scope_of(event)
+        if raw.startswith("状态"):
+            prefix = raw[2:].strip()
+            if not prefix:
+                yield event.plain_result("用法：/梗投稿 状态 <编号前几位>")
+                return
+            rows = self._submission_by_prefix(prefix)
+            if not rows:
+                yield event.plain_result(f"本地没有编号以「{prefix}」开头的投稿。")
+                return
+            if len(rows) > 1:
+                options = "、".join(self._short_id(row["request_id"]) for row in rows[:4])
+                yield event.plain_result(f"编号不唯一：{options}；多给几位再试。")
+                return
+            record = rows[0]
+            request_id = str(record.get("request_id") or "")
+            if time.time() - float(record.get("checked_at") or 0) < 10:
+                yield event.plain_result("刚查过，10 秒后再试。")
+                return
+            blocked = self._require_contrib(scope)
+            if blocked:
+                yield event.plain_result(blocked)
+                return
+            token = str(self._read_credentials().get("token") or "")
+            status, data = await self._wiki_request(
+                "GET",
+                INTEGRATION_REQUEST_PATH + request_id,
+                token=token,
+                timeout=10.0,
+            )
+            if status in (401, 403):
+                self._mark_token_invalid()
+                yield event.plain_result("投稿凭证失效了，请管理员重新领取后再试。")
+                return
+            if status == 404:
+                yield event.plain_result("站方查不到这条投稿（可能已被清理），本地记录保留。")
+                return
+            if status != 200:
+                yield event.plain_result("现在连不上梗Wiki，稍后再试。")
+                return
+            new_status = str(data.get("status") or record.get("status") or "processing")
+            entry_slug = str(data.get("entry_slug") or record.get("entry_slug") or "")
+            self._submission_update(request_id, new_status, entry_slug)
+            label = self._status_label(new_status)
+            lines = [
+                f"编号 {self._short_id(request_id)}《{record.get('title')}》：{label}",
+            ]
+            if new_status == "approved":
+                lines.append("已通过，发 /梗 就能查到了。")
+            elif new_status == "needs_review":
+                lines.append("站方需要你补充信息，去 cnmeme.wiki 看看留言。")
+            elif new_status == "rejected":
+                lines.append("这条没通过；可以改改内容再投。")
+            elif new_status in ("failed", "cancelled", "revoked"):
+                lines.append("这条已结束；需要的话重新提交。")
+            yield event.plain_result("\n".join(lines))
+            return
+        rows = self._submission_recent(10)
+        if not rows:
+            yield event.plain_result(
+                "还没有投稿记录。发 /梗上传 <标题>=<正文> 试一条（进人工审核）。"
+            )
+            return
+        lines = ["最近投稿："]
+        for row in rows:
+            ts = time.strftime("%m-%d %H:%M", time.localtime(float(row.get("created_at") or 0)))
+            lines.append(
+                "%s  《%s》  %s  %s"
+                % (
+                    self._short_id(str(row.get("request_id") or "")),
+                    row.get("title") or "",
+                    self._status_label(str(row.get("status") or "")),
+                    ts,
+                )
+            )
+        lines.append("查单条：/梗投稿 状态 <编号>")
+        yield event.plain_result("\n".join(lines))
 
     # ---------------- 检索存档 ----------------
 
@@ -4655,6 +5147,443 @@ class MemeWiki(Star):
             _write_text(self._state_path, json.dumps(self._state, ensure_ascii=False, indent=2))
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 保存开关状态失败: {exc}")
+
+    # ---------------- 4.x 投稿回流（P4） ----------------
+    # 设计稿《增补篇》第七节：/梗上传、/梗关键词、/梗别名 上传、/梗投稿。
+    # 只写 cnmeme.wiki 的 integration 接口，全部人工审核；插件不做任何自动上架。
+
+    _SUBMIT_LABELS = {
+        "queued": "排队中",
+        "processing": "处理中",
+        "needs_review": "需人工补充",
+        "approved": "已通过",
+        "rejected": "未通过",
+        "failed": "失败",
+        "cancelled": "已取消",
+        "revoked": "已撤回",
+    }
+
+    @staticmethod
+    def _parse_expires(value: Any) -> float:
+        """expires_at 兼容 ISO 字符串与 epoch 秒；解析失败返回 0。"""
+        if isinstance(value, (int, float)):
+            return float(value)
+        text = str(value or "").strip()
+        if not text:
+            return 0.0
+        try:
+            return float(text)
+        except ValueError:
+            pass
+        try:
+            return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            pass
+        try:
+            return parsedate_to_datetime(text).timestamp()
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _read_credentials(self) -> dict:
+        try:
+            raw = json.loads(self._credentials_path.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError:
+            return {}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 读取投稿凭证失败: {exc}")
+            return {}
+        return raw if isinstance(raw, dict) else {}
+
+    def _write_credentials(self, data: dict) -> None:
+        _write_text(self._credentials_path, json.dumps(data, ensure_ascii=False, indent=2))
+        try:
+            os.chmod(_fs_path(self._credentials_path), 0o600)
+        except OSError:
+            pass
+
+    def _mark_token_invalid(self) -> None:
+        data = self._read_credentials()
+        if not data or data.get("token_invalid"):
+            return
+        data["token_invalid"] = True
+        try:
+            self._write_credentials(data)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 标记投稿凭证失效失败: {exc}")
+
+    def _credential_state(self) -> dict:
+        data = self._read_credentials()
+        token = str(data.get("token") or "")
+        exp = self._parse_expires(data.get("expires_at"))
+        now = time.time()
+        return {
+            "connected": bool(token),
+            "client_id": data.get("client_id"),
+            "name": str(data.get("name") or ""),
+            "expires_at": exp,
+            "expires_in_days": max(0, int((exp - now) // 86400)) if exp else 0,
+            "expired": bool(exp and exp <= now),
+            "token_invalid": bool(data.get("token_invalid")),
+            "token_masked": ("••••" + token[-4:]) if token else "",
+        }
+
+    def _contribute_on(self, scope: str = "") -> bool:
+        if scope:
+            override = self._group_setting(scope, "contribute", None)
+            if override is not None:
+                return self._truthy(override, False)
+        return self._truthy(self._cfg("contribute_enable", False), False)
+
+    def _contribute_admin(self, event, scope: str = "") -> bool:
+        if not self._truthy(self._cfg("contribute_admin_only", True), True):
+            return True
+        try:
+            return bool(event.is_admin())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _require_contrib(self, scope: str = "") -> str:
+        if not self._contribute_on(scope):
+            return (
+                "投稿回流没开。管理员可在插件配置里打开「开启投稿回流」"
+                "（contribute_enable），再试。"
+            )
+        state = self._credential_state()
+        if not state["connected"]:
+            return "还没连接梗Wiki（缺 credentials.json），请管理员先配置投稿凭证。"
+        if state["token_invalid"]:
+            return "投稿凭证失效了，请管理员重新领取/轮换后再试。"
+        if state["expired"]:
+            return "投稿凭证已过期（90 天），请管理员重新领取后再试。"
+        if 0 < state["expires_in_days"] <= 7:
+            logger.warning(
+                f"[memewiki] 投稿凭证 {state['expires_in_days']} 天后到期，请及时 rotate"
+            )
+        return ""
+
+    # ---- 凭证与站方接口 ----
+
+    async def _wiki_request(
+        self,
+        method: str,
+        path: str,
+        payload: dict | None = None,
+        *,
+        params: dict | None = None,
+        token: str = "",
+        idem: str = "",
+        timeout: float = 10.0,
+    ) -> tuple[int, dict]:
+        """调站方接口，返回 (HTTP 状态, JSON)。网络异常返回 (0, {...})。"""
+        url = WIKI_ORIGIN + path
+        headers = {"User-Agent": UA, "Accept": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        if idem:
+            headers["Idempotency-Key"] = idem
+        session = await self._get_session()
+        for attempt in range(2):
+            try:
+                async with session.request(
+                    method,
+                    url,
+                    json=payload,
+                    params=params,
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=timeout),
+                ) as resp:
+                    text = await resp.text()
+                    data: dict = {}
+                    if text:
+                        try:
+                            parsed = json.loads(text)
+                        except ValueError:
+                            data = {"raw": text[:300]}
+                        else:
+                            data = parsed if isinstance(parsed, dict) else {"raw": parsed}
+                    if resp.status >= 500 and attempt == 0:
+                        await asyncio.sleep(0.5)
+                        continue
+                    return resp.status, data
+            except Exception as exc:  # noqa: BLE001
+                if attempt == 0:
+                    await asyncio.sleep(0.5)
+                    continue
+                return 0, {"error": f"{type(exc).__name__}: {exc}"}
+        return 0, {"error": "请求失败"}
+
+    async def _public_lookup(self, title: str) -> tuple[str, dict | None]:
+        """站上查重：hit / miss / error。
+
+        404 与「200 但没有精确命中」都算 miss；超时、5xx、网络异常算 error，
+        调用方必须放弃上传——宁可让人再发一次，也不赌出一个重复词条。
+        """
+        status, data = await self._wiki_request(
+            "GET", PUBLIC_MEMES_PATH, params={"q": title, "limit": 5}, timeout=8.0
+        )
+        if status == 0:
+            return "error", None
+        if status == 404:
+            return "miss", None
+        if status != 200:
+            return "error", None
+        for item in data.get("items") or []:
+            if isinstance(item, dict) and self._hit_exact(item, title):
+                return "hit", item
+        return "miss", None
+
+    # ---- 本地投稿库 ----
+
+    def _submissions_conn(self):
+        self._data_dir.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self._submissions_path), timeout=5)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS submissions (
+                    request_id TEXT PRIMARY KEY,
+                    idem_key   TEXT NOT NULL,
+                    kind       TEXT NOT NULL,
+                    title      TEXT NOT NULL,
+                    scope      TEXT NOT NULL,
+                    status     TEXT NOT NULL,
+                    entry_slug TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    checked_at REAL NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS quota (
+                    kind TEXT NOT NULL,
+                    ts   REAL NOT NULL,
+                    uid  TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_submissions_created
+                    ON submissions(created_at);
+                CREATE INDEX IF NOT EXISTS idx_quota_ts ON quota(ts);
+                """
+            )
+            cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(quota)")}
+            if "uid" not in cols:
+                conn.execute("ALTER TABLE quota ADD COLUMN uid TEXT NOT NULL DEFAULT ''")
+        except sqlite3.Error as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 初始化投稿库失败: {exc}")
+        return conn
+
+    def _submission_find_idem(self, idem: str) -> dict | None:
+        if not idem:
+            return None
+        conn = self._submissions_conn()
+        try:
+            row = conn.execute(
+                "SELECT * FROM submissions WHERE idem_key = ? ORDER BY created_at DESC LIMIT 1",
+                (idem,),
+            ).fetchone()
+        except sqlite3.Error:
+            row = None
+        finally:
+            conn.close()
+        return dict(row) if row else None
+
+    def _submission_by_prefix(self, prefix: str) -> list[dict]:
+        prefix = (prefix or "").strip()
+        if not prefix:
+            return []
+        conn = self._submissions_conn()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM submissions WHERE request_id LIKE ? "
+                "ORDER BY created_at DESC LIMIT 2",
+                (prefix + "%",),
+            ).fetchall()
+        except sqlite3.Error:
+            rows = []
+        finally:
+            conn.close()
+        return [dict(row) for row in rows]
+
+    def _submission_add(
+        self,
+        request_id: str,
+        idem: str,
+        kind: str,
+        title: str,
+        scope: str,
+        status: str,
+        entry_slug: str = "",
+    ) -> None:
+        conn = self._submissions_conn()
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO submissions"
+                " (request_id, idem_key, kind, title, scope, status, entry_slug, created_at, checked_at)"
+                " VALUES (?,?,?,?,?,?,?,?,0)",
+                (request_id, idem, kind, title, scope, status, entry_slug, time.time()),
+            )
+            conn.commit()
+        except sqlite3.Error as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 写投稿记录失败: {exc}")
+        finally:
+            conn.close()
+
+    def _submission_update(
+        self, request_id: str, status: str, entry_slug: str = ""
+    ) -> None:
+        conn = self._submissions_conn()
+        try:
+            conn.execute(
+                "UPDATE submissions SET status = ?, entry_slug = ?, checked_at = ?"
+                " WHERE request_id = ?",
+                (status, entry_slug or "", time.time(), request_id),
+            )
+            conn.commit()
+        except sqlite3.Error as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 更新投稿记录失败: {exc}")
+        finally:
+            conn.close()
+
+    def _submission_recent(self, limit: int = 10) -> list[dict]:
+        limit = max(1, min(int(limit or 10), 50))
+        conn = self._submissions_conn()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM submissions ORDER BY created_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+        except sqlite3.Error:
+            rows = []
+        finally:
+            conn.close()
+        return [dict(row) for row in rows]
+
+    def _quota_add(self, kind: str, uid: str = "") -> None:
+        conn = self._submissions_conn()
+        try:
+            conn.execute(
+                "INSERT INTO quota (kind, ts, uid) VALUES (?,?,?)",
+                (kind, time.time(), uid or ""),
+            )
+            conn.commit()
+        except sqlite3.Error as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 写投稿配额失败: {exc}")
+        finally:
+            conn.close()
+
+    def _quota_count(self, hours: float = 24.0, uid: str = "") -> int:
+        since = 0.0 if hours <= 0 else time.time() - hours * 3600
+        conn = self._submissions_conn()
+        try:
+            if uid:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM quota WHERE ts >= ? AND uid = ?", (since, uid)
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM quota WHERE ts >= ?", (since,)
+                ).fetchone()
+            return int(row[0]) if row else 0
+        except sqlite3.Error:
+            return 0
+        finally:
+            conn.close()
+
+    def _contrib_quota_block(self, uid: str) -> str:
+        """本地 24h 滑动窗口：全站 100/天，超 80 提示；未开「仅管理员」时再限每人。"""
+        used = self._quota_count(24)
+        if used >= 100:
+            return "今天的投稿配额用完了（全接入方 100 条/天），明天再试。"
+        if not self._truthy(self._cfg("contribute_admin_only", True), True):
+            daily = int(self._cfg("contribute_daily_per_user", 3) or 0)
+            if daily > 0 and uid:
+                mine = self._quota_count(24, uid)
+                if mine >= daily:
+                    return f"你今天已经投了 {mine} 条，上限 {daily} 条，明天再试。"
+        return ""
+
+    # ---- 解析与纯函数 ----
+
+    @staticmethod
+    def _parse_upload(raw: str) -> tuple[str, str]:
+        text = (raw or "").strip()
+        if "=" not in text:
+            return "", ""
+        title, body = text.split("=", 1)
+        return title.strip(), body.strip()
+
+    @staticmethod
+    def _validate_contribution(title: str, body: str) -> str:
+        if not title or not body:
+            return "格式：/梗上传 <标题>=<正文>（等号前是标题，后面是正文）"
+        if "\n" in title or "\r" in title:
+            return "标题不能换行；正文可以换行，放在等号后面。"
+        if not (2 <= len(title) <= 40):
+            return "标题要 2–40 个字。"
+        if not (30 <= len(body) <= 4000):
+            return "正文要 30–4000 个字（现在 %d 字）。" % len(body)
+        return ""
+
+    @staticmethod
+    def _merge_list(existing: list[str], new: list[str], cap: int = 30) -> list[str] | None:
+        """read-merge-write：保留站上现有顺序，追加新值去重；满了返回 None。"""
+        if len(existing) >= cap:
+            return None
+        merged = [str(value) for value in existing]
+        for value in new:
+            text = str(value or "").strip()
+            if text and text not in merged:
+                merged.append(text)
+            if len(merged) >= cap:
+                break
+        return merged
+
+    @staticmethod
+    def _split_keywords(raw: str) -> list[str]:
+        out: list[str] = []
+        for part in re.split(r"[,，、;；\s]+", str(raw or "")):
+            word = part.strip()
+            if word and word not in out:
+                out.append(word)
+        return out
+
+    def _status_label(self, status: str) -> str:
+        key = str(status or "").strip().lower()
+        return self._SUBMIT_LABELS.get(key, key or "未知")
+
+    @staticmethod
+    def _short_id(request_id: str) -> str:
+        text = str(request_id or "")
+        return text[:6] if len(text) > 6 else text
+
+    def _alias_pending(self, targets: list[str] | None = None) -> dict[str, list[str]]:
+        """待上传的全局别名：upload.state 缺失按 local 算；群别名不上传。"""
+        wanted = {str(t).strip() for t in (targets or []) if str(t).strip()}
+        pending: dict[str, list[str]] = {}
+        for alias, value in self._aliases.items():
+            entry = self._alias_entry(value)
+            target = str(entry.get("target") or "")
+            if not target or entry.get("stale"):
+                continue
+            upload = entry.get("upload") if isinstance(entry.get("upload"), dict) else {}
+            if str(upload.get("state") or "local") != "local":
+                continue
+            if wanted and target not in wanted:
+                continue
+            pending.setdefault(target, []).append(alias)
+        return {target: sorted(aliases) for target, aliases in sorted(pending.items())}
+
+    def _slug_of(self, title: str) -> str:
+        conn = self._db()
+        if conn is None:
+            return ""
+        try:
+            row = conn.execute(
+                "SELECT slug FROM memes WHERE title = ? LIMIT 1", (title,)
+            ).fetchone()
+            return str(row[0] or "") if row else ""
+        except sqlite3.Error:
+            return ""
+        finally:
+            conn.close()
 
     #: 联网模式取值（配置项 / 网搜 命令 / 状态文件共用）
     #: auto   = 插件代搜，搜不到再提示模型自己搜（默认，最省心）

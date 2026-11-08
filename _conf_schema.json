@@ -218,6 +218,37 @@
       }
     }
   },
+  "contribute": {
+    "type": "object",
+    "description": "投稿回流",
+    "hint": "把群里查不到的词、常用别名补回梗百科；全部进站方人工审核，不等于自动上架。",
+    "items": {
+      "contribute_enable": {
+        "description": "开启投稿回流",
+        "type": "bool",
+        "default": false,
+        "hint": "开启后允许把新词条、关键词、别名提交到 cnmeme.wiki 审核。需要先在 data/plugin_data/astrbot_plugin_memewiki/credentials.json 放好投稿凭证。默认关闭。"
+      },
+      "contribute_admin_only": {
+        "description": "只有管理员能投稿",
+        "type": "bool",
+        "default": true,
+        "hint": "开启时只有群管理员能发 /梗上传、/梗关键词、/梗别名 上传；关闭后普通群成员也能投，按下面的每人上限限制。"
+      },
+      "contribute_daily_per_user": {
+        "description": "每人每天最多投几条",
+        "type": "int",
+        "default": 3,
+        "hint": "只在关闭「只有管理员能投稿」时生效；默认 3 条。全接入方另有 100 条/天的硬上限。"
+      },
+      "alias_upload_daily": {
+        "description": "一次最多上传几条词条的别名",
+        "type": "int",
+        "default": 5,
+        "hint": "「/梗别名 上传」单次最多提交多少条词条（每条词条一次请求）。默认 5，避免一次刷太多审核。"
+      }
+    }
+  },
   "archive": {
     "type": "object",
     "description": "检索存档",
