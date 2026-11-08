@@ -69,10 +69,10 @@ _HELP_SECTIONS = (
         ("/黑话 全局 <名称> <含义>", "写全局黑话", True),
     )),
     ("别名", (
-        ("/别名 <叫法> <词条>", "给词条加个别名", True),
-        ("/别名 列表", "看本群 + 全局", False),
-        ("/别名 删除 <叫法>", "删一个别名", True),
-        ("/别名 全局 <叫法> <词条>", "写全局别名", True),
+        ("/梗别名 <叫法> <词条>", "给词条起个别名（本群）", False),
+        ("/梗别名 列表", "看本群 + 全局", False),
+        ("/梗别名 删除 <叫法>", "管理员或添加者删", True),
+        ("/梗别名 全局 <叫法> <词条>", "写全局别名（管理员）", True),
     )),
     ("榜单", (
         ("/梗榜", "近 7 天", False),
@@ -506,8 +506,8 @@ class MemeWiki(Star):
         self._titles_cache: list[str] | None = None
         self._titles_lower_cache: set[str] | None = None
         # 2.0：全局表 + 每群覆盖表（v2 格式）；查询时本群优先、同名覆盖全局。
-        self._aliases_groups: dict[str, dict[str, str]] = {}
-        self._aliases: dict[str, str] = {}
+        self._aliases_groups: dict[str, dict[str, dict]] = {}
+        self._aliases: dict[str, dict] = {}
         # 「前缀 → 标题列表」索引，懒构建（6684 条实测 ~45ms），换库时置空重建。
         self._prefix_cache: dict[str, list[str]] | None = None
         # extras 表探测结果：None=未探测，False=老库没有出处表（相关功能降级）。
@@ -745,10 +745,21 @@ class MemeWiki(Star):
     async def _api_aliases_list(self):
         scope = _valid_scope(str(request.args.get("scope") or ""))
         bucket = (self._aliases_groups.get(scope) or {}) if scope else self._aliases
-        items = [
-            {"alias": alias, "target": target, "scope": scope}
-            for alias, target in sorted(bucket.items())
-        ]
+        items = []
+        for alias, value in sorted(bucket.items()):
+            entry = self._alias_entry(value)
+            if not entry:
+                continue
+            upload = entry.get("upload") if isinstance(entry.get("upload"), dict) else {}
+            items.append({
+                "alias": alias,
+                "target": entry.get("target") or "",
+                "author": str(entry.get("author") or ""),
+                "author_name": str(entry.get("author_name") or ""),
+                "state": str(upload.get("state") or ""),
+                "stale": bool(entry.get("stale")),
+                "scope": scope,
+            })
         return jsonify({"status": "ok", "scope": scope, "count": len(items), "items": items})
 
     async def _api_aliases_save(self):
@@ -773,7 +784,13 @@ class MemeWiki(Star):
         bucket = self._aliases_bucket(scope)
         async with self._aliases_lock:
             existed = alias in bucket
-            bucket[alias] = target
+            # 面板改过叫法就按「本地新别名」算，之前的站方上传状态作废。
+            bucket[alias] = {
+                "target": target,
+                "author": "webui",
+                "author_name": "WebUI",
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
             await asyncio.to_thread(self._save_aliases)
         # 别名只影响取词，清掉缓存让新别名立刻生效
         self._invalidate_term_cache()
@@ -790,7 +807,8 @@ class MemeWiki(Star):
         async with self._aliases_lock:
             if alias not in bucket:
                 return jsonify({"status": "error", "message": f"没有「{alias}」这条别名"}), 404
-            target = bucket.pop(alias, "")
+            target = self._alias_target(alias, scope, bucket=bucket)
+            bucket.pop(alias, None)
             await asyncio.to_thread(self._save_aliases)
         self._invalidate_term_cache()
         logger.info(f"[memewiki] WebUI 删除别名: {alias}（原指向 {target}）scope={scope or '-'}")
@@ -1487,6 +1505,14 @@ class MemeWiki(Star):
                     self._trie_ready = False
                     self._scope_tries.clear()
                     self._trie_building.clear()
+                    try:
+                        rec = await self._reconcile_aliases_locked()
+                        if rec.get("removed") or rec.get("stale"):
+                            state["log"].append(
+                                f"别名对账：删 {rec['removed']}，失效 {rec['stale']}"
+                            )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(f"[memewiki] 别名对账失败: {exc}")
                     path = await asyncio.to_thread(self._readable_db_path)
                     count = await asyncio.to_thread(self._db_count, path) if path else -1
                     self._state["last_sync_at"] = time.strftime(
@@ -1843,10 +1869,27 @@ class MemeWiki(Star):
             return self._user_terms_groups.setdefault(scope, {})
         return self._user_terms
 
-    def _aliases_bucket(self, scope: str) -> dict[str, str]:
+    def _aliases_bucket(self, scope: str) -> dict[str, dict]:
         if scope:
             return self._aliases_groups.setdefault(scope, {})
         return self._aliases
+
+    @staticmethod
+    def _alias_entry(value: Any) -> dict:
+        """把 v1 的字符串和 v2 的对象统一成别名条目；坏值一律当空。
+
+        1.7.5 的 aliases.json 值就是字符串，2.0 起升级成
+        {target, author, author_name, ts, upload, stale}；读老文件不能报错。
+        """
+        if isinstance(value, dict):
+            target = str(value.get("target") or "").strip()
+            if not target:
+                return {}
+            entry = dict(value)
+            entry["target"] = target
+            return entry
+        target = str(value or "").strip()
+        return {"target": target} if target else {}
 
     def _effective_terms(self, scope: str) -> dict[str, dict]:
         table = dict(self._user_terms)
@@ -1855,17 +1898,29 @@ class MemeWiki(Star):
         return table
 
     def _effective_aliases(self, scope: str) -> dict[str, str]:
-        table = dict(self._aliases)
+        """取「叫法 → 标题」的扁平视图，给只关心指向的调用方用。"""
+        table: dict[str, str] = {}
+        for alias, value in self._aliases.items():
+            entry = self._alias_entry(value)
+            if entry:
+                table[alias] = entry["target"]
         if scope:
-            table.update(self._aliases_groups.get(scope) or {})
+            for alias, value in (self._aliases_groups.get(scope) or {}).items():
+                entry = self._alias_entry(value)
+                if entry:
+                    table[alias] = entry["target"]
         return table
 
-    def _alias_target(self, alias: str, scope: str = "") -> str:
+    def _alias_target(self, alias: str, scope: str = "", bucket: dict | None = None) -> str:
+        if isinstance(bucket, dict):
+            return self._alias_entry(bucket.get(alias)).get("target") or ""
         if scope:
-            target = (getattr(self, "_aliases_groups", {}).get(scope) or {}).get(alias)
+            target = self._alias_entry(
+                (getattr(self, "_aliases_groups", {}).get(scope) or {}).get(alias)
+            ).get("target") or ""
             if target:
                 return target
-        return self._aliases.get(alias) or ""
+        return self._alias_entry(self._aliases.get(alias)).get("target") or ""
 
     # ---------------- 2.0：群设置 / 管理权限 ----------------
 
@@ -2456,6 +2511,42 @@ class MemeWiki(Star):
             "updated_at": str(updated_at or ""),
         }
 
+    @staticmethod
+    def _source_from_item(item: dict) -> dict:
+        """把线上详情的 source_video 归一成 extras 的字段名；没有就返回 {}。"""
+        if not isinstance(item, dict):
+            return {}
+        sv = item.get("source_video") or {}
+        if not isinstance(sv, dict):
+            return {}
+        bvid = str(sv.get("bvid") or "").strip()
+        if not bvid:
+            return {}
+        return {
+            "bvid": bvid,
+            "video_title": str(sv.get("title") or "").strip(),
+            "creator": str(sv.get("creator_name") or "").strip(),
+            "published": str(sv.get("published_at") or "").strip(),
+            "updated_at": str(item.get("updated_at") or "").strip(),
+        }
+
+    @staticmethod
+    def _age_label(published: str) -> str:
+        """把首播日期变成一句「这是哪年的梗」；解析不了就闭嘴。"""
+        text = str(published or "").strip()
+        if len(text) < 10:
+            return ""
+        try:
+            day = datetime.strptime(text[:10], "%Y-%m-%d")
+        except ValueError:
+            return ""
+        now = datetime.now()
+        if (day.year, day.month) > (now.year, now.month):
+            return ""
+        if day.year == now.year:
+            return f"这是今年 {day.month} 月的梗"
+        return f"这是 {day.year} 年的梗，别当新梗说"
+
     def _reload_db(self) -> None:
         """同步完换库：连接不缓存，重新指向新文件即可（下次查询会重开）。"""
         self._load_local_index()
@@ -2488,6 +2579,14 @@ class MemeWiki(Star):
                     built = conn.execute("SELECT value FROM meta WHERE key='built_at'").fetchone()
                     logger.info(f"[memewiki] 词库 {count[0] if count else '?'} 条"
                                 f"（生成于 {built[0] if built else '?'}，来自 {db_path}）")
+                    if self._extras_enabled():
+                        try:
+                            extra = conn.execute(
+                                "SELECT COUNT(*) FROM extras WHERE bvid != ''"
+                            ).fetchone()
+                            logger.info(f"[memewiki] 出处信息 {extra[0] if extra else 0} 条")
+                        except sqlite3.Error:
+                            pass
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f"[memewiki] 读取词库信息失败: {exc}")
                 finally:
@@ -2505,12 +2604,12 @@ class MemeWiki(Star):
 
     # ---------------- 取词：直通 / 别名 / 前缀 ----------------
 
-    def _load_aliases(self) -> dict[str, str]:
-        """读别名表 aliases.json：{"群里的叫法": "词库里的正式标题"}。
+    def _load_aliases(self) -> dict[str, dict]:
+        """读别名表 aliases.json：叫法 → {target, author, upload…}。
 
         和黑话表（user_terms.json）分开：黑话回答「这个词什么意思」，别名回答
         「这个词其实是哪个词条」。文件不存在就当没有，别名是可选功能。
-        2.0 兼容 v1 扁平表（视为全局）和 v2 分组表。
+        2.0 兼容 v1 扁平表（视为全局）、v2 分组表，以及值为字符串的老格式。
         """
         try:
             data = json.loads(self._aliases_path.read_text(encoding="utf-8-sig"))
@@ -2524,14 +2623,14 @@ class MemeWiki(Star):
             return {}
         glob, groups = _scoped_load(data)
 
-        def clean(table: dict) -> dict[str, str]:
-            out: dict[str, str] = {}
-            for alias, target in table.items():
+        def clean(table: dict) -> dict[str, dict]:
+            out: dict[str, dict] = {}
+            for alias, value in table.items():
                 alias = str(alias).strip()
-                target = str(target).strip()
-                if not alias or not target or alias == target:
+                entry = self._alias_entry(value)
+                if not alias or not entry or alias == entry["target"]:
                     continue
-                out[alias] = target
+                out[alias] = entry
             return out
 
         self._aliases_groups = {scope: clean(table) for scope, table in groups.items()}
@@ -2550,6 +2649,99 @@ class MemeWiki(Star):
             self._aliases_path,
             json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True),
         )
+
+    def _reconcile_aliases(self) -> dict:
+        """同步后对账：站上已有的别名、本身是标题的别名删掉；指向已下架词条的标 stale。
+
+        只在 extras 存在时跑——老库没有 extras，删了就再也找不回来。
+        """
+        summary = {
+            "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "scanned": 0,
+            "removed": 0,
+            "stale": 0,
+            "sample": [],
+            "skipped": "",
+        }
+        if not self._extras_enabled():
+            summary["skipped"] = "no_extras"
+            return summary
+        try:
+            titles = set(self._all_titles())
+        except Exception as exc:  # noqa: BLE001
+            summary["skipped"] = f"titles_error:{exc}"
+            return summary
+        if not titles:
+            summary["skipped"] = "no_titles"
+            return summary
+        conn = self._db()
+        if conn is None:
+            summary["skipped"] = "no_db"
+            return summary
+        try:
+            rows = conn.execute("SELECT aliases FROM extras WHERE aliases != ''").fetchall()
+        except sqlite3.Error as exc:  # noqa: BLE001
+            summary["skipped"] = f"extras_error:{exc}"
+            return summary
+        finally:
+            conn.close()
+
+        upstream: set[str] = set()
+        for (raw,) in rows:
+            try:
+                values = json.loads(raw or "[]")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(values, list):
+                continue
+            for value in values:
+                text = str(value).strip()
+                if text:
+                    upstream.add(text)
+
+        changed = False
+        for table in [self._aliases, *self._aliases_groups.values()]:
+            for alias in list(table):
+                entry = self._alias_entry(table.get(alias))
+                if not entry:
+                    table.pop(alias, None)
+                    changed = True
+                    continue
+                summary["scanned"] += 1
+                if alias in upstream or alias in titles:
+                    table.pop(alias, None)
+                    summary["removed"] += 1
+                    changed = True
+                    if len(summary["sample"]) < 5:
+                        summary["sample"].append(f"{alias}（站上已有）")
+                    continue
+                stale = entry.get("target") not in titles
+                if stale and not entry.get("stale"):
+                    entry["stale"] = True
+                    table[alias] = entry
+                    summary["stale"] += 1
+                    changed = True
+                elif not stale and entry.get("stale"):
+                    entry.pop("stale", None)
+                    table[alias] = entry
+                    changed = True
+        if changed:
+            self._save_aliases()
+            self._invalidate_term_cache()
+        self._state["alias_reconcile"] = summary
+        try:
+            self._save_state()
+        except Exception:  # noqa: BLE001
+            pass
+        logger.info(
+            f"[memewiki] 别名对账：扫描 {summary['scanned']}，删除 {summary['removed']}，"
+            f"失效 {summary['stale']}"
+        )
+        return summary
+
+    async def _reconcile_aliases_locked(self) -> dict:
+        async with self._aliases_lock:
+            return await asyncio.to_thread(self._reconcile_aliases)
 
     def _all_titles(self) -> list[str]:
         """内置词条标题全量（内存缓存）。SQLite 优先，index.json 兜底。"""
@@ -2887,8 +3079,11 @@ class MemeWiki(Star):
         elif not isinstance(raw_tags, (list, tuple, set)):
             raw_tags = []
         tags = [str(t).strip() for t in raw_tags if str(t).strip()]
+        title = str(item.get("title") or q).strip()
+        aliases = item.get("aliases") if isinstance(item.get("aliases"), (list, tuple)) else []
+        keywords = item.get("keywords") if isinstance(item.get("keywords"), (list, tuple)) else []
         return {
-            "title": item.get("title") or q,
+            "title": title,
             "tags": tags,
             "usage": usage.strip(),
             "origin": origin.strip(),
@@ -2896,6 +3091,10 @@ class MemeWiki(Star):
             "note": (note or "").strip(),
             "extra": extra_titles or [],
             "slug": str(item.get("slug") or ""),
+            # 线上详情自带 source_video；本地命中再去 extras 表补，老库自然为空。
+            "source": self._source_from_item(item) or self._source_of(title),
+            "aliases": [str(a).strip() for a in aliases if str(a).strip()],
+            "keywords": [str(k).strip() for k in keywords if str(k).strip()],
         }
 
     def _entry_text(self, data: dict, for_llm: bool = True, lite: bool = False) -> str:
@@ -2908,6 +3107,10 @@ class MemeWiki(Star):
                 lines.append("【怎么用 / 怎么接】\\n" + self._clip(data["usage"], 120))
             return "\\n".join(lines)
         lines = [f"【梗百科】{data['title']}"]
+        source = data.get("source") if isinstance(data.get("source"), dict) else {}
+        age = self._age_label(str(source.get("published") or "")) if for_llm else ""
+        if age:
+            lines.append(age)
         if data["note"]:
             lines.append(data["note"])
         if data["tags"]:
@@ -2920,6 +3123,16 @@ class MemeWiki(Star):
                 lines.append(head + "\n" + self._clip(data["usage"], 600))
             if data["origin"]:
                 lines.append("【出处（仅用于理解，别照搬）】\n" + self._clip(data["origin"], 450))
+            if source.get("bvid"):
+                video = f"https://www.bilibili.com/video/{source['bvid']}"
+                bits = []
+                if source.get("creator"):
+                    bits.append(f"UP主 {source['creator']}")
+                if source.get("published"):
+                    bits.append(str(source["published"])[:7])
+                if bits:
+                    video += "（" + "，".join(bits) + "）"
+                lines.append("【出处视频（仅用于理解，别照搬）】" + video)
         else:
             # 给用户看：先来源，后用法
             if data["origin"]:
@@ -3434,27 +3647,41 @@ class MemeWiki(Star):
 
     # ---------------- 别名（另一个叫法 → 词库里的标题） ----------------
 
-    @filter.command("别名")
+    @filter.command("梗别名")
     async def alias_cmd(self, event: AstrMessageEvent):
-        """别名管理：/别名 叫法 标题 | /别名 列表 | /别名 删除 叫法"""
-        raw = re.sub(r"^/?别名\s*", "", (event.message_str or "").strip()).strip()
+        """别名管理：/梗别名 叫法 标题 | /梗别名 列表 | /梗别名 删除 叫法"""
+        raw = re.sub(r"^/?梗别名\s*", "", (event.message_str or "").strip()).strip()
         scope = self._scope_of(event)
         if not raw:
             yield event.plain_result(
                 "用法：\n"
-                "/别名 <叫法> <词库标题>   给已有的梗起个别名\n"
-                "/别名 列表                看本群 + 全局\n"
-                "/别名 删除 <叫法>         删掉一条（管理员）\n"
-                "/别名 全局 <叫法> <标题>  记到全局（管理员）\n"
-                "例：/别名 mj MJ　｜　/别名 大电影 Absolute Cinema / 绝对电影感"
+                "/梗别名 <叫法> <词库标题>   给已有的梗起个别名（所有人）\n"
+                "/梗别名 列表                看本群 + 全局\n"
+                "/梗别名 删除 <叫法>         管理员或添加者\n"
+                "/梗别名 全局 <叫法> <标题>  记到全局（管理员）\n"
+                "例：/梗别名 mj MJ　｜　/梗别名 大电影 Absolute Cinema / 绝对电影感"
             )
             return
 
         if raw in ("列表", "list", "清单"):
             group = (self._aliases_groups.get(scope) or {}) if scope else {}
             if not group and not self._aliases:
-                yield event.plain_result("还没设过别名。用 /别名 <叫法> <词库标题> 加一条。")
+                yield event.plain_result("还没设过别名。用 /梗别名 <叫法> <词库标题> 加一条。")
                 return
+
+            def row(label: str, alias: str, value: Any) -> dict:
+                entry = self._alias_entry(value)
+                target = entry.get("target") or ""
+                upload = entry.get("upload") if isinstance(entry.get("upload"), dict) else {}
+                tail = ""
+                if upload.get("state") == "queued":
+                    tail = "（待上传）"
+                elif upload.get("state") == "approved":
+                    tail = "（站方已收录）"
+                elif entry.get("stale"):
+                    tail = "（目标已下架）"
+                return {"label": f"{label} {alias}", "value": f"→ {target}{tail}"}
+
             sections: list[dict] = []
             shown = 0
             if group:
@@ -3463,8 +3690,8 @@ class MemeWiki(Star):
                     {
                         "type": "list",
                         "rows": [
-                            {"label": f"[群] {alias}", "value": f"→ {target}"}
-                            for alias, target in sorted(group.items())[:40]
+                            row("[群]", alias, value)
+                            for alias, value in sorted(group.items())[:40]
                         ],
                     }
                 )
@@ -3475,15 +3702,17 @@ class MemeWiki(Star):
                     {
                         "type": "list",
                         "rows": [
-                            {"label": f"[全局] {alias}", "value": f"→ {target}"}
-                            for alias, target in sorted(self._aliases.items())[: 40 - shown]
+                            row("[全局]", alias, value)
+                            for alias, value in sorted(self._aliases.items())[: 40 - shown]
                         ],
                     }
                 )
                 shown += min(40 - shown, len(self._aliases))
             total = len(group) + len(self._aliases)
             if total > shown:
-                sections.append({"type": "note", "text": f"还有 {total - shown} 条，发 /别名 列表 查看全部。"})
+                sections.append(
+                    {"type": "note", "text": f"还有 {total - shown} 条，发 /梗别名 列表 查看全部。"}
+                )
             spec = {
                 "title": "群别名",
                 "subtitle": "本群别名优先；全局别名所有群可用",
@@ -3503,20 +3732,24 @@ class MemeWiki(Star):
                 alias = alias[2:].strip()
             if not is_global and not scope:
                 is_global = True
-            if not self._may_manage(event, scope):
-                yield event.plain_result(self._refuse_manage())
-                return
             bucket = self._aliases if is_global else self._aliases_bucket(scope)
-            async with self._aliases_lock:
-                existed = alias in bucket
-                target = bucket.pop(alias, "") if existed else ""
-                if existed:
-                    await asyncio.to_thread(self._save_aliases)
-            if not existed:
+            entry = self._alias_entry(bucket.get(alias))
+            if not entry:
                 where = "全局" if is_global else "本群"
                 yield event.plain_result(f"{where}没有「{alias}」这条别名。")
                 return
+            uid, nick = self._sender_identity(event)
+            allowed = self._may_manage(event, scope) or (
+                bool(uid) and str(entry.get("author") or "") == uid
+            )
+            if not allowed:
+                yield event.plain_result(self._refuse_manage())
+                return
+            async with self._aliases_lock:
+                bucket.pop(alias, None)
+                await asyncio.to_thread(self._save_aliases)
             self._invalidate_term_cache()
+            target = entry.get("target") or ""
             logger.info(f"[memewiki] 删除别名: {alias}（原指向 {target}）scope={scope or '-'}")
             yield event.plain_result(
                 f"已删除{'全局' if is_global else '本群'}别名「{alias}」（原来指向「{target}」）。"
@@ -3531,14 +3764,14 @@ class MemeWiki(Star):
         elif not scope:
             is_global = True
         if not raw:
-            yield event.plain_result("还差叫法。格式：/别名 全局 <叫法> <词库标题>")
+            yield event.plain_result("还差叫法。格式：/梗别名 全局 <叫法> <词库标题>")
             return
         parts = raw.split(maxsplit=1)
         alias = parts[0].strip().strip("：:，,")
         target = parts[1].strip() if len(parts) > 1 else ""
         target = target.strip().strip("「」『』\"'“”")
         if not target:
-            yield event.plain_result("还差词库标题。格式：/别名 <叫法> <词库标题>\n例：/别名 mj MJ")
+            yield event.plain_result("还差词库标题。格式：/梗别名 <叫法> <词库标题>\n例：/梗别名 mj MJ")
             return
         if not (1 < len(alias) <= 16):
             yield event.plain_result("叫法要 2–16 个字。")
@@ -3563,7 +3796,12 @@ class MemeWiki(Star):
         bucket = self._aliases if is_global else self._aliases_bucket(scope)
         async with self._aliases_lock:
             existed = alias in bucket
-            bucket[alias] = target
+            bucket[alias] = {
+                "target": target,
+                "author": uid,
+                "author_name": nick,
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
             await asyncio.to_thread(self._save_aliases)
         self._invalidate_term_cache()
         where = "全局" if is_global else "本群"
@@ -3939,6 +4177,14 @@ class MemeWiki(Star):
         if data["tags"]:
             blocks.append(("meta", wrap("、".join(data["tags"][:8]), font_meta, inner),
                            font_meta, (107, 114, 128), 12))
+        also: list[str] = []
+        for name in list(data.get("aliases") or []) + list(data.get("keywords") or []):
+            text = str(name).strip()
+            if text and text != data["title"] and text not in also:
+                also.append(text)
+        if also:
+            blocks.append(("meta", wrap("也叫 " + "、".join(also[:3]), font_small, inner),
+                           font_small, (107, 114, 128), 8))
         if data["origin"]:
             blocks.append(("sec", ["来源"], font_sec, (37, 99, 235), 26))
             blocks.append(("body", wrap(self._clip(data["origin"], 520), font_body, inner),
@@ -3954,6 +4200,19 @@ class MemeWiki(Star):
         if data["extra"]:
             blocks.append(("meta", wrap("相关：" + "、".join(data["extra"]), font_meta, inner),
                            font_meta, (107, 114, 128), 14))
+        source = data.get("source") if isinstance(data.get("source"), dict) else {}
+        bvid = str(source.get("bvid") or "").strip()
+        if bvid:
+            meta = f"出处 {bvid}"
+            if source.get("creator"):
+                meta += f" · UP主 {self._clip(str(source['creator']), 24)}"
+            if source.get("published"):
+                meta += f" · {str(source['published'])[:7]}"
+            blocks.append(("meta", wrap(meta, font_small, inner),
+                           font_small, (156, 163, 175), 14))
+        elif source.get("updated_at"):
+            blocks.append(("meta", [f"收录 {str(source['updated_at'])[:7]}"],
+                           font_small, (156, 163, 175), 14))
 
         footer = data.get("custom") or f"cnmeme.wiki/词条/{data.get('slug', '')}"
         heights = []
@@ -5436,9 +5695,8 @@ class MemeWiki(Star):
             return True
         if word in self._aliases or word in (self._aliases_groups.get(scope) or {}):
             return True
-        if word in set(self._aliases.values()) or word in set(
-            (self._aliases_groups.get(scope) or {}).values()
-        ):
+        aliases = self._effective_aliases(scope)
+        if word in set(aliases.values()):
             return True
         return False
 

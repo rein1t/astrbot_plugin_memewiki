@@ -61,6 +61,10 @@ def _load_main_probes():
         "_sync_today_count",
         "_sync_ts",
         "_extras_enabled", "_source_of", "_hit_exact",
+        "_source_from_item", "_age_label",
+        "_alias_entry", "_aliases_bucket", "_effective_aliases",
+        "_load_aliases", "_save_aliases", "_reconcile_aliases",
+        "_reconcile_aliases_locked", "_render_card",
     }
     wanted_constants = {
         "_EDGE_CHARS", "_AT_MENTION", "_WAKE_WORDS", "_ASK_PATTERN",
