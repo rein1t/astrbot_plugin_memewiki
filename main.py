@@ -320,9 +320,18 @@ def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     return ImageFont.load_default()
 
 
+def _is_bold_face(font) -> bool:
+    """当前字体文件本身是不是粗体面（Noto/微软雅黑粗体等）。"""
+    name = Path(str(getattr(font, "path", "") or "")).name.lower()
+    return (
+        "bold" in name or "heavy" in name or "black" in name
+        or name.endswith(("bd.ttc", "bd.ttf", "bd.otf"))
+    )
+
+
 def _draw_text(draw, xy, text: str, font, fill, bold: bool = False) -> None:
     """粗体优先用真粗体面；没有独立粗体面时用 1px 描边模拟（随包只有常规面）。"""
-    if bold and font is not None:
+    if bold and font is not None and not _is_bold_face(font):
         if bold_is_synthetic():
             draw.text(xy, text, font=font, fill=fill, stroke_width=1, stroke_fill=fill)
             return

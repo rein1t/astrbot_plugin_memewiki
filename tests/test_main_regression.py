@@ -52,7 +52,7 @@ def _load_main_probes():
         "_miss_hint", "_dict_hint", "_entry_text", "_clip", "_source_video_line",
         "_html_to_text",
         "_md_inline_runs", "_md_wrap", "_md_paragraphs",
-        "_font_serif", "_paper_image", "_paper_decor", "_dashed_line",
+        "_font_serif", "_paper_image", "_paper_decor", "_dashed_line", "_is_bold_face",
         "_is_single_digit", "_is_single_alnum",
         "_scope_label", "_annual_data", "_annual_summary", "_archive_conn",
         "_spec_to_text", "_render_doc", "_render_doc_columns", "_help_spec", "_rich",

@@ -37,6 +37,18 @@ class MdParseTests(unittest.TestCase):
             self.assertLessEqual(font.getlength(joined), 60 + 1)
 
 
+class BoldFaceTests(unittest.TestCase):
+    def test_bold_face_detection(self):
+        class _F:
+            def __init__(self, path):
+                self.path = path
+
+        self.assertTrue(Probe._is_bold_face(_F("/usr/share/fonts/NotoSerifCJK-Bold.ttc")))
+        self.assertTrue(Probe._is_bold_face(_F("C:/Windows/Fonts/msyhbd.ttc")))
+        self.assertFalse(Probe._is_bold_face(_F("C:/Windows/Fonts/msyh.ttc")))
+        self.assertFalse(Probe._is_bold_face(_F("assets/fonts/NotoSansSC-Regular.otf")))
+
+
 class PaperStyleTests(unittest.TestCase):
     def test_paper_canvas_has_border_and_grid(self):
         img = Probe._paper_image(300, 200)
