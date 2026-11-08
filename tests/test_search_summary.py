@@ -35,6 +35,12 @@ class SearchSummaryTests(unittest.IsolatedAsyncioTestCase):
     async def test_summarize_rejects_unstructured_reply(self):
         self.p._pick_gate_provider = lambda: _FakeProvider("就是很好笑")
         self.assertEqual(await self.p._summarize_search("梗", "原文"), "")
+    async def test_summarize_accepts_explicit_no_source(self):
+        provider = _FakeProvider("来源：无\n用法：这个词在群里通常只是随口应一声，没有稳定的梗义。")
+        self.p._pick_gate_provider = lambda: provider
+        text = await self.p._summarize_search("应声", "搜索结果没有可靠出处")
+        self.assertIn("来源：无", text)
+
 
     async def test_archive_summary_uses_llm_when_available(self):
         captured = []
@@ -46,7 +52,7 @@ class SearchSummaryTests(unittest.IsolatedAsyncioTestCase):
 
         self.p._summarize_search = fake_summary
         await self.p._archive_search_summary("词", "原始搜索摘要", "g1")
-        self.assertEqual(captured, [("词", "来源：测试来源\n用法：测试用法，够长够长够长够长。", "search")])
+        self.assertEqual(captured, [("词", "来源：测试来源\n用法：测试用法，够长够长够长够长。", "llm")])
 
     async def test_archive_summary_falls_back_to_humanized(self):
         captured = []

@@ -147,6 +147,7 @@
     <button data-tab="ranking">梗榜</button>
     <button data-tab="archive">档案</button>
     <button data-tab="sync">同步</button>
+    <button data-tab="groupnames">群名</button>
     <button data-tab="settings">设置</button>
   </div>
 
@@ -160,6 +161,7 @@
       <div class="card"><div class="k">今日未收录</div><div class="v" id="todayMiss">–</div><div class="h">闸门拦截 <span id="todayGate">0</span></div></div>
       <div class="card"><div class="k">今日注入字数</div><div class="v" id="todayChars">–</div><div class="h">按注入块累计</div></div>
       <div class="card"><div class="k">待审候选</div><div class="v" id="dashCandidates">–</div><div class="h">需管理员采纳</div></div>
+      <div class="card"><div class="k">今日同步</div><div class="v" id="todaySync">–</div><div class="h" id="todaySyncHint">词条</div></div>
     </div>
     <div class="panel" style="margin-top:14px;">
       <h2>近 14 天预查趋势</h2>
@@ -293,6 +295,10 @@
         <div class="field" style="flex:0 0 auto;"><button id="arcReset">清空搜索</button></div>
       </div>
       <div class="hint">档案是联网搜到后留下的内容，可人工修正；改完立即生效，不需要重启。删除只在面板里删这一条。</div>
+      <div class="row" style="margin-top:10px;">
+        <div class="field" style="flex:0 0 auto;"><button class="primary" id="arcSummarize">一键 LLM 总结</button></div>
+        <div class="field" style="flex:1 1 320px;"><div class="hint" id="arcSummaryStatus">把联网原文整理成「来源（怎么演化）+ 用法」，不覆盖人工编辑。</div></div>
+      </div>
       <div class="status" id="arcStatus"></div>
     </div>
     <div class="panel">
@@ -322,6 +328,20 @@
       <h3>本次日志</h3>
       <div class="log" id="syncLog">（无）</div>
       <div class="hint">同步在后台跑，面板会轮询状态；900 秒超时会杀掉子进程并保留旧库，失败不影响机器人正常回复。</div>
+    </div>
+  </div>
+
+  <!-- 群名 -->
+  <div class="view" id="view-groupnames">
+    <div class="panel">
+      <h2>群显示名</h2>
+      <div class="hint">这里是插件里显示的群名，不改 QQ 群名。留空即清除自定义名，回到「群 编号」或自动群名。修改后顶部作用域和年报会跟着变。</div>
+      <div class="tableWrap" style="margin-top:10px;">
+        <table><thead><tr><th style="width:260px">作用域</th><th style="width:120px">自动名</th><th>显示名</th><th style="width:150px"></th></tr></thead>
+        <tbody id="groupNameBody"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody></table>
+      </div>
+      <div class="status" id="groupNameStatus"></div>
+      <div class="hint">也可以由群管理员在群里发 /梗群名 设置。</div>
     </div>
   </div>
 
@@ -521,6 +541,7 @@
     else if (tab === "ranking") loadRanking();
     else if (tab === "archive") loadArchive();
     else if (tab === "sync") loadSync();
+    else if (tab === "groupnames") loadGroupNames();
     else if (tab === "settings") loadSettings();
   }
 
@@ -560,6 +581,10 @@
           '<span style="width:52px;text-align:right;">' + (r.hits || 0) + " 次</span></div>";
       }).join("") : '<div class="empty">这几天还没捕捉到梗，多聊点带梗的。</div>';
       var sync = payload.sync || {};
+      $("todaySync").textContent = sync.today_count == null ? "0" : sync.today_count;
+      $("todaySyncHint").textContent = sync.last_sync_count
+        ? "上次 " + sync.last_sync_count + " 条"
+        : "今天还没有同步";
       $("dashSync").innerHTML = sync.running
         ? "正在更新词库…"
         : "上次更新：" + fmtTime(sync.last_sync_at) + "（rc " + (sync.last_sync_rc == null ? "–" : sync.last_sync_rc) + "）";
@@ -969,8 +994,9 @@
       $("arcBody").innerHTML = items.length ? items.map(function (it, idx) {
         var badge = it.status === "ok" ? '<span class="badge ok">ok</span>' : '<span class="badge miss">miss</span>';
         var preview = it.hint ? esc(String(it.hint).slice(0, 120)) : '<span class="hint">（空）</span>';
+        var srcLabel = it.source === "manual" ? "人工" : (it.source === "llm" ? "LLM 整理" : (it.source === "search" ? "联网" : (it.source || "–")));
         return '<tr data-idx="' + idx + '"><td class="name">' + esc(it.term) + '</td><td>' + badge + '</td>' +
-          '<td class="meta">' + esc(it.source || "–") + '</td><td class="meta">' + (it.hits || 0) + " / " + (it.searches || 0) + '</td>' +
+          '<td class="meta">' + esc(srcLabel) + '</td><td class="meta">' + (it.hits || 0) + " / " + (it.searches || 0) + '</td>' +
           '<td class="meta">' + esc(fmtTime(it.updated_at)) + '</td><td>' + preview + '</td>' +
           '<td><button class="mini arc-edit" data-idx="' + idx + '">编辑</button> ' +
           '<button class="mini del arc-del" data-term="' + esc(it.term) + '">删除</button></td></tr>';
@@ -998,6 +1024,47 @@
   });
   $("arcNext").addEventListener("click", function () {
     if (archivePage < archivePages) { archivePage += 1; loadArchive(); }
+  });
+
+  var arcSummaryTimer = null;
+  function stopArcSummaryPoll() {
+    if (arcSummaryTimer) { clearInterval(arcSummaryTimer); arcSummaryTimer = null; }
+  }
+  async function pollArcSummary() {
+    try {
+      var p = unwrap(await api("GET", "archive/summarize/status"));
+      var total = p.total || 0;
+      var processed = p.processed || 0;
+      var text = p.running
+        ? "整理中… " + processed + " / " + total + (p.current ? "（" + p.current + "）" : "")
+        : "已结束：成功 " + (p.done || 0) + " 条，失败 " + (p.failed || 0) + " 条" + (p.error ? "；" + p.error : "");
+      $("arcSummaryStatus").textContent = text;
+      if (!p.running) {
+        stopArcSummaryPoll();
+        $("arcSummarize").disabled = false;
+        await loadArchive();
+      }
+    } catch (e) {
+      $("arcSummaryStatus").textContent = "读取进度失败：" + (e.message || e);
+    }
+  }
+  $("arcSummarize").addEventListener("click", async function () {
+    this.disabled = true;
+    $("arcSummaryStatus").textContent = "启动中…";
+    try {
+      var p = unwrap(await api("POST", "archive/summarize", {}));
+      if (p && p.status === "busy") {
+        $("arcSummaryStatus").textContent = "已经在整理中…";
+      } else if (p && p.status === "error") {
+        throw new Error(p.message || "启动失败");
+      }
+      stopArcSummaryPoll();
+      arcSummaryTimer = setInterval(pollArcSummary, 1500);
+      await pollArcSummary();
+    } catch (e) {
+      this.disabled = false;
+      $("arcSummaryStatus").textContent = "启动失败：" + (e.message || e);
+    }
   });
 
   $("arcBody").addEventListener("click", function (ev) {
@@ -1095,6 +1162,61 @@
   $("syncRun").addEventListener("click", function () { startSync(false); });
   $("syncFull").addEventListener("click", function () { startSync(true); });
   $("syncRefresh").addEventListener("click", loadSync);
+
+  /* ---------------- 群显示名 ---------------- */
+
+  async function loadGroupNames() {
+    try {
+      $("groupNameBody").innerHTML = '<tr><td colspan="4" class="empty">加载中…</td></tr>';
+      var payload = unwrap(await api("GET", "scopes"));
+      var items = (payload.items || []).filter(function (it) { return it.scope; });
+      $("groupNameBody").innerHTML = items.length ? items.map(function (it) {
+        return '<tr data-scope="' + esc(it.scope) + '">' +
+          '<td class="meta">' + esc(it.scope) + '</td>' +
+          '<td class="meta">' + esc(it.auto_label || "–") + '</td>' +
+          '<td><input class="edit-input gn-input" maxlength="32" value="' + esc(it.group_name || "") + '" placeholder="' + esc(it.auto_label || it.label || "群 " + String(it.scope).split(":").pop()) + '" /></td>' +
+          '<td><button class="mini primary gn-save">保存</button> ' +
+          '<button class="mini gn-clear"' + (it.group_name ? "" : " disabled") + '>清除</button></td></tr>';
+      }).join("") : '<tr><td colspan="4" class="empty">还没有出现过群消息</td></tr>';
+    } catch (e) {
+      $("groupNameBody").innerHTML = '<tr><td colspan="4" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
+    }
+  }
+  $("groupNameBody").addEventListener("click", async function (ev) {
+    var row = ev.target.closest("tr[data-scope]");
+    if (!row) return;
+    var scopeValue = row.getAttribute("data-scope");
+    var input = row.querySelector(".gn-input");
+    var save = ev.target.closest("button.gn-save");
+    var clear = ev.target.closest("button.gn-clear");
+    if (save) {
+      save.disabled = true;
+      try {
+        var p = unwrap(await api("POST", "group-name", { scope: scopeValue, label: input.value.trim() }));
+        if (p && p.status === "error") throw new Error(p.message || "保存失败");
+        setStatus($("groupNameStatus"), "群名已保存", "ok");
+        await loadScopes();
+        await loadGroupNames();
+      } catch (e) {
+        setStatus($("groupNameStatus"), "保存失败：" + (e.message || e), "err");
+        save.disabled = false;
+      }
+      return;
+    }
+    if (clear) {
+      confirmInline(clear, async function () {
+        try {
+          var p = unwrap(await api("POST", "group-name", { scope: scopeValue, label: "" }));
+          if (p && p.status === "error") throw new Error(p.message || "清除失败");
+          setStatus($("groupNameStatus"), "已清除自定义群名", "ok");
+          await loadScopes();
+          await loadGroupNames();
+        } catch (e) {
+          setStatus($("groupNameStatus"), "清除失败：" + (e.message || e), "err");
+        }
+      });
+    }
+  });
 
   /* ---------------- 设置 / 年报 ---------------- */
 
@@ -1198,7 +1320,7 @@
     try {
       await loadScopes();
       var hashTab = String(location.hash || "").replace(/^#/, "");
-      var known = ["dashboard", "terms", "aliases", "candidates", "blocked", "ranking", "archive", "sync", "settings"];
+      var known = ["dashboard", "terms", "aliases", "candidates", "blocked", "ranking", "archive", "sync", "groupnames", "settings"];
       activate(known.indexOf(hashTab) >= 0 ? hashTab : "dashboard");
     } catch (e) {
       flash("初始化失败：" + (e.message || e), "err");

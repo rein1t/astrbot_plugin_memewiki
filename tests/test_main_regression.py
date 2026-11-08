@@ -56,6 +56,9 @@ def _load_main_probes():
         "_archive_page", "_archive_search_summary", "_summarize_search",
         "_schedule_search_summary", "_find", "_local_lookup", "_search_online",
         "_pick_gate_provider", "_group_label", "_set_group_label", "_candidate_rename", "_scope_overview",
+        "_worth_search", "_archive_summary_rows", "_run_archive_summary",
+        "_api_archive_summarize", "_api_archive_summarize_status", "_summary_hint_usable",
+        "_sync_today_count",
     }
     wanted_constants = {
         "_EDGE_CHARS", "_AT_MENTION", "_WAKE_WORDS", "_ASK_PATTERN",
@@ -66,6 +69,7 @@ def _load_main_probes():
         "_CJK_RUN", "_ASCII_RUN", "_CANDIDATE_STOP", "_CANDIDATE_REPEAT",
         "_CANDIDATE_PUNCT",
         "_STYLE_LABELS", "_HELP_SECTIONS", "_LEGACY_CONFIG", "_LEGACY_MISSING",
+        "_SOCIAL_PHRASES", "_ARCHIVE_JUNK",
     }
     helpers = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted_methods]
     module_classes = [

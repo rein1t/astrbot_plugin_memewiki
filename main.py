@@ -476,6 +476,17 @@ class MemeWiki(Star):
         self._stats_task: asyncio.Task | None = None
         self._stats_flushing = False
         self._summary_tasks: dict[tuple[str, str], asyncio.Task] = {}
+        self._archive_summary_task: asyncio.Task | None = None
+        self._archive_summary_state: dict = {
+            "running": False,
+            "total": 0,
+            "done": 0,
+            "failed": 0,
+            "current": "",
+            "started_at": 0.0,
+            "finished_at": 0.0,
+            "error": "",
+        }
         self._state: dict = {}
         self._load_state()
         self._migrate_legacy_data()
@@ -550,6 +561,8 @@ class MemeWiki(Star):
             ("/astrbot_plugin_memewiki/archive", self._api_archive, ["GET"], "检索档案"),
             ("/astrbot_plugin_memewiki/archive/save", self._api_archive_save, ["POST"], "编辑档案"),
             ("/astrbot_plugin_memewiki/archive/delete", self._api_archive_delete, ["POST"], "删除档案"),
+            ("/astrbot_plugin_memewiki/archive/summarize", self._api_archive_summarize, ["POST"], "一键整理档案"),
+            ("/astrbot_plugin_memewiki/archive/summarize/status", self._api_archive_summarize_status, ["GET"], "整理档案进度"),
         ]
         for route, handler, methods, desc in routes:
             try:
@@ -581,6 +594,8 @@ class MemeWiki(Star):
                 if key:
                     out[key] = {
                         "label": str(row["label"] or ""),
+                        "auto_label": str(row["label"] or ""),
+                        "group_name": "",
                         "last_seen": float(row["last_seen"] or 0),
                         "msg_count": int(row["msg_count"] or 0),
                         "count": 0,
@@ -588,13 +603,30 @@ class MemeWiki(Star):
             for row in conn.execute("SELECT scope, label FROM group_labels").fetchall():
                 key = str(row["scope"] or "")
                 if key and row["label"]:
-                    out.setdefault(
-                        key, {"label": "", "last_seen": 0.0, "msg_count": 0, "count": 0}
-                    )["label"] = str(row["label"])[:32]
+                    entry = out.setdefault(
+                        key,
+                        {
+                            "label": "",
+                            "auto_label": "",
+                            "group_name": "",
+                            "last_seen": 0.0,
+                            "msg_count": 0,
+                            "count": 0,
+                        },
+                    )
+                    entry["group_name"] = str(row["label"])[:32]
+                    entry["label"] = entry["group_name"]
             for row in conn.execute("SELECT DISTINCT scope FROM blocked").fetchall():
                 key = str(row["scope"] or "")
                 if key and key not in out:
-                    out[key] = {"label": "", "last_seen": 0.0, "msg_count": 0, "count": 0}
+                    out[key] = {
+                        "label": "",
+                        "auto_label": "",
+                        "group_name": "",
+                        "last_seen": 0.0,
+                        "msg_count": 0,
+                        "count": 0,
+                    }
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[memewiki] 读取群概览失败: {exc}")
         finally:
@@ -603,12 +635,30 @@ class MemeWiki(Star):
         for key, bucket in self._user_terms_groups.items():
             if key:
                 entry = out.setdefault(
-                    key, {"label": "", "last_seen": 0.0, "msg_count": 0, "count": 0}
+                    key,
+                    {
+                        "label": "",
+                        "auto_label": "",
+                        "group_name": "",
+                        "last_seen": 0.0,
+                        "msg_count": 0,
+                        "count": 0,
+                    },
                 )
                 entry["count"] = len(bucket or {})
         for key in self._aliases_groups:
             if key:
-                out.setdefault(key, {"label": "", "last_seen": 0.0, "msg_count": 0, "count": 0})
+                out.setdefault(
+                    key,
+                    {
+                        "label": "",
+                        "auto_label": "",
+                        "group_name": "",
+                        "last_seen": 0.0,
+                        "msg_count": 0,
+                        "count": 0,
+                    },
+                )
         return out
 
     async def _api_scopes(self):
@@ -621,6 +671,8 @@ class MemeWiki(Star):
                 {
                     "scope": scope,
                     "label": entry.get("label") or self._scope_label(scope),
+                    "group_name": str(entry.get("group_name") or ""),
+                    "auto_label": str(entry.get("auto_label") or ""),
                     "count": int(entry.get("count") or 0),
                     "msg_count": int(entry.get("msg_count") or 0),
                     "last_seen": float(entry.get("last_seen") or 0),
@@ -875,6 +927,26 @@ class MemeWiki(Star):
             )
         return out
 
+    @staticmethod
+    def _sync_today_count(last_sync_at: Any, last_sync_count: int) -> int:
+        """只有今天成功同步过，才把上次的词条数算进「今日同步」。"""
+        if not last_sync_at:
+            return 0
+        try:
+            if isinstance(last_sync_at, (int, float)):
+                ts = float(last_sync_at)
+            else:
+                text = str(last_sync_at).strip()
+                try:
+                    ts = float(text)
+                except ValueError:
+                    ts = datetime.strptime(text[:19], "%Y-%m-%d %H:%M:%S").timestamp()
+            if _day_str(ts) != _day_str():
+                return 0
+        except Exception:  # noqa: BLE001
+            return 0
+        return int(last_sync_count or 0)
+
     async def _api_stats(self):
         scope = _valid_scope(str(request.args.get("scope") or ""))
         try:
@@ -921,6 +993,9 @@ class MemeWiki(Star):
             "candidate": self._candidate_on(scope),
             "manage_admin_only": self._manage_only(scope),
         }
+        last_sync_at = self._state.get("last_sync_at")
+        last_sync_count = int(self._state.get("last_sync_count") or 0)
+        today_sync_count = self._sync_today_count(last_sync_at, last_sync_count)
         return jsonify(
             {
                 "status": "ok",
@@ -938,8 +1013,10 @@ class MemeWiki(Star):
                 "candidates": candidate_count,
                 "settings": settings,
                 "sync": {
-                    "last_sync_at": self._state.get("last_sync_at"),
+                    "last_sync_at": last_sync_at,
                     "last_sync_rc": self._state.get("last_sync_rc"),
+                    "last_sync_count": last_sync_count,
+                    "today_count": today_sync_count,
                     "running": bool(self._sync_state.get("running")),
                 },
             }
@@ -1214,6 +1291,109 @@ class MemeWiki(Star):
             return jsonify({"status": "error", "message": f"没有「{term}」这条档案"}), 404
         logger.info(f"[memewiki] WebUI 删除档案: {term}")
         return jsonify({"status": "ok", "term": term})
+
+    def _archive_summary_rows(self) -> list[tuple[str, str]]:
+        """一键整理的范围：有内容的 ok 档案，人工编辑过的不动。"""
+        conn = None
+        try:
+            conn = self._archive_conn()
+            rows = conn.execute(
+                "SELECT term, hint FROM archive"
+                " WHERE status = 'ok' AND length(trim(hint)) >= 20"
+                " AND (source IS NULL OR source <> 'manual')"
+                " ORDER BY updated_at ASC, term ASC"
+            ).fetchall()
+            return [(str(r[0]), str(r[1])) for r in rows]
+        except sqlite3.Error as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 读取待整理档案失败: {exc}")
+            return []
+        finally:
+            if conn is not None:
+                conn.close()
+
+    async def _run_archive_summary(self) -> None:
+        state = self._archive_summary_state
+        try:
+            rows = await asyncio.to_thread(self._archive_summary_rows)
+            state.update({"total": len(rows), "done": 0, "failed": 0, "error": ""})
+            for term, hint in rows:
+                state["current"] = term
+                summary = ""
+                try:
+                    summary = await self._summarize_search(term, hint)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(f"[memewiki] 整理档案失败: {term}: {exc}")
+                if summary and self._summary_hint_usable(summary):
+                    try:
+                        await asyncio.to_thread(self._archive_put, term, summary, "llm")
+                        state["done"] += 1
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(f"[memewiki] 整理档案写入失败: {term}: {exc}")
+                        state["failed"] += 1
+                else:
+                    state["failed"] += 1
+                await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            state["error"] = "已取消"
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 一键整理档案失败: {exc}")
+            state["error"] = str(exc)
+        finally:
+            state["running"] = False
+            state["current"] = ""
+            state["finished_at"] = time.time()
+
+    async def _api_archive_summarize(self):
+        state = self._archive_summary_state
+        task = self._archive_summary_task
+        if state.get("running") or (task is not None and not task.done()):
+            return jsonify({"status": "busy", "message": "正在整理，请稍等"}), 409
+        if self._pick_gate_provider() is None:
+            return jsonify({"status": "error", "message": "没有可用的模型 provider"}), 400
+        state.update(
+            {
+                "running": True,
+                "total": 0,
+                "done": 0,
+                "failed": 0,
+                "current": "",
+                "started_at": time.time(),
+                "finished_at": 0.0,
+                "error": "",
+            }
+        )
+        self._archive_summary_task = asyncio.create_task(self._run_archive_summary())
+        return jsonify({"status": "started"})
+
+    async def _api_archive_summarize_status(self):
+        state = self._archive_summary_state
+        total = int(state.get("total") or 0)
+        done = int(state.get("done") or 0) + int(state.get("failed") or 0)
+        return jsonify(
+            {
+                "status": "ok",
+                "running": bool(state.get("running")),
+                "total": total,
+                "done": int(state.get("done") or 0),
+                "failed": int(state.get("failed") or 0),
+                "processed": done,
+                "current": str(state.get("current") or ""),
+                "started_at": state.get("started_at"),
+                "finished_at": state.get("finished_at"),
+                "error": str(state.get("error") or ""),
+            }
+        )
+
+    def _summary_hint_usable(self, hint: str) -> bool:
+        text = (hint or "").strip()
+        if "来源" not in text or "用法" not in text:
+            return False
+        if len(text) < 20 and "来源：无" not in text:
+            return False
+        return not bool(self._ARCHIVE_JUNK.search(text))
 
     # ---------------- 每天自动同步 / 手动更新 ----------------
 
@@ -2003,6 +2183,15 @@ class MemeWiki(Star):
                     asyncio.gather(*summary_tasks, return_exceptions=True), timeout=5
                 )
         self._summary_tasks = {}
+        archive_task = getattr(self, "_archive_summary_task", None)
+        if archive_task is not None and not archive_task.done():
+            archive_task.cancel()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(
+                    asyncio.gather(archive_task, return_exceptions=True), timeout=5
+                )
+        if isinstance(getattr(self, "_archive_summary_state", None), dict):
+            self._archive_summary_state["running"] = False
         stats_task = getattr(self, "_stats_task", None)
         if stats_task is not None and not stats_task.done():
             stats_task.cancel()
@@ -3786,7 +3975,14 @@ class MemeWiki(Star):
     _CHAT_EXACT = {
         "666", "6666", "test", "测试", "不是", "是的", "好的", "好吧", "可以", "确定",
         "收到", "谢谢", "晚安", "早安", "嘿嘿", "嘻嘻", "哈哈", "在吗", "在不在", "草",
+        # 2026-11 线上实测：这些口语被当成短词送进联网预查，白等一次还写进档案。
+        "你好", "您好", "大家好", "晚上好", "早上好", "中午好", "下午好", "晚安", "早安",
+        "拜拜", "再见", "谢谢", "谢谢你", "谢谢你啊", "谢谢您", "多谢", "感谢", "辛苦了",
+        "求求你了", "求求你惹", "求求你了嘛", "求求你", "求求", "拜托", "拜托了",
+        "我认", "我认了", "认了", "嗯嗯", "哦哦", "好的好的", "行行行", "没事没事", "没关系",
     }
+    # 只做精确匹配：这些是寒暄/道谢/求人，不是梗；不要用子串规则误伤正常词条。
+    _SOCIAL_PHRASES = frozenset(_CHAT_EXACT)
     _DEREF_PATTERN = re.compile(r"^(右边|左边|上面|下面|这个|那个|这里|那里|这是|那是)")
     _SENTQ_PATTERN = re.compile(
         r"怎么样|为什么|是不是|能不能|有没有|要不要|多少|了吗|了没|在哪|什么呀|咋办"
@@ -4455,11 +4651,14 @@ class MemeWiki(Star):
         if provider is None:
             return ""
         prompt = (
-            f"词条：{query}\n"
-            "下面是联网搜索结果。请整理成给群聊机器人用的资料，只保留与该词条直接相关的内容：\n"
-            "来源：2-4 个来源名称或站点（不要堆 URL）\n"
-            "用法：这个梗是什么意思、通常在什么语境下用（100-200 字）\n"
-            "要求：不要编造；搜索里没有明确出处的，写「未找到明确出处」；总字数不超过 500。\n\n"
+            "你在整理一个网络梗的资料，供群聊机器人直接使用。\n"
+            "不要复述词条名称，不要列网站/链接，不要写「以下是」。\n"
+            "按两行输出：\n"
+            "来源：这个词是怎么演化出来的——最早形态、谐音/缩写、事件由头、怎么扩散开；100-200 字。\n"
+            "如果搜索资料里没有可靠说法，只写「来源：无」。\n"
+            "用法：群里怎么用、什么语境、什么语气；80-150 字。\n"
+            "总字数不超过 500。不要编造。\n\n"
+            f"参考词条（仅用于理解，不要写进输出）：{query}\n"
             f"搜索结果：\n{ref[:4000]}"
         )
         try:
@@ -4480,7 +4679,17 @@ class MemeWiki(Star):
             return ""
         text = (getattr(resp, "completion_text", "") or "").strip()
         text = re.sub(r"^```[a-zA-Z]*\s*|```$", "", text).strip()
-        if "来源" not in text or "用法" not in text or len(text) < 40:
+        # 模型偶尔会把词条名抄在开头；档案表格本身已经有「词」列，这里剥掉。
+        text = re.sub(
+            r"^\s*(?:词条[:：]\s*)?[「『\"']?" + re.escape(query) + r"[」』\"']?\s*[:：]\s*",
+            "",
+            text,
+            count=1,
+        ).strip()
+        if "来源" not in text or "用法" not in text:
+            return ""
+        # 「来源：无」是明确的“查不到演化”结论，不按低质量摘要丢弃。
+        if len(text) < 40 and "来源：无" not in text:
             return ""
         return text[:1200]
 
@@ -4491,10 +4700,16 @@ class MemeWiki(Star):
             logger.debug(f"[memewiki] 联网档案后台任务异常: {exc}")
             summary = ""
         hint = summary or ref
-        if not self._archive_hint_usable(query, hint):
+        if summary:
+            if not self._summary_hint_usable(summary):
+                summary = ""
+                hint = ref
+        if not summary and not self._archive_hint_usable(query, hint):
+            return
+        if not hint.strip():
             return
         try:
-            await asyncio.to_thread(self._archive_put, query, hint, "search")
+            await asyncio.to_thread(self._archive_put, query, hint, "llm" if summary else "search")
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 联网档案后台写入失败: {exc}")
             return
@@ -5989,6 +6204,11 @@ class MemeWiki(Star):
         """
         text = (raw or "").strip()
         q = (query or "").strip()
+
+        # 寒暄、道谢、求人、应声：先在确定性规则里拦掉，别进联网、别进档案。
+        # 线上曾把「谢谢你 / 求求你了 / 我认 / 晚上好 / 你好」写成联网档案。
+        if q in self._SOCIAL_PHRASES or text in self._SOCIAL_PHRASES:
+            return False
 
         # 明确在问梗：命中这些词就当场查。但「包含即放行」要加个闸——
         # 整句口语里顺手带一句「什么意思」不算在问梗，交给模型层判断。
