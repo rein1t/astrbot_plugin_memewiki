@@ -77,6 +77,52 @@ class RankingBufferTests(unittest.TestCase):
         self.assertEqual(hits.get("飞八分钱"), 1)
         self.assertEqual(hits.get("早八"), 2)   # 老八 → 早八，同一词只算一次
 
+    def test_single_alnum_counts_only_when_alone(self):
+        self.p._titles = {"6": "a", "飞八分钱": "b"}
+        self.p._titles_cache = None
+        self.p._titles_lower_cache = None
+        self.p._slang = {"给": "群里的话"}
+        self.p._user_terms = {"批": "批话"}
+        self.p._trie = None
+        self.p._trie_ready = False
+        self.p._scope_tries = {}
+        self.p._trie = self.p._trie_terms_for("g1")[0]
+        self.p._trie_ready = True
+        self.p._scope_tries["g1"] = self.p._trie_terms_for("g1")[1]
+        self.p._buffer_ranking("g1", "6")
+        self.p._buffer_ranking("g1", "我6点下班")
+        self.p._buffer_ranking("g1", "给 批 飞八分钱")
+        hits = {term: n for (_scope, term, _day), n in self.p._rank_buffer.items()}
+        self.assertEqual(hits.get("6"), 1)   # 单独发才算
+        self.assertNotIn("给", hits)
+        self.assertNotIn("批", hits)
+        self.assertEqual(hits.get("飞八分钱"), 1)
+
+    def test_ranking_rows_hide_non_wiki_terms_keep_single_alnum(self):
+        self.p._titles = {"6": "a", "飞八分钱": "b"}
+        self.p._titles_cache = None
+        self.p._titles_lower_cache = None
+        self.p._community().close()  # 触发建表
+        conn = sqlite3.connect(self.p._community_path)
+        try:
+            with conn:
+                for term, hits in (("6", 100), ("黑话词", 50), ("飞八分钱", 3)):
+                    conn.execute(
+                        "INSERT INTO term_daily(scope, term, day, hits) VALUES('g1',?,?,?)",
+                        (term, Probe._day_str(), hits),
+                    )
+                    conn.execute(
+                        "INSERT INTO term_meta(scope, term, first_ts, last_ts, total)"
+                        " VALUES('g1',?,?,?,?)",
+                        (term, 0, 0, hits),
+                    )
+        finally:
+            conn.close()
+        rows, total, terms = self.p._ranking_rows("g1", 7)
+        self.assertEqual([row["term"] for row in rows], ["6", "飞八分钱"])
+        self.assertEqual(total, 103)
+        self.assertEqual(terms, 2)
+
     def test_flush_writes_daily_meta_and_group_seen(self):
         self.p._note_group_seen("g1", FakeGroupEvent())
         self.p._note_group_seen("g1", FakeGroupEvent())
@@ -103,6 +149,35 @@ class RankingBufferTests(unittest.TestCase):
         self.assertTrue(rows[0]["new"])
         self.assertEqual(total, 2)
         self.assertEqual(terms, 2)
+
+
+class SingleDigitTests(unittest.TestCase):
+    def test_only_single_digit_is_rejected(self):
+        f = Probe._is_single_digit
+        self.assertTrue(f("6"))
+        self.assertTrue(f(" 6 "))
+        self.assertTrue(f("６"))       # 全角
+        self.assertFalse(f("66"))
+        self.assertFalse(f("666"))
+        self.assertFalse(f("六"))
+        self.assertFalse(f("v"))
+        self.assertFalse(f(""))
+
+
+class SingleAlnumTests(unittest.TestCase):
+    def test_only_single_digit_or_ascii_letter(self):
+        f = Probe._is_single_alnum
+        self.assertTrue(f("6"))
+        self.assertTrue(f(" 6 "))
+        self.assertTrue(f("６"))       # 全角数字
+        self.assertTrue(f("a"))
+        self.assertTrue(f(" Z "))
+        self.assertFalse(f("66"))
+        self.assertFalse(f("ab"))
+        self.assertFalse(f("六"))
+        self.assertFalse(f("梗"))
+        self.assertFalse(f(""))
+        self.assertFalse(f("a6"))
 
 
 if __name__ == "__main__":

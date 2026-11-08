@@ -130,7 +130,7 @@
   <div class="topbar">
     <div>
       <h1>梗百科</h1>
-      <div class="sub">群隔离词条、梗榜、候选、检索档案与常用设置，都在这里。</div>
+      <div class="sub">群隔离词条、梗榜、检索档案与常用设置，都在这里。</div>
     </div>
     <div class="scopeBox">
       <label for="scope">作用域</label>
@@ -142,7 +142,6 @@
     <button data-tab="dashboard" class="active">仪表盘</button>
     <button data-tab="terms">黑话</button>
     <button data-tab="aliases">别名</button>
-    <button data-tab="candidates">候选</button>
       <button data-tab="ranking">梗榜</button>
     <button data-tab="archive">档案</button>
     <button data-tab="sync">同步</button>
@@ -159,32 +158,25 @@
       <div class="card"><div class="k">检索档案</div><div class="v" id="arcTotal">–</div><div class="h" id="arcHint">ok / miss</div></div>
       <div class="card"><div class="k">今日预查</div><div class="v" id="todayPrefetch">–</div><div class="h" id="todayBreak">本地 / 联网</div></div>
       <div class="card"><div class="k">本地命中率</div><div class="v" id="todayRate">–</div><div class="h" id="todayRateHint">联网 0 次</div></div>
-      <div class="card"><div class="k">今日未收录</div><div class="v" id="todayMiss">–</div><div class="h">闸门拦截 <span id="todayGate">0</span></div></div>
       <div class="card"><div class="k">今日注入字数</div><div class="v" id="todayChars">–</div><div class="h">按注入块累计</div></div>
-      <div class="card"><div class="k">待审候选</div><div class="v" id="dashCandidates">–</div><div class="h">需管理员采纳</div></div>
       <div class="card"><div class="k">今日同步</div><div class="v" id="todaySync">–</div><div class="h" id="todaySyncHint">词条</div></div>
     </div>
-    <div class="panel" style="margin-top:14px;">
-      <h2>近 14 天预查趋势</h2>
-      <div class="trend" id="trend"></div>
-      <div class="hint">蓝柱 = 预查次数（含本地命中与联网），悬停看每天明细。</div>
-    </div>
-    <div class="row" style="gap:14px;">
-      <div class="panel" style="flex:1 1 460px;">
-        <h2>本群梗榜 <span class="badge" id="dashRankPeriod">近 7 天</span></h2>
-        <div id="dashRank"></div>
+    <div class="row" style="gap:14px;margin-top:14px;">
+      <div class="panel" style="flex:2 1 520px;margin-top:0;">
+        <h2>近 14 天预查趋势</h2>
+        <div class="trend" id="trend"></div>
+        <div class="hint">蓝柱 = 预查次数（含本地命中与联网），悬停看每天明细。</div>
       </div>
-      <div class="panel" style="flex:1 1 300px;">
+      <div class="panel" style="flex:1 1 280px;margin-top:0;">
         <h2>同步状态</h2>
         <div id="dashSync" class="hint">读取中…</div>
         <div class="hint">词库更新会自动热加载，不需要重启。</div>
       </div>
     </div>
     <div class="row" style="gap:14px;">
-      <div class="panel" style="flex:1 1 300px;">
-        <h2>黑话候选 <span class="badge" id="dashCandCount">0</span></h2>
-        <div class="hint" id="dashCandHint">阈值：6 次 / 2 天</div>
-        <div id="dashCandTop" class="hint">选一个群后显示。</div>
+      <div class="panel" style="flex:1 1 460px;">
+        <h2>本群梗榜 <span class="badge" id="dashRankPeriod">近 7 天</span></h2>
+        <div id="dashRank"></div>
       </div>
       <div class="panel" style="flex:1 1 300px;">
         <h2>最常查不到 Top 5</h2>
@@ -238,19 +230,6 @@
         <table><thead><tr><th style="width:200px">叫法</th><th>指向的标题</th><th style="width:120px"></th></tr></thead>
         <tbody id="aliasBody"><tr><td colspan="3" class="empty">加载中…</td></tr></tbody></table>
       </div>
-    </div>
-  </div>
-
-  <!-- 候选 -->
-  <div class="view" id="view-candidates">
-    <div class="panel">
-      <h2>自动挖出的候选 <span class="badge" id="candCount">0</span></h2>
-      <div class="hint" id="candHint">列出全部群的全部候选，不按次数/天数门槛过滤；可直接在表里采纳或忽略。</div>
-      <div class="tableWrap">
-        <table><thead><tr><th style="width:110px">群号</th><th style="width:150px">群昵称</th><th style="width:120px">词</th><th style="width:70px">次数</th><th style="width:70px">天数</th><th>含义</th><th style="width:230px"></th></tr></thead>
-        <tbody id="candBody"><tr><td colspan="7" class="empty">加载中…</td></tr></tbody></table>
-      </div>
-      <div class="status" id="candStatus"></div>
     </div>
   </div>
 
@@ -465,7 +444,6 @@
         <div class="field" style="flex:0 0 220px;"><label for="styleSel">接梗风格</label><select id="styleSel"><option value="joke">接梗优先</option><option value="meme">玩梗优先</option><option value="plain">不懂梗</option></select></div>
       </div>
       <div class="switch"><input type="checkbox" id="setRanking" /><label for="setRanking" style="margin:0;">开启群梗榜统计</label></div>
-      <div class="switch"><input type="checkbox" id="setCandidate" /><label for="setCandidate" style="margin:0;">开启黑话自动候选</label></div>
       <div class="switch"><input type="checkbox" id="setManage" /><label for="setManage" style="margin:0;">管理类指令仅管理员可用</label></div>
       <div class="status" id="setStatus"></div>
       <div class="hint" id="setScopeHint"></div>
@@ -579,7 +557,6 @@
     if ($("termScopeHint")) $("termScopeHint").textContent = groupHint;
     if ($("aliasScopeHint")) $("aliasScopeHint").textContent = groupHint;
     if ($("setScopeHint")) $("setScopeHint").textContent = isGroup() ? "当前群：" + scopeLabel() : "当前是全局默认；选一个群可单独覆盖。";
-    if ($("candHint")) $("candHint").textContent = "列出全部群的全部候选，不按次数/天数门槛过滤；可直接在表里采纳或忽略。";
     if ($("rankHint")) $("rankHint").textContent = isGroup() ? "" : "梗榜按群统计，请先在顶部选一个群。";
   }
 
@@ -641,7 +618,6 @@
     if (tab === "dashboard") loadDashboard();
     else if (tab === "terms") loadTerms();
     else if (tab === "aliases") loadAliases();
-    else if (tab === "candidates") loadCandidates();
     else if (tab === "ranking") { loadRanking(); loadGuessTop(); }
     else if (tab === "archive") loadArchive();
     else if (tab === "sync") loadSync();
@@ -669,11 +645,8 @@
         ? Math.round((today.local || 0) / todayTotal * 100) + "%"
         : "–";
       $("todayRateHint").textContent = "联网 " + (today.online || 0) + " 次";
-      $("todayMiss").textContent = today.miss || 0;
-      $("todayGate").textContent = today.gate_blocked || 0;
       $("todayChars").textContent = today.inject_chars || 0;
-      $("dashCandidates").textContent = payload.candidates == null ? "–" : payload.candidates;
-      $("dashWarn").textContent = isGroup() ? "" : "当前是全局视图；榜单与候选需要选具体群。";
+      $("dashWarn").textContent = isGroup() ? "" : "当前是全局视图；梗榜需要选一个具体群。";
       var trend = payload.trend || [];
       var max = 1;
       trend.forEach(function (t) { max = Math.max(max, t.prefetch || 0); });
@@ -698,15 +671,6 @@
       $("dashSync").innerHTML = sync.running
         ? "正在更新词库…"
         : "上次更新：" + fmtTime(sync.last_sync_at) + "（rc " + (sync.last_sync_rc == null ? "–" : sync.last_sync_rc) + "）";
-      $("dashCandCount").textContent = payload.candidates == null ? "–" : payload.candidates;
-      var st = payload.settings || {};
-      $("dashCandHint").textContent = "阈值：" + (st.candidate_min_count || 6) + " 次 / " + (st.candidate_min_days || 2) + " 天";
-      var candTop = payload.candidate_top || [];
-      $("dashCandTop").innerHTML = isGroup()
-        ? (candTop.length ? candTop.map(function (c, i) {
-            return '<div style="display:flex;gap:8px;padding:4px 0;align-items:center;"><span style="width:18px;color:var(--muted);">' + (i + 1) + '</span><span style="flex:1;font-weight:600;">' + esc(c.word) + '</span><span style="color:var(--muted);">' + (c.count || 0) + " 次 / " + (c.days || 0) + ' 天</span><button class="mini cand-accept" data-word="' + esc(c.word) + '">采纳</button></div>';
-          }).join("") : '<div class="empty">暂无可采纳候选</div>')
-        : '<div class="empty">选一个群后显示</div>';
       var missTop = payload.miss_top || [];
       $("dashMissTop").innerHTML = missTop.length ? missTop.map(function (m, i) {
         return '<div style="display:flex;gap:8px;padding:4px 0;"><span style="width:18px;color:var(--muted);">' + (i + 1) + '</span><span style="flex:1;font-weight:600;">' + esc(m.term) + '</span><span>' + (m.searches || 1) + " 次</span></div>";
@@ -920,104 +884,6 @@
       }
     });
     if (!ok) setStatus($("aliasStatus"), "再点一次确认删除「" + alias + "」");
-  });
-
-  /* ---------------- 候选 ---------------- */
-
-  var candItems = [];
-
-  async function loadCandidates() {
-    try {
-      $("candBody").innerHTML = '<tr><td colspan="7" class="empty">加载中…</td></tr>';
-      var payload = unwrap(await api("GET", "candidates"));
-      var items = (payload && payload.items) || [];
-      candItems = items;
-      $("candCount").textContent = items.length;
-      $("candBody").innerHTML = items.length ? items.map(function (it) {
-        var s = esc(it.scope || "");
-        return '<tr data-scope="' + s + '"><td>' + esc(it.group_id || "全局") + '</td><td class="name">' + esc(it.group_name || "") + '</td>' +
-          '<td class="name">' + esc(it.word) + '</td><td>' + (it.count || 0) + '</td><td>' + (it.days || 0) + '</td>' +
-          '<td><input type="text" maxlength="300" class="cand-meaning" data-word="' + esc(it.word) + '" data-scope="' + s + '" placeholder="填含义后点采纳" /></td>' +
-          '<td><button class="mini cand-edit" data-word="' + esc(it.word) + '" data-scope="' + s + '">改词</button> ' +
-          '<button class="mini primary cand-accept" data-word="' + esc(it.word) + '" data-scope="' + s + '">采纳</button> ' +
-          '<button class="mini del cand-ignore" data-word="' + esc(it.word) + '" data-scope="' + s + '">忽略</button></td></tr>';
-      }).join("") : '<tr><td colspan="7" class="empty">还没有候选</td></tr>';
-    } catch (e) {
-      $("candBody").innerHTML = '<tr><td colspan="7" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
-    }
-  }
-
-  function openCandidateEdit(word, tr, itemScope) {
-    var item = null;
-    for (var i = 0; i < candItems.length; i++) {
-      if (candItems[i].word === word && (candItems[i].scope || "") === (itemScope || "")) { item = candItems[i]; break; }
-    }
-    if (!item) return;
-    var next = tr.nextElementSibling;
-    if (next && next.classList.contains("cand-edit-row")) { next.remove(); return; }
-    var row = document.createElement("tr");
-    row.className = "cand-edit-row";
-    row.innerHTML = '<td colspan="7"><div style="display:flex;gap:8px;align-items:center;">' +
-      '<span class="hint">改成：</span><input class="edit-input" type="text" maxlength="16" value="' + esc(word) + '">' +
-      '<button class="mini primary cand-save">保存</button><button class="mini cand-cancel">取消</button>' +
-      '<span class="hint">只改词，次数和天数保留。</span></div></td>';
-    tr.parentNode.insertBefore(row, tr.nextSibling);
-    row.querySelector(".cand-cancel").addEventListener("click", function () { row.remove(); });
-    row.querySelector(".cand-save").addEventListener("click", async function () {
-      var newWord = row.querySelector("input").value.trim();
-      if (newWord.length < 2) return setStatus($("candStatus"), "词至少 2 个字", "err");
-      this.disabled = true;
-      try {
-        var p = unwrap(await api("POST", "candidates/save", { scope: itemScope || "", word: word, new_word: newWord }));
-        if (p && p.status === "error") throw new Error(p.message || "保存失败");
-        setStatus($("candStatus"), "已改成「" + newWord + "」", "ok");
-        await loadCandidates();
-      } catch (e) {
-        setStatus($("candStatus"), "保存失败：" + (e.message || e), "err");
-        this.disabled = false;
-      }
-    });
-  }
-
-  $("candBody").addEventListener("click", function (ev) {
-    var edit = ev.target.closest("button.cand-edit");
-    if (edit) {
-      openCandidateEdit(edit.getAttribute("data-word"), edit.closest("tr"), edit.getAttribute("data-scope"));
-      return;
-    }
-    var accept = ev.target.closest("button.cand-accept");
-    var ignore = ev.target.closest("button.cand-ignore");
-    if (accept) {
-      var word = accept.getAttribute("data-word");
-      var itemScope = accept.getAttribute("data-scope") || "";
-      var input = accept.closest("tr").querySelector("input.cand-meaning");
-      var meaning = input ? input.value.trim() : "";
-      if (!meaning) return setStatus($("candStatus"), "先填「" + word + "」的含义", "err");
-      accept.disabled = true;
-      api("POST", "candidates/accept", { scope: itemScope, word: word, meaning: meaning })
-        .then(unwrap).then(function (p) {
-          if (p && p.status === "error") throw new Error(p.message || "采纳失败");
-          setStatus($("candStatus"), "已采纳「" + word + "」", "ok");
-          return loadCandidates();
-        }).catch(function (e) {
-          setStatus($("candStatus"), "采纳失败：" + (e.message || e), "err");
-          accept.disabled = false;
-        });
-    } else if (ignore) {
-      var w = ignore.getAttribute("data-word");
-      var ignoreScope = ignore.getAttribute("data-scope") || "";
-      var ok = confirmInline(ignore, function () {
-        api("POST", "candidates/ignore", { scope: ignoreScope, word: w })
-          .then(unwrap).then(function (p) {
-            if (p && p.status === "error") throw new Error(p.message || "忽略失败");
-            setStatus($("candStatus"), "已忽略「" + w + "」", "ok");
-            return loadCandidates();
-          }).catch(function (e) {
-            setStatus($("candStatus"), "忽略失败：" + (e.message || e), "err");
-          });
-      });
-      if (!ok) setStatus($("candStatus"), "再点一次确认忽略「" + w + "」");
-    }
   });
 
   /* ---------------- 梗榜 ---------------- */
@@ -1581,37 +1447,6 @@
     if (!ok) setStatus($("pendStatus"), "再点一次确认删除别名「" + alias + "」", "warn");
   });
 
-  /* 仪表盘候选采纳 */
-  $("dashCandTop").addEventListener("click", async function (ev) {
-    var acc = ev.target.closest("button.cand-accept");
-    if (acc) {
-      var word = acc.getAttribute("data-word") || "";
-      var row = acc.parentNode;
-      row.innerHTML = '<span style="flex:1;font-weight:600;">' + esc(word) +
-        '</span><input class="cand-meaning" placeholder="含义（1–300 字）" style="flex:2;" />' +
-        '<button class="mini primary cand-save" data-word="' + esc(word) + '">保存</button>';
-      var inp = row.querySelector("input.cand-meaning");
-      if (inp && inp.focus) inp.focus();
-      return;
-    }
-    var save = ev.target.closest("button.cand-save");
-    if (!save) return;
-    var w = save.getAttribute("data-word") || "";
-    var input = save.parentNode.querySelector("input.cand-meaning");
-    var meaning = input ? (input.value || "").trim() : "";
-    if (!meaning) { flash("先填含义", "err"); return; }
-    save.disabled = true;
-    try {
-      var p = unwrap(await api("POST", "candidates/accept", { scope: scope, word: w, meaning: meaning }));
-      if (p && p.status === "error") throw new Error(p.message || "采纳失败");
-      flash("已采纳「" + w + "」", "ok");
-      await loadDashboard();
-    } catch (e) {
-      flash("采纳失败：" + (e.message || e), "err");
-      save.disabled = false;
-    }
-  });
-
   /* ---------------- 群显示名 ---------------- */
 
   async function loadGroupNames() {
@@ -1675,7 +1510,6 @@
       var s = payload.settings || {};
       $("styleSel").value = s.reply_style || "joke";
       $("setRanking").checked = !!s.ranking;
-      $("setCandidate").checked = !!s.candidate;
       $("setManage").checked = !!s.manage_admin_only;
       if (!$("reportYear").value) $("reportYear").value = String(new Date().getFullYear());
     } catch (e) {
@@ -1693,7 +1527,6 @@
   }
   $("styleSel").addEventListener("change", function () { saveSetting("reply_style", this.value); });
   $("setRanking").addEventListener("change", function () { saveSetting("ranking", this.checked); });
-  $("setCandidate").addEventListener("change", function () { saveSetting("candidate", this.checked); });
   $("setManage").addEventListener("change", function () { saveSetting("manage_admin_only", this.checked); });
   $("reportRun").addEventListener("click", async function () {
     if (!isGroup()) return setStatus($("reportStatus"), "年报按群生成，请先选一个群", "err");
@@ -1751,7 +1584,7 @@
     try {
       await loadScopes();
       var hashTab = String(location.hash || "").replace(/^#/, "");
-      var known = ["dashboard", "terms", "aliases", "candidates", "ranking", "archive", "sync", "contribute", "groupnames", "settings"];
+      var known = ["dashboard", "terms", "aliases", "ranking", "archive", "sync", "contribute", "groupnames", "settings"];
       activate(known.indexOf(hashTab) >= 0 ? hashTab : "dashboard");
     } catch (e) {
       flash("初始化失败：" + (e.message || e), "err");
