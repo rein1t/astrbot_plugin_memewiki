@@ -223,6 +223,35 @@
   #view-archive th:nth-child(5), #view-archive td:nth-child(5) { padding-right: 14px; }
   #view-archive th:nth-child(6), #view-archive td:nth-child(6) { padding-left: 14px; }
   #view-archive .pager { flex-wrap: wrap; }
+  /* ── 统一控件尺寸：普通 34px，表格/分页内 mini 28px ───────── */
+  button, select, input:not([type]), input[type="text"], input[type="number"],
+  input[type="search"], input[type="url"], input[type="password"] {
+    height: 32px; box-sizing: border-box;
+  }
+  button {
+    display: inline-flex; align-items: center; justify-content: center;
+    padding: 0 14px; line-height: 1; white-space: nowrap;
+  }
+  button.mini, button.del { height: 32px; padding: 0 10px; font-size: 12px; }
+  select, input:not([type]), input[type="text"], input[type="number"],
+  input[type="search"], input[type="url"], input[type="password"] { padding: 0 10px; }
+  textarea { height: auto; padding: 8px 10px; }
+  .tabs button { height: auto; display: inline-block; padding: 6px 2px 9px; }
+  .pager button { height: 32px; padding: 0 10px; font-size: 12px; }
+  .pager input, .pager select { height: 32px; padding: 0 8px; }
+  .modalActions button { min-width: 84px; }
+  /* 表格与面板留白统一 */
+  th { padding: 8px 10px; }
+  td { padding: 9px 10px; line-height: 1.55; }
+  .panel { padding: 16px 18px; }
+  .panel h2 { margin: 0 0 6px; }
+  .hint, .status { line-height: 1.55; }
+  /* 表单行：字段按固定宽度排，按钮紧跟在最后一个字段后 */
+  .form-row { align-items: flex-end; gap: 12px; }
+  .form-row .field { flex: 0 0 auto; margin-bottom: 0; }
+  .form-row .field input { width: 280px; }
+  .form-row .field.wide input { width: 440px; }
+  .form-row .field.btn { display: flex; align-items: flex-end; }
   @media (max-width: 760px) {
     #view-archive .arc-search { flex-wrap: wrap; }
     #view-archive .arc-search .field { flex: 1 1 220px; }
@@ -298,10 +327,10 @@
   <div class="view" id="view-terms">
     <div class="panel">
       <h2>新增 / 更新黑话</h2>
-      <div class="row">
+      <div class="row form-row">
         <div class="field"><label for="termName">名称（2–16 字）</label><input id="termName" type="text" maxlength="16" placeholder="例：狗东" /></div>
-        <div class="field" style="flex:2 1 320px;"><label for="termMeaning">含义（1–300 字）</label><input id="termMeaning" type="text" maxlength="300" placeholder="例：京东，群友调侃用" /></div>
-        <div class="field" style="flex:0 0 auto;"><button class="primary" id="termSave">保存</button></div>
+        <div class="field wide"><label for="termMeaning">含义（1–300 字）</label><input id="termMeaning" type="text" maxlength="300" placeholder="例：京东，群友调侃用" /></div>
+        <div class="field btn"><button class="primary" id="termSave">保存</button></div>
       </div>
       <div class="status" id="termStatus"></div>
       <div class="hint" id="termScopeHint"></div>
@@ -322,10 +351,10 @@
   <div class="view" id="view-aliases">
     <div class="panel">
       <h2>新增 / 更新别名</h2>
-      <div class="row">
+      <div class="row form-row">
         <div class="field"><label for="aliasName">叫法（2–16 字）</label><input id="aliasName" type="text" maxlength="16" placeholder="例：mj" /></div>
-        <div class="field" style="flex:2 1 320px;"><label for="aliasTarget">指向的词库标题</label><input id="aliasTarget" type="text" maxlength="80" placeholder="例：MJ" list="titleHints" autocomplete="off" /><datalist id="titleHints"></datalist></div>
-        <div class="field" style="flex:0 0 auto;"><button class="primary" id="aliasSave">保存</button></div>
+        <div class="field wide"><label for="aliasTarget">指向的词库标题</label><input id="aliasTarget" type="text" maxlength="80" placeholder="例：MJ" list="titleHints" autocomplete="off" /><datalist id="titleHints"></datalist></div>
+        <div class="field btn"><button class="primary" id="aliasSave">保存</button></div>
       </div>
       <div class="status" id="aliasStatus"></div>
       <div class="hint" id="aliasScopeHint"></div>
