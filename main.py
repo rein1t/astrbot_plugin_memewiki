@@ -477,6 +477,11 @@ class MemeWiki(Star):
         self._contrib_confirm: dict[str, tuple[float, dict]] = {}
         self._blocked_cache: dict[str, dict[str, float]] = {}
         self._pending_confirm: dict[str, tuple[float, str]] = {}
+        # P2 一体化检索：站上别名/关键词倒排（别名 → 标题），以及 /梗 序号待选。
+        self._alias_index: dict[str, str] = {}
+        self._kw_index: dict[str, str] = {}
+        self._pending_pick: dict[tuple[str, str], tuple[float, list[dict]]] = {}
+        self._cand_online: dict[str, tuple[float, list[dict]]] = {}
         self._report_cache: dict[tuple[str, int], tuple[float, Path]] = {}
         # 2.0 榜单/指标/群活跃度：先写内存，5 秒批量落 community.db。
         # 群消息旁路绝不能碰数据库，否则一条消息卡住整个事件循环。
@@ -2884,6 +2889,33 @@ class MemeWiki(Star):
         self._scope_tries.clear()
         self._trie_building.clear()
 
+    def _build_term_indexes(self, conn) -> None:
+        """P2：把 extras 的别名/关键词摊成「叫法 → 标题」，离线也能精确命中。"""
+        self._alias_index = {}
+        self._kw_index = {}
+        if not self._extras_enabled():
+            return
+        try:
+            rows = conn.execute("SELECT title, aliases, keywords FROM extras").fetchall()
+        except sqlite3.Error as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 读取别名/关键词索引失败: {exc}")
+            return
+        for title, aliases, keywords in rows:
+            title = str(title or "").strip()
+            if not title:
+                continue
+            for raw, target in ((aliases, self._alias_index), (keywords, self._kw_index)):
+                try:
+                    values = json.loads(raw or "[]")
+                except (TypeError, ValueError):
+                    values = []
+                if not isinstance(values, list):
+                    continue
+                for value in values:
+                    key = str(value or "").strip()
+                    if key and key != title and key not in target:
+                        target[key] = title
+
     def _load_local_index(self):
         # 换库之后前缀索引与别名表都可能变，跟着一起刷新。
         self._prefix_cache = None
@@ -2891,6 +2923,8 @@ class MemeWiki(Star):
         self._extras_ok = None
         self._titles_cache = None
         self._titles_lower_cache = None
+        self._alias_index = {}
+        self._kw_index = {}
         self._aliases = self._load_aliases()
         logger.info(
             f"[memewiki] 运行环境：{platform.system()} {platform.release()} / Python "
@@ -2915,6 +2949,7 @@ class MemeWiki(Star):
                             logger.info(f"[memewiki] 出处信息 {extra[0] if extra else 0} 条")
                         except sqlite3.Error:
                             pass
+                    self._build_term_indexes(conn)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f"[memewiki] 读取词库信息失败: {exc}")
                 finally:
@@ -3196,6 +3231,206 @@ class MemeWiki(Star):
         ]
         return items[:limit]
 
+    def _local_exact(self, query: str, scope: str = "") -> dict | None:
+        """P2 精确档：标题 → 本地别名（冲突时用户赢）→ 站上别名 → 关键词 → 黑话。
+
+        标题包含不算精确；它交给 `_pick_candidates` 出候选列表。
+        """
+        q = (query or "").strip()
+        if not q or self._is_blocked(q, scope):
+            return None
+        conn = self._db()
+        if conn is not None:
+            try:
+                row = conn.execute("SELECT title FROM memes WHERE title = ?", (q,)).fetchone()
+            except sqlite3.Error:
+                row = None
+            finally:
+                conn.close()
+            if row and row[0] and not self._is_blocked(row[0], scope):
+                return {"kind": "entry", "title": row[0], "reason": "标题"}
+        target = self._effective_aliases(scope).get(q)
+        if target and not self._is_blocked(target, scope):
+            return {"kind": "entry", "title": target, "reason": "本地别名"}
+        target = self._alias_index.get(q)
+        if target and not self._is_blocked(target, scope):
+            return {"kind": "entry", "title": target, "reason": "站上别名"}
+        target = self._kw_index.get(q)
+        if target and not self._is_blocked(target, scope):
+            return {"kind": "entry", "title": target, "reason": "关键词"}
+        tables: list[dict] = []
+        if scope:
+            tables.append(self._user_terms_groups.get(scope) or {})
+        tables.append(self._user_terms or {})
+        for table in tables:
+            if q in table and not self._is_blocked(q, scope):
+                return {"kind": "slang", "title": q, "entry": table[q], "reason": "黑话"}
+        if q in self._slang and not self._is_blocked(q, scope):
+            return {"kind": "slang", "title": q, "meaning": self._slang[q], "reason": "黑话"}
+        return None
+
+    def _pick_candidates(self, query: str, scope: str = "", limit: int = 5) -> list[dict]:
+        """P2 候选打分：前缀 100 / 标题包含 80 / 站上别名 70 / 本地别名·黑话 65 /
+        关键词 60 / 标签 40；同分短标题优先。只做本地，在线补位在 `_cand_online_fill`。"""
+        q = (query or "").strip()
+        if len(q) < 2 or self._is_blocked(q, scope):
+            return []
+        found: dict[str, tuple[int, str, str]] = {}
+
+        def add(title: str, score: int, reason: str, kind: str = "entry") -> None:
+            title = str(title or "").strip()
+            if not title or title == q or self._is_blocked(title, scope):
+                return
+            old = found.get(title)
+            if old is None or score > old[0]:
+                found[title] = (score, reason, kind)
+
+        for title in self._prefix_candidates(q, limit=8, scope=scope):
+            add(title, 100, "标题前缀")
+        conn = self._db()
+        if conn is not None:
+            try:
+                rows = conn.execute(
+                    "SELECT title, tags FROM memes WHERE instr(title, ?) > 0"
+                    " OR instr(tags, ?) > 0 LIMIT 300",
+                    (q, q),
+                ).fetchall()
+            except sqlite3.Error:
+                rows = []
+            finally:
+                conn.close()
+            for title, tags in rows:
+                if q in str(title or ""):
+                    add(str(title), 80, "标题包含")
+                elif q in str(tags or ""):
+                    add(str(title), 40, "标签包含")
+        for alias, target in self._alias_index.items():
+            if q in alias:
+                add(target, 70, "站上别名")
+        for keyword, target in self._kw_index.items():
+            if q in keyword:
+                add(target, 60, "关键词包含")
+        for alias, target in self._effective_aliases(scope).items():
+            if q in alias:
+                add(target, 65, "本地别名")
+        tables: list[dict] = []
+        if scope:
+            tables.append(self._user_terms_groups.get(scope) or {})
+        tables.append(self._user_terms or {})
+        for table in tables:
+            for name in table:
+                if q in str(name):
+                    add(str(name), 65, "黑话", "slang")
+        for name in self._slang:
+            if q in str(name):
+                add(str(name), 65, "黑话", "slang")
+        items = [
+            {"title": title, "reason": reason, "kind": kind, "score": score}
+            for title, (score, reason, kind) in found.items()
+        ]
+        items.sort(key=lambda it: (-it["score"], len(it["title"]), it["title"]))
+        return items[:limit]
+
+    async def _cand_online_fill(self, query: str, scope: str, items: list[dict],
+                                limit: int = 5) -> list[dict]:
+        """本地不足 3 条时补一次在线搜索，权重最低；60 秒缓存。"""
+        if len(items) >= limit:
+            return items
+        now = time.time()
+        cached = self._cand_online.get(query)
+        if cached and cached[0] > now:
+            pool = cached[1]
+        else:
+            data = await self._api_get(API_BASE, {"q": query, "limit": 20})
+            raw = (data or {}).get("items") or []
+            pool = [
+                {"title": str(it.get("title") or "").strip()}
+                for it in raw
+                if isinstance(it, dict)
+            ]
+            pool = [it for it in pool if it["title"]]
+            self._cand_online[query] = (now + 60, pool)
+        seen = {it.get("title") for it in items}
+        for it in pool:
+            title = it["title"]
+            if title in seen or title == query or self._is_blocked(title, scope):
+                continue
+            items.append({"title": title, "reason": "站上命中", "kind": "entry", "score": 30})
+            seen.add(title)
+            if len(items) >= limit:
+                break
+        items.sort(key=lambda it: (-int(it.get("score") or 0), len(it["title"]), it["title"]))
+        return items[:limit]
+
+    def _pending_pick_put(self, scope: str, uid: str, items: list[dict]) -> None:
+        now = time.time()
+        for key, (deadline, _) in list(self._pending_pick.items()):
+            if deadline < now:
+                self._pending_pick.pop(key, None)
+        self._pending_pick[(scope, uid)] = (now + 120, list(items))
+
+    def _pending_pick_get(self, scope: str, uid: str) -> list[dict] | None:
+        hit = self._pending_pick.get((scope, uid))
+        if not hit:
+            return None
+        deadline, items = hit
+        if deadline < time.time():
+            self._pending_pick.pop((scope, uid), None)
+            return None
+        return items
+
+    def _pick_data(self, item: dict, scope: str = "") -> dict | None:
+        title = str(item.get("title") or "").strip()
+        if not title:
+            return None
+        if item.get("kind") == "slang":
+            tables: list[dict] = []
+            if scope:
+                tables.append(self._user_terms_groups.get(scope) or {})
+            tables.append(self._user_terms or {})
+            for table in tables:
+                if title in table:
+                    return self._user_term_data(title, table[title])
+            meaning = self._slang.get(title)
+            if meaning:
+                return {
+                    "title": title,
+                    "tags": ["群内黑话"],
+                    "usage": meaning,
+                    "origin": "",
+                    "other": "",
+                    "note": "",
+                    "extra": [],
+                    "slug": "",
+                    "custom": "群内黑话",
+                }
+            return None
+        conn = self._db()
+        row = None
+        if conn is not None:
+            try:
+                row = conn.execute(
+                    "SELECT title, slug, tags, usage, origin, other, summary"
+                    " FROM memes WHERE title = ?",
+                    (title,),
+                ).fetchone()
+            except sqlite3.Error:
+                row = None
+            finally:
+                conn.close()
+        return self._db_row_data(row) if row else None
+
+    async def _entry_reply(self, event: AstrMessageEvent, data: dict):
+        mode = str(self._cfg("reply_mode") or "image").strip().lower()
+        if mode.startswith("image") or mode.startswith("图片"):
+            try:
+                path = await asyncio.to_thread(self._render_card, data)
+                yield event.image_result(Path(path).resolve().as_posix())
+                return
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[memewiki] 图片渲染失败，退回文字: {exc}")
+        yield event.plain_result(self._entry_text(data, for_llm=False))
+
     @staticmethod
     def _extract_reason(text: str) -> str:
         """取词失败的原因，只用于日志（排查「为什么没触发」）。"""
@@ -3259,7 +3494,7 @@ class MemeWiki(Star):
         origin = origin or ""
         if not usage and not origin:
             other = other or summary or ""
-        return {
+        data = {
             "title": title,
             "tags": [t for t in (tags or "").split("、") if t],
             "usage": usage,
@@ -3268,7 +3503,33 @@ class MemeWiki(Star):
             "note": "",
             "extra": [],
             "slug": slug or "",
+            "source": self._source_of(title),
+            "aliases": [],
+            "keywords": [],
         }
+        if self._extras_enabled():
+            try:
+                conn = self._db()
+                if conn is not None:
+                    try:
+                        extra = conn.execute(
+                            "SELECT aliases, keywords FROM extras WHERE title = ?", (title,)
+                        ).fetchone()
+                    finally:
+                        conn.close()
+                    if extra:
+                        for key, raw in (("aliases", extra[0]), ("keywords", extra[1])):
+                            try:
+                                values = json.loads(raw or "[]")
+                            except (TypeError, ValueError):
+                                values = []
+                            if isinstance(values, list):
+                                data[key] = [
+                                    str(value).strip() for value in values if str(value).strip()
+                                ]
+            except sqlite3.Error:
+                pass
+        return data
 
     def _detail_file(self, slug: str) -> Path:
         return self._detail_dir / (urllib.parse.quote(slug, safe="") + ".json")
@@ -3705,22 +3966,71 @@ class MemeWiki(Star):
             yield event.plain_result("用法：/梗 <词>")
             return
 
-        data = await self._find(term, scope=self._scope_of(event))
-        if not data:
-            yield event.plain_result(f"词库里没有收录「{term}」。")
+        scope = self._scope_of(event)
+        uid = str(self._sender_identity(event)[0] or "")
+
+        # P2 三段式：精确命中 → 候选列表 → 未命中。标题包含不算精确。
+        exact = self._local_exact(term, scope)
+        if exact:
+            data = self._pick_data(exact, scope)
+            if data:
+                async for item in self._entry_reply(event, data):
+                    yield item
+                return
+
+        # 数字先按标题精确查过（上面）；没查到才当序号。
+        if term.isdigit():
+            items = self._pending_pick_get(scope, uid)
+            index = int(term)
+            if not items or index < 1 or index > len(items):
+                yield event.plain_result("没有待选的列表，发 /梗 词 搜一下")
+                return
+            data = self._pick_data(items[index - 1], scope)
+            if not data:
+                yield event.plain_result("这条已经没了，重新发 /梗 词")
+                return
+            async for item in self._entry_reply(event, data):
+                yield item
             return
 
-        mode = str(self._cfg("reply_mode") or "image").strip().lower()
-        if mode.startswith("image") or mode.startswith("图片"):
-            try:
-                # 渲染是纯 CPU 活儿（Pillow 画 1000+ 像素高），同步跑会卡住整个事件循环。
-                path = await asyncio.to_thread(self._render_card, data)
-                # 用 posix 形式：Windows 的反斜杠路径在部分适配器里会被当成 URL 解析。
-                yield event.image_result(Path(path).resolve().as_posix())
+        # 本地没有精确命中时，再给在线严格模式一次机会（本地缺 extras 也能命中站上别名）。
+        data = await self._search_online(term, strict=True, scope=scope)
+        if data:
+            async for item in self._entry_reply(event, data):
+                yield item
+            return
+
+        candidates = self._pick_candidates(term, scope)
+        if len(candidates) < 3:
+            candidates = await self._cand_online_fill(term, scope, candidates)
+        if not candidates:
+            self._archive_put(term, "", "cmd", "miss")
+            yield event.plain_result(f"词库里没有收录「{term}」。")
+            return
+        if len(candidates) == 1:
+            data = self._pick_data(candidates[0], scope)
+            if data:
+                async for item in self._entry_reply(event, data):
+                    yield item
                 return
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"[memewiki] 图片渲染失败，退回文字: {exc}")
-        yield event.plain_result(self._entry_text(data, for_llm=False))
+
+        self._pending_pick_put(scope, uid, candidates)
+        spec = {
+            "title": f"没找到「{term}」这个词条，可能是这些",
+            "sections": [
+                {
+                    "type": "list",
+                    "rows": [
+                        {"label": item["title"], "value": item["reason"]}
+                        for item in candidates
+                    ],
+                }
+            ],
+            "footer": "回复 /梗 序号 看详情（120 秒内有效）",
+        }
+        text = self._spec_to_text(spec) + "\n回复 /梗 序号 看详情（120 秒内有效）"
+        async for item in self._rich(event, spec, text, "pick"):
+            yield item
 
     # ---------------- 自定义黑话（独立于 wiki 字典） ----------------
 

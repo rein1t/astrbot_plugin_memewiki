@@ -77,6 +77,9 @@ def _load_main_probes():
         "_alias_pending", "_slug_of",
         "_archive_put", "_archive_get", "_archive_enabled", "_normalize_query",
         "_contrib_counts",
+        "_build_term_indexes", "_local_exact", "_pick_candidates",
+        "_pending_pick_put", "_pending_pick_get", "_pick_data", "_entry_reply",
+        "_db_row_data", "_user_term_data",
     }
     wanted_constants = {
         "_EDGE_CHARS", "_AT_MENTION", "_WAKE_WORDS", "_ASK_PATTERN",
