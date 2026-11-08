@@ -1,3 +1,17 @@
+## 未发布 — P5 面板投稿/出处/对账（2026-11-08）
+
+- 面板新增「投稿」tab：凭证状态（client / 名称 / token 掩码 / 剩余天数 / 开关 / 今日配额 /
+  待传别名数）、投稿队列（最近 20 条，按状态过滤，单条查询走站方接口并本地 10 秒限速）、
+  出处覆盖（词库条数 / 有出处条数 / UP 主数 / 生成时间）、查不到的词（可按条忽略 30 天或恢复）、
+  别名待上传（勾选后批量提交，发送前二次确认，可一键续期凭证）。
+- 新增 10 个面板接口：`contrib/status`、`contrib/submissions`、`contrib/request`、
+  `contrib/rotate`、`source/coverage`、`miss`、`miss/ignore`、`alias/pending`、
+  `alias/upload`、`alias/reconcile`。
+- `search_archive.db` 的 `archive` 表加 `ignored_until`：被忽略的 miss 不再短路联网，
+  真的搜到（`ok`）会自动清掉忽略；老库启动时幂等补列。
+- `/梗别名 上传` 的提交逻辑抽成 `_alias_upload_core`，命令与面板共用同一套配额/合并/429 处理。
+- 测试 155 → 158。
+
 ## 未发布 — P4 投稿回流（2026-11-08）
 
 - 新增 `/梗上传 <标题>=<正文>`：标题 2–40 字、正文 30–4000 字；提交前先查本地词库与站上公开接口，
