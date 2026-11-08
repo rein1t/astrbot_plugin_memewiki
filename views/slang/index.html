@@ -360,8 +360,8 @@
         </div>
       </div>
       <div class="tableWrap" style="margin-top:10px;">
-        <table><thead><tr><th style="width:90px">编号</th><th>标题</th><th style="width:80px">类型</th><th style="width:110px">状态</th><th style="width:150px">提交时间</th><th style="width:90px"></th></tr></thead>
-        <tbody id="subBody"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody></table>
+        <table><thead><tr><th style="width:90px">编号</th><th style="width:190px">标题</th><th style="width:80px">类型</th><th style="width:120px">状态</th><th style="width:220px">审核意见</th><th style="width:150px">提交时间</th><th style="width:90px"></th></tr></thead>
+        <tbody id="subBody"><tr><td colspan="7" class="empty">加载中…</td></tr></tbody></table>
       </div>
       <div class="status" id="subStatus"></div>
       <div class="row" style="gap:6px;margin-top:10px;flex-wrap:wrap;">
@@ -370,7 +370,7 @@
         <button class="mini" id="newSubmit">补一条</button>
       </div>
       <div class="status" id="newStatus"></div>
-      <div class="hint">「查询」会去站方拉一次最新状态，同一条 10 秒内只能查一次；「补一条」直接进审核队列，来源记 panel。</div>
+      <div class="hint">「查询」会去站方拉一次最新状态，同一条 10 秒内只能查一次；「需人工补充」的审核意见会写进「审核意见」列。「补一条」直接进审核队列，来源记 panel。</div>
     </div>
 
     <div class="panel">
@@ -1219,7 +1219,7 @@
 
   async function loadSubmissions() {
     try {
-      $("subBody").innerHTML = '<tr><td colspan="6" class="empty">加载中…</td></tr>';
+      $("subBody").innerHTML = '<tr><td colspan="7" class="empty">加载中…</td></tr>';
       var filter = $("subFilter").value;
       var path = "contrib/submissions?limit=20";
       if (filter) path += "&status=" + encodeURIComponent(filter);
@@ -1232,11 +1232,12 @@
           '<td>' + esc(it.title || "") + '</td>' +
           '<td class="meta">' + esc(kindLabel[it.kind] || it.kind || "–") + '</td>' +
           '<td><span class="badge">' + esc(it.status_label || it.status || "–") + '</span></td>' +
+          '<td style="white-space:normal;word-break:break-word;font-size:12px;color:var(--muted)" title="' + esc(it.review_note || "") + '">' + esc(it.review_note || "–") + '</td>' +
           '<td class="meta">' + esc(fmtTime(it.created_at)) + '</td>' +
           '<td><button class="mini sub-check" data-id="' + esc(it.request_id || "") + '">查询</button></td></tr>';
-      }).join("") : '<tr><td colspan="6" class="empty">还没有投稿记录</td></tr>';
+      }).join("") : '<tr><td colspan="7" class="empty">还没有投稿记录</td></tr>';
     } catch (e) {
-      $("subBody").innerHTML = '<tr><td colspan="6" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
+      $("subBody").innerHTML = '<tr><td colspan="7" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
     }
   }
 
@@ -1417,8 +1418,9 @@
       var rid = btn.getAttribute("data-id");
       var p = unwrap(await api("GET", "contrib/request?request_id=" + encodeURIComponent(rid)));
       if (p && p.status === "error") throw new Error(p.message || "查询失败");
-      setStatus($("subStatus"), "「" + (p.request_id || rid) + "」→ " +
-        (p.status_label || p.remote_status || "–"), "ok");
+      var msg = "「" + (p.request_id || rid) + "」→ " + (p.status_label || p.remote_status || "–");
+      if (p.review_note) msg += " · 审核意见：" + p.review_note;
+      setStatus($("subStatus"), msg, "ok");
       await loadSubmissions();
     } catch (e) {
       setStatus($("subStatus"), "查询失败：" + (e.message || e), "err");
@@ -1613,3 +1615,4 @@
 </script>
 </body>
 </html>
+

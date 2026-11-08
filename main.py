@@ -1440,8 +1440,9 @@ class MemeWiki(Star):
             )
         remote_status = str(data.get("status") or "")
         entry_slug = str(data.get("entry_slug") or "")
+        review_note = str(data.get("review_note") or "").strip()[:600]
         if remote_status:
-            self._submission_update(rid, remote_status, entry_slug)
+            self._submission_update(rid, remote_status, entry_slug, review_note)
         return jsonify(
             {
                 "status": "ok",
@@ -1449,6 +1450,7 @@ class MemeWiki(Star):
                 "remote_status": remote_status,
                 "status_label": self._status_label(remote_status),
                 "entry_slug": entry_slug,
+                "review_note": review_note,
                 "duplicate": bool(data.get("duplicate")),
                 "updated_at": time.time(),
             }
@@ -5021,7 +5023,8 @@ class MemeWiki(Star):
                 return
             new_status = str(data.get("status") or record.get("status") or "processing")
             entry_slug = str(data.get("entry_slug") or record.get("entry_slug") or "")
-            self._submission_update(request_id, new_status, entry_slug)
+            review_note = str(data.get("review_note") or "").strip()[:600]
+            self._submission_update(request_id, new_status, entry_slug, review_note)
             label = self._status_label(new_status)
             lines = [
                 f"编号 {self._short_id(request_id)}《{record.get('title')}》：{label}",
@@ -5029,7 +5032,11 @@ class MemeWiki(Star):
             if new_status == "approved":
                 lines.append("已通过，发 /梗 就能查到了。")
             elif new_status == "needs_review":
-                lines.append("站方需要你补充信息，去 cnmeme.wiki 看看留言。")
+                lines.append("站方要求补充后再审。")
+                if review_note:
+                    lines.append("审核意见：" + review_note)
+                else:
+                    lines.append("这次站方没返回意见，稍后再查一次状态。")
             elif new_status == "rejected":
                 lines.append("这条没通过；可以改改内容再投。")
             elif new_status in ("failed", "cancelled", "revoked"):
@@ -6550,6 +6557,7 @@ class MemeWiki(Star):
                     scope      TEXT NOT NULL,
                     status     TEXT NOT NULL,
                     entry_slug TEXT NOT NULL DEFAULT '',
+                    review_note TEXT NOT NULL DEFAULT '',
                     source     TEXT NOT NULL DEFAULT 'command',
                     created_at REAL NOT NULL,
                     checked_at REAL NOT NULL DEFAULT 0
@@ -6571,6 +6579,10 @@ class MemeWiki(Star):
             if "source" not in sub_cols:
                 conn.execute(
                     "ALTER TABLE submissions ADD COLUMN source TEXT NOT NULL DEFAULT 'command'"
+                )
+            if "review_note" not in sub_cols:
+                conn.execute(
+                    "ALTER TABLE submissions ADD COLUMN review_note TEXT NOT NULL DEFAULT ''"
                 )
         except sqlite3.Error as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 初始化投稿库失败: {exc}")
@@ -6645,15 +6657,26 @@ class MemeWiki(Star):
             conn.close()
 
     def _submission_update(
-        self, request_id: str, status: str, entry_slug: str = ""
+        self,
+        request_id: str,
+        status: str,
+        entry_slug: str = "",
+        review_note: str | None = None,
     ) -> None:
         conn = self._submissions_conn()
         try:
-            conn.execute(
-                "UPDATE submissions SET status = ?, entry_slug = ?, checked_at = ?"
-                " WHERE request_id = ?",
-                (status, entry_slug or "", time.time(), request_id),
-            )
+            if review_note is None:
+                conn.execute(
+                    "UPDATE submissions SET status = ?, entry_slug = ?, checked_at = ?"
+                    " WHERE request_id = ?",
+                    (status, entry_slug or "", time.time(), request_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE submissions SET status = ?, entry_slug = ?, review_note = ?,"
+                    " checked_at = ? WHERE request_id = ?",
+                    (status, entry_slug or "", review_note, time.time(), request_id),
+                )
             conn.commit()
         except sqlite3.Error as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 更新投稿记录失败: {exc}")

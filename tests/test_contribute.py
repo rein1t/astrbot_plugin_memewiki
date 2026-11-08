@@ -173,6 +173,12 @@ class SubmissionStoreTests(unittest.TestCase):
             self.assertEqual(row["status"], "approved")
             self.assertEqual(row["entry_slug"], "kang-shen")
             self.assertGreater(row["checked_at"], 0)
+            p._submission_update(rid, "needs_review", "", "缺可核验来源")
+            row = p._submission_recent(1)[0]
+            self.assertEqual(row["status"], "needs_review")
+            self.assertEqual(row["review_note"], "缺可核验来源")
+            p._submission_update(rid, "processing", "")
+            self.assertEqual(p._submission_recent(1)[0]["review_note"], "缺可核验来源")
 
     def test_prefix_is_ambiguous_with_two_rows(self):
         with tempfile.TemporaryDirectory() as tmp:
