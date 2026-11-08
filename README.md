@@ -277,7 +277,7 @@ python scripts/sync_memes.py --data-dir ../../plugin_data/astrbot_plugin_memewik
 
 ## 配置
 
-配置页按 5 组展示（`basic` / `sync` / `search` / `community` / `archive`），共 28 项。旧版扁平配置仍能读；第一次写入新版时会保留旧值。
+配置页按 7 组展示（`basic` / `sync` / `search` / `community` / `contribute` / `game` / `archive`），共 38 项。旧版扁平配置仍能读；第一次写入新版时会保留旧值。
 
 ### 基础与回复（basic）
 
@@ -289,6 +289,7 @@ python scripts/sync_memes.py --data-dir ../../plugin_data/astrbot_plugin_memewik
 | `inject_budget_chars` | `1200` | 单次注入字数预算；0 = 不限；玩梗优先建议 1800 |
 | `inject_deadline` | `6.0` | 预查超过这么久才拿到就丢弃；0 = 不限 |
 | `reply_style` | `joke` | 接梗风格（下拉）：接梗优先 / 玩梗优先 / 不懂梗；群内可 `/梗风格` 覆盖 |
+| `show_source` | `true` | 卡片与注入里显示出处（出处视频、UP 主、发布日期 / 梗龄）；关闭只影响展示，不影响匹配 |
 
 ### 词库同步（sync）
 
@@ -331,6 +332,25 @@ python scripts/sync_memes.py --data-dir ../../plugin_data/astrbot_plugin_memewik
 | `archive_enable` | `true` | 联网结果留档，下次直接复用 |
 | `archive_ttl_days` | `90` | 存档复用有效期（天）；0 = 永不过期 |
 | `archive_miss_ttl_days` | `3` | 「搜过没结果」记住几天；0 = 不记 |
+
+### 投稿回流（contribute）
+
+| 配置项 | 默认 | 说明 |
+|---|---|---|
+| `contribute_enable` | `false` | 允许投稿类指令（`/梗上传`、`/梗关键词`、`/梗别名 上传`）；默认关闭 |
+| `contribute_admin_only` | `true` | 只允许管理员投稿；关闭后群友也能投，按人限额 |
+| `contribute_daily_per_user` | `3` | 非管理员每人每天最多几条；管理员不受此限 |
+| `alias_upload_daily` | `5` | 每人每天最多提交几条别名上传 |
+
+### 猜梗（game）
+
+| 配置项 | 默认 | 说明 |
+|---|---|---|
+| `guess_enable` | `true` | 猜梗玩法总开关；群内 `/猜梗 开\|关` 可覆盖 |
+| `guess_seconds` | `30` | 每局作答时长（秒），15–300 |
+| `guess_provider_id` | 空 | 判分用哪个 provider（面板下拉）；空 = 当前对话模型 |
+| `guess_judge` | `llm` | 判分方式（下拉）：模型判分 / 本地关键词 |
+| `guess_cooldown` | `60` | 同群两局之间的冷却（秒） |
 
 ## 数据存放位置
 

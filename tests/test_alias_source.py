@@ -270,6 +270,13 @@ class EntryTextTests(unittest.TestCase):
         self.assertNotIn("出处视频", text)
         self.assertNotIn("今年", text)
 
+    def test_show_source_off_hides_age_and_video(self):
+        p = Probe()
+        p._cfg = lambda key, default=None: False
+        text = p._entry_text(self._data(), for_llm=True)
+        self.assertNotIn("2019 年的梗", text)
+        self.assertNotIn("出处视频", text)
+
 
 class SourceFromItemTests(unittest.TestCase):
     def test_maps_source_video_fields(self):

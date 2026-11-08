@@ -2333,7 +2333,7 @@ class MemeWiki(Star):
 
     def _cfg(self, key: str, default: Any = None) -> Any:
         """读配置：分组内新键优先，顶层旧键兜底（旧配置在迁移前也能用）。"""
-        cfg = self.config if isinstance(self.config, dict) else {}
+        cfg = self.config if isinstance(getattr(self, "config", None), dict) else {}
         return self._flat_config(cfg).get(key, default)
 
     async def _migrate_flat_config(self) -> None:
@@ -3725,8 +3725,9 @@ class MemeWiki(Star):
                 lines.append("【怎么用 / 怎么接】\\n" + self._clip(data["usage"], 120))
             return "\\n".join(lines)
         lines = [f"【梗百科】{data['title']}"]
+        show_source = bool(self._cfg("show_source", True))
         source = data.get("source") if isinstance(data.get("source"), dict) else {}
-        age = self._age_label(str(source.get("published") or "")) if for_llm else ""
+        age = self._age_label(str(source.get("published") or "")) if (for_llm and show_source) else ""
         if age:
             lines.append(age)
         if data["note"]:
@@ -3741,7 +3742,7 @@ class MemeWiki(Star):
                 lines.append(head + "\n" + self._clip(data["usage"], 600))
             if data["origin"]:
                 lines.append("【出处（仅用于理解，别照搬）】\n" + self._clip(data["origin"], 450))
-            if source.get("bvid"):
+            if show_source and source.get("bvid"):
                 video = f"https://www.bilibili.com/video/{source['bvid']}"
                 bits = []
                 if source.get("creator"):
@@ -5944,19 +5945,20 @@ class MemeWiki(Star):
         if data["extra"]:
             blocks.append(("meta", wrap("相关：" + "、".join(data["extra"]), font_meta, inner),
                            font_meta, (107, 114, 128), 14))
-        source = data.get("source") if isinstance(data.get("source"), dict) else {}
-        bvid = str(source.get("bvid") or "").strip()
-        if bvid:
-            meta = f"出处 {bvid}"
-            if source.get("creator"):
-                meta += f" · UP主 {self._clip(str(source['creator']), 24)}"
-            if source.get("published"):
-                meta += f" · {str(source['published'])[:7]}"
-            blocks.append(("meta", wrap(meta, font_small, inner),
-                           font_small, (156, 163, 175), 14))
-        elif source.get("updated_at"):
-            blocks.append(("meta", [f"收录 {str(source['updated_at'])[:7]}"],
-                           font_small, (156, 163, 175), 14))
+        if self._cfg("show_source", True):
+            source = data.get("source") if isinstance(data.get("source"), dict) else {}
+            bvid = str(source.get("bvid") or "").strip()
+            if bvid:
+                meta = f"出处 {bvid}"
+                if source.get("creator"):
+                    meta += f" · UP主 {self._clip(str(source['creator']), 24)}"
+                if source.get("published"):
+                    meta += f" · {str(source['published'])[:7]}"
+                blocks.append(("meta", wrap(meta, font_small, inner),
+                               font_small, (156, 163, 175), 14))
+            elif source.get("updated_at"):
+                blocks.append(("meta", [f"收录 {str(source['updated_at'])[:7]}"],
+                               font_small, (156, 163, 175), 14))
 
         footer = data.get("custom") or f"cnmeme.wiki/词条/{data.get('slug', '')}"
         heights = []
