@@ -113,10 +113,15 @@
   .pager span { color: var(--muted); font-size: 12px; }
   .switch { display: flex; align-items: center; gap: 8px; margin: 10px 0; }
   .switch input { width: 16px; height: 16px; }
-  .reportImg { max-width: 100%; border: 1px solid var(--border); border-radius: 8px; margin-top: 10px; }
   .flash { position: fixed; right: 16px; bottom: 16px; background: var(--panel); border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: 8px; padding: 10px 14px; box-shadow: 0 8px 24px rgba(0,0,0,.16); display: none; max-width: 360px; z-index: 20; }
   .flash.show { display: block; }
   .flash.err { border-left-color: var(--danger); }
+  .modalMask { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; padding: 20px; background: rgba(15,23,42,.45); z-index: 30; }
+  .modalMask.show { display: flex; }
+  .modalBox { width: min(560px, 100%); background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 18px; box-shadow: 0 18px 48px rgba(0,0,0,.28); }
+  .modalBox h3 { margin: 0 0 6px; font-size: 16px; }
+  .modalBox textarea { min-height: 170px; }
+  .modalActions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
   .flash.ok { border-left-color: var(--ok); }
   @media (max-width: 620px) {
     body { padding: 12px; }
@@ -130,7 +135,7 @@
   <div class="topbar">
     <div>
       <h1>梗百科</h1>
-      <div class="sub">群隔离词条、梗榜、检索档案与常用设置，都在这里。</div>
+      <div class="sub">群隔离词条、梗榜、检索档案，都在这里。</div>
     </div>
     <div class="scopeBox">
       <label for="scope">作用域</label>
@@ -147,7 +152,6 @@
     <button data-tab="sync">同步</button>
     <button data-tab="contribute">投稿</button>
     <button data-tab="groupnames">群名</button>
-    <button data-tab="settings">设置</button>
   </div>
 
   <!-- 仪表盘 -->
@@ -293,7 +297,7 @@
         <button id="arcJumpGo" class="mini">跳转</button>
       </div>
       <div class="tableWrap">
-        <table><thead><tr><th style="width:160px">词</th><th style="width:80px">状态</th><th style="width:110px">来源</th><th style="width:110px">命中/想问</th><th style="width:150px">更新时间</th><th>内容</th><th style="width:120px"></th></tr></thead>
+        <table><thead><tr><th style="width:160px">词</th><th style="width:80px">状态</th><th style="width:110px">来源</th><th style="width:110px">命中/想问</th><th style="width:150px">更新时间</th><th>内容</th><th style="width:185px"></th></tr></thead>
         <tbody id="arcBody"><tr><td colspan="7" class="empty">加载中…</td></tr></tbody></table>
       </div>
       <div class="pager">
@@ -444,33 +448,23 @@
       <div class="hint">也可以由群管理员在群里发 /梗群名 设置。</div>
     </div>
   </div>
+</div>
 
-  <!-- 设置 -->
-  <div class="view" id="view-settings">
-    <div class="panel">
-      <h2>本群设置</h2>
-      <div class="row">
-        <div class="field" style="flex:0 0 220px;"><label for="styleSel">接梗风格</label><select id="styleSel"><option value="joke">接梗优先</option><option value="meme">玩梗优先</option><option value="plain">不懂梗</option></select></div>
+  <div class="modalMask" id="arcUploadModal">
+    <div class="modalBox">
+      <h3>上传梗到 cnmeme.wiki</h3>
+      <div class="hint">确认标题和正文后会提交到站方审核队列，审核通过才会进词库。</div>
+      <div class="field"><label for="arcUploadTitle">标题（2–40 字）</label><input id="arcUploadTitle" maxlength="40" placeholder="比如：哈基米" /></div>
+      <div class="field"><label for="arcUploadBody">正文（30–4000 字，写来源 + 用法）</label><textarea id="arcUploadBody" maxlength="4000" placeholder="来源：…&#10;用法：…"></textarea></div>
+      <div class="status" id="arcUploadStatus"></div>
+      <div class="modalActions">
+        <button id="arcUploadCancel">取消</button>
+        <button class="primary" id="arcUploadGo">确认上传</button>
       </div>
-      <div class="switch"><input type="checkbox" id="setRanking" /><label for="setRanking" style="margin:0;">开启群梗榜统计</label></div>
-      <div class="switch"><input type="checkbox" id="setManage" /><label for="setManage" style="margin:0;">管理类指令仅管理员可用</label></div>
-      <div class="status" id="setStatus"></div>
-      <div class="hint" id="setScopeHint"></div>
-      <div class="hint">这里改的是本群覆盖；全局默认值在 AstrBot 的插件配置页。改权限本身始终仅管理员。</div>
-    </div>
-    <div class="panel">
-      <h2>年度梗报告</h2>
-      <div class="row">
-        <div class="field" style="flex:0 0 160px;"><label for="reportYear">年份</label><input id="reportYear" type="number" min="2000" max="2100" step="1" /></div>
-        <div class="field" style="flex:0 0 auto;"><button class="primary" id="reportRun">生成</button></div>
-        <div class="field" style="flex:0 0 auto;"><a id="reportDownload" download style="display:none;"><button>下载 PNG</button></a></div>
-      </div>
-      <div class="status" id="reportStatus"></div>
-      <img id="reportImg" class="reportImg" alt="" style="display:none;" />
     </div>
   </div>
-</div>
-<div class="flash" id="flash"></div>
+
+  <div class="flash" id="flash"></div>
 
 <script>
 (function () {
@@ -565,7 +559,6 @@
     var groupHint = isGroup() ? "" : "当前是全局作用域：写入的是所有群共用的词条/别名。";
     if ($("termScopeHint")) $("termScopeHint").textContent = groupHint;
     if ($("aliasScopeHint")) $("aliasScopeHint").textContent = groupHint;
-    if ($("setScopeHint")) $("setScopeHint").textContent = isGroup() ? "当前群：" + scopeLabel() : "当前是全局默认；选一个群可单独覆盖。";
     if ($("rankHint")) $("rankHint").textContent = isGroup() ? "" : "梗榜按群统计，请先在顶部选一个群。";
   }
 
@@ -632,7 +625,6 @@
     else if (tab === "sync") loadSync();
     else if (tab === "contribute") loadContribute();
     else if (tab === "groupnames") loadGroupNames();
-    else if (tab === "settings") loadSettings();
   }
 
   /* ---------------- 仪表盘 ---------------- */
@@ -953,6 +945,7 @@
           '<td class="meta">' + esc(srcLabel) + '</td><td class="meta">' + (it.hits || 0) + " / " + (it.searches || 0) + '</td>' +
           '<td class="meta">' + esc(fmtTime(it.updated_at)) + '</td><td>' + preview + '</td>' +
           '<td><button class="mini arc-edit" data-idx="' + idx + '">编辑</button> ' +
+          '<button class="mini arc-upload" data-idx="' + idx + '">上传</button> ' +
           '<button class="mini del arc-del" data-term="' + esc(it.term) + '">删除</button></td></tr>';
       }).join("") : '<tr><td colspan="7" class="empty">没有匹配的档案</td></tr>';
       window.__arcItems = items;
@@ -991,6 +984,45 @@
   $("arcJumpGo").addEventListener("click", jumpArchivePage);
   $("arcJump").addEventListener("keydown", function (ev) {
     if (ev.key === "Enter") { ev.preventDefault(); jumpArchivePage(); }
+  });
+
+  var arcUploadItem = null;
+  function openArcUpload(item) {
+    arcUploadItem = item;
+    $("arcUploadTitle").value = item.term || "";
+    $("arcUploadBody").value = item.hint || "";
+    setStatus($("arcUploadStatus"), "");
+    $("arcUploadModal").classList.add("show");
+    setTimeout(function () { $("arcUploadTitle").focus(); }, 0);
+  }
+  function closeArcUpload() {
+    $("arcUploadModal").classList.remove("show");
+    arcUploadItem = null;
+  }
+  $("arcUploadCancel").addEventListener("click", closeArcUpload);
+  $("arcUploadModal").addEventListener("click", function (ev) {
+    if (ev.target === this) closeArcUpload();
+  });
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape" && $("arcUploadModal").classList.contains("show")) closeArcUpload();
+  });
+  $("arcUploadGo").addEventListener("click", async function () {
+    var title = ($("arcUploadTitle").value || "").trim();
+    var body = ($("arcUploadBody").value || "").trim();
+    if (title.length < 2 || title.length > 40) { setStatus($("arcUploadStatus"), "标题要 2–40 字", "err"); return; }
+    if (body.length < 30 || body.length > 4000) { setStatus($("arcUploadStatus"), "正文要 30–4000 字", "err"); return; }
+    var btn = this;
+    btn.disabled = true;
+    setStatus($("arcUploadStatus"), "上传中…");
+    try {
+      var p = unwrap(await api("POST", "contrib/create", { scope: scope, title: title, content_md: body }));
+      if (p && p.status === "error") throw new Error(p.message || "上传失败");
+      closeArcUpload();
+      flash("已提交审核（编号 " + (p.short_id || p.request_id) + "）", "ok");
+      await loadSubmissions();
+    } catch (e) {
+      setStatus($("arcUploadStatus"), "上传失败：" + (e.message || e), "err");
+    } finally { btn.disabled = false; }
   });
 
   var arcSummaryTimer = null;
@@ -1036,7 +1068,14 @@
 
   $("arcBody").addEventListener("click", function (ev) {
     var edit = ev.target.closest("button.arc-edit");
+    var up = ev.target.closest("button.arc-upload");
     var del = ev.target.closest("button.arc-del");
+    if (up) {
+      var upIdx = Number(up.getAttribute("data-idx"));
+      var upItem = (window.__arcItems || [])[upIdx];
+      if (upItem) openArcUpload(upItem);
+      return;
+    }
     if (edit) {
       var idx = Number(edit.getAttribute("data-idx"));
       var item = (window.__arcItems || [])[idx];
@@ -1529,56 +1568,6 @@
     }
   });
 
-  /* ---------------- 设置 / 年报 ---------------- */
-
-  async function loadSettings() {
-    try {
-      var payload = unwrap(await api("GET", withScope("stats?days=7")));
-      var s = payload.settings || {};
-      $("styleSel").value = s.reply_style || "joke";
-      $("setRanking").checked = !!s.ranking;
-      $("setManage").checked = !!s.manage_admin_only;
-      if (!$("reportYear").value) $("reportYear").value = String(new Date().getFullYear());
-    } catch (e) {
-      setStatus($("setStatus"), "读取设置失败：" + (e.message || e), "err");
-    }
-  }
-  function saveSetting(key, value) {
-    return api("POST", "group-settings", { scope: scope, key: key, value: value })
-      .then(unwrap).then(function (p) {
-        if (p && p.status === "error") throw new Error(p.message || "保存失败");
-        setStatus($("setStatus"), "已保存", "ok");
-      }).catch(function (e) {
-        setStatus($("setStatus"), "保存失败：" + (e.message || e), "err");
-      });
-  }
-  $("styleSel").addEventListener("change", function () { saveSetting("reply_style", this.value); });
-  $("setRanking").addEventListener("change", function () { saveSetting("ranking", this.checked); });
-  $("setManage").addEventListener("change", function () { saveSetting("manage_admin_only", this.checked); });
-  $("reportRun").addEventListener("click", async function () {
-    if (!isGroup()) return setStatus($("reportStatus"), "年报按群生成，请先选一个群", "err");
-    var year = Number($("reportYear").value || new Date().getFullYear());
-    this.disabled = true;
-    setStatus($("reportStatus"), "生成中…");
-    try {
-      var p = await api("POST", "report", { scope: scope, year: year });
-      if (p && p.status === "error") throw new Error(p.message || "生成失败");
-      var mime = (p && p.mime) || "image/png";
-      var b64 = typeof p === "string" ? p : (p && p.data);
-      if (!b64) throw new Error("生成失败：没有拿到图片数据");
-      var src = "data:" + mime + ";base64," + b64;
-      $("reportImg").src = src;
-      $("reportImg").style.display = "block";
-      var a = $("reportDownload");
-      a.href = src;
-      a.download = "梗年报-" + scopeLabel() + "-" + year + ".png";
-      a.style.display = "inline-block";
-      setStatus($("reportStatus"), "已生成", "ok");
-    } catch (e) {
-      setStatus($("reportStatus"), "生成失败：" + (e.message || e), "err");
-    } finally { this.disabled = false; }
-  });
-
   /* ---------------- 初始化 ---------------- */
 
   $("scope").addEventListener("change", function () {
@@ -1611,7 +1600,7 @@
     try {
       await loadScopes();
       var hashTab = String(location.hash || "").replace(/^#/, "");
-      var known = ["dashboard", "terms", "aliases", "ranking", "archive", "sync", "contribute", "groupnames", "settings"];
+      var known = ["dashboard", "terms", "aliases", "ranking", "archive", "sync", "contribute", "groupnames"];
       activate(known.indexOf(hashTab) >= 0 ? hashTab : "dashboard");
     } catch (e) {
       flash("初始化失败：" + (e.message || e), "err");

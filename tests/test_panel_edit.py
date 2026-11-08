@@ -63,10 +63,16 @@ class PanelEditMarkupTests(unittest.TestCase):
             'id="arcJump"',
             'id="arcJumpGo"',
             "jumpArchivePage",
+            'class="mini arc-upload"',
+            'id="arcUploadModal"',
+            'id="arcUploadGo"',
+            "openArcUpload",
             "archive/summarize",
         ):
             self.assertIn(token, html)
         self.assertLess(html.index('id="arcPrev"'), html.index('<tbody id="arcBody"'))
+        self.assertNotIn('data-tab="settings"', html)
+        self.assertNotIn('id="view-settings"', html)
 
 
 if __name__ == "__main__":
