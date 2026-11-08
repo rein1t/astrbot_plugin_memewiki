@@ -59,6 +59,7 @@ def _load_main_probes():
         "_worth_search", "_archive_summary_rows", "_run_archive_summary",
         "_api_archive_summarize", "_api_archive_summarize_status", "_summary_hint_usable",
         "_sync_today_count",
+        "_sync_ts",
     }
     wanted_constants = {
         "_EDGE_CHARS", "_AT_MENTION", "_WAKE_WORDS", "_ASK_PATTERN",

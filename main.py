@@ -862,7 +862,7 @@ class MemeWiki(Star):
                 "rc": state.get("rc"),
                 "log": list(state.get("log") or []),
                 "db": db,
-                "last_sync_at": self._state.get("last_sync_at"),
+                "last_sync_at": self._sync_ts(self._state.get("last_sync_at")) or None,
                 "last_sync_rc": self._state.get("last_sync_rc"),
             }
         )
@@ -928,22 +928,26 @@ class MemeWiki(Star):
         return out
 
     @staticmethod
-    def _sync_today_count(last_sync_at: Any, last_sync_count: int) -> int:
-        """只有今天成功同步过，才把上次的词条数算进「今日同步」。"""
-        if not last_sync_at:
-            return 0
+    def _sync_ts(value: Any) -> float:
+        """兼容时间戳和旧版「YYYY-mm-dd HH:MM:SS」字符串。"""
+        if not value:
+            return 0.0
         try:
-            if isinstance(last_sync_at, (int, float)):
-                ts = float(last_sync_at)
-            else:
-                text = str(last_sync_at).strip()
-                try:
-                    ts = float(text)
-                except ValueError:
-                    ts = datetime.strptime(text[:19], "%Y-%m-%d %H:%M:%S").timestamp()
-            if _day_str(ts) != _day_str():
-                return 0
+            if isinstance(value, (int, float)):
+                return float(value)
+            text = str(value).strip()
+            try:
+                return float(text)
+            except ValueError:
+                return datetime.strptime(text[:19], "%Y-%m-%d %H:%M:%S").timestamp()
         except Exception:  # noqa: BLE001
+            return 0.0
+
+    @classmethod
+    def _sync_today_count(cls, last_sync_at: Any, last_sync_count: int) -> int:
+        """只有今天成功同步过，才把上次的词条数算进「今日同步」。"""
+        ts = cls._sync_ts(last_sync_at)
+        if not ts or _day_str(ts) != _day_str():
             return 0
         return int(last_sync_count or 0)
 
@@ -993,7 +997,7 @@ class MemeWiki(Star):
             "candidate": self._candidate_on(scope),
             "manage_admin_only": self._manage_only(scope),
         }
-        last_sync_at = self._state.get("last_sync_at")
+        last_sync_at = self._sync_ts(self._state.get("last_sync_at")) or None
         last_sync_count = int(self._state.get("last_sync_count") or 0)
         today_sync_count = self._sync_today_count(last_sync_at, last_sync_count)
         return jsonify(
