@@ -75,6 +75,8 @@ def _load_main_probes():
         "_contrib_quota_block", "_parse_upload", "_validate_contribution",
         "_merge_list", "_split_keywords", "_status_label", "_short_id",
         "_alias_pending", "_slug_of",
+        "_archive_put", "_archive_get", "_archive_enabled", "_normalize_query",
+        "_contrib_counts",
     }
     wanted_constants = {
         "_EDGE_CHARS", "_AT_MENTION", "_WAKE_WORDS", "_ASK_PATTERN",
@@ -85,7 +87,7 @@ def _load_main_probes():
         "_CJK_RUN", "_ASCII_RUN", "_CANDIDATE_STOP", "_CANDIDATE_REPEAT",
         "_CANDIDATE_PUNCT",
         "_STYLE_LABELS", "_HELP_SECTIONS", "_LEGACY_CONFIG", "_LEGACY_MISSING",
-        "_SOCIAL_PHRASES", "_ARCHIVE_JUNK", "_SUBMIT_LABELS",
+        "_SOCIAL_PHRASES", "_ARCHIVE_JUNK", "_SUBMIT_LABELS", "SEARCH_CLIP",
         "WIKI_ORIGIN", "INTEGRATION_ENTRY_PATH", "INTEGRATION_REQUEST_PATH",
         "PUBLIC_MEMES_PATH",
     }

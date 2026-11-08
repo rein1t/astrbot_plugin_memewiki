@@ -581,6 +581,16 @@ class MemeWiki(Star):
             ("/astrbot_plugin_memewiki/archive/delete", self._api_archive_delete, ["POST"], "删除档案"),
             ("/astrbot_plugin_memewiki/archive/summarize", self._api_archive_summarize, ["POST"], "一键整理档案"),
             ("/astrbot_plugin_memewiki/archive/summarize/status", self._api_archive_summarize_status, ["GET"], "整理档案进度"),
+            ("/astrbot_plugin_memewiki/contrib/status", self._api_contrib_status, ["GET"], "投稿连接与队列概览"),
+            ("/astrbot_plugin_memewiki/contrib/submissions", self._api_contrib_submissions, ["GET"], "投稿队列"),
+            ("/astrbot_plugin_memewiki/contrib/request", self._api_contrib_request, ["GET"], "查询单条投稿"),
+            ("/astrbot_plugin_memewiki/contrib/rotate", self._api_contrib_rotate, ["POST"], "续期投稿凭证"),
+            ("/astrbot_plugin_memewiki/source/coverage", self._api_source_coverage, ["GET"], "出处信息覆盖"),
+            ("/astrbot_plugin_memewiki/miss", self._api_miss, ["GET"], "查不到的词"),
+            ("/astrbot_plugin_memewiki/miss/ignore", self._api_miss_ignore, ["POST"], "忽略查不到的词"),
+            ("/astrbot_plugin_memewiki/alias/pending", self._api_alias_pending, ["GET"], "待上传别名"),
+            ("/astrbot_plugin_memewiki/alias/upload", self._api_alias_upload, ["POST"], "上传待审别名"),
+            ("/astrbot_plugin_memewiki/alias/reconcile", self._api_alias_reconcile, ["GET"], "别名对账摘要"),
         ]
         for route, handler, methods, desc in routes:
             try:
@@ -1424,6 +1434,308 @@ class MemeWiki(Star):
                 "started_at": state.get("started_at"),
                 "finished_at": state.get("finished_at"),
                 "error": str(state.get("error") or ""),
+            }
+        )
+
+    # ---------------- WebUI：投稿 / 出处覆盖 / 查不到的词 / 待传别名 ----------------
+
+    def _contrib_counts(self) -> dict[str, int]:
+        conn = None
+        counts: dict[str, int] = {}
+        try:
+            conn = self._submissions_conn()
+            for row in conn.execute(
+                "SELECT status, COUNT(*) FROM submissions GROUP BY status"
+            ).fetchall():
+                counts[str(row[0] or "")] = int(row[1] or 0)
+        except sqlite3.Error as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 读取投稿统计失败: {exc}")
+        finally:
+            if conn is not None:
+                conn.close()
+        return counts
+
+    async def _api_contrib_status(self):
+        scope = _valid_scope(str(request.args.get("scope") or ""))
+        state = self._credential_state()
+        pending = self._alias_pending()
+        used = self._quota_count(24)
+        return jsonify(
+            {
+                "status": "ok",
+                "scope": scope,
+                "contribute_on": self._contribute_on(scope),
+                "credential": state,
+                "counts": self._contrib_counts(),
+                "quota": {"used": used, "limit": 100},
+                "alias_pending": sum(len(items) for items in pending.values()),
+                "alias_targets": len(pending),
+            }
+        )
+
+    async def _api_contrib_submissions(self):
+        try:
+            limit = int(request.args.get("limit") or 20)
+        except (TypeError, ValueError):
+            limit = 20
+        limit = max(1, min(limit, 50))
+        wanted = str(request.args.get("status") or "").strip()
+        items = self._submission_recent(50)
+        if wanted:
+            items = [item for item in items if str(item.get("status") or "") == wanted]
+        items = items[:limit]
+        for item in items:
+            status_value = str(item.get("status") or "")
+            item["status_label"] = self._status_label(status_value)
+            item["short_id"] = self._short_id(str(item.get("request_id") or ""))
+        return jsonify({"status": "ok", "items": items})
+
+    async def _api_contrib_request(self):
+        request_id = str(request.args.get("request_id") or "").strip()
+        if not request_id:
+            return jsonify({"status": "error", "message": "缺 request_id"}), 400
+        rows = self._submission_by_prefix(request_id)
+        if not rows:
+            return jsonify({"status": "error", "message": "本地没有这条投稿记录"}), 404
+        if len(rows) > 1:
+            return jsonify({"status": "error", "message": "编号不唯一，请写长一点"}), 400
+        row = rows[0]
+        rid = str(row.get("request_id") or "")
+        checked = float(row.get("checked_at") or 0)
+        if checked and time.time() - checked < 10:
+            return jsonify({"status": "busy", "message": "10 秒内只查一次，稍等"}), 409
+        token = str(self._read_credentials().get("token") or "")
+        if not token:
+            return jsonify({"status": "error", "message": "缺投稿凭证"}), 400
+        code, data = await self._wiki_request(
+            "GET", INTEGRATION_REQUEST_PATH + rid, token=token, timeout=10.0
+        )
+        if code in (401, 403):
+            self._mark_token_invalid()
+            return jsonify({"status": "error", "message": "投稿凭证失效"}), 401
+        if code == 429:
+            return jsonify({"status": "error", "message": "站方限流，稍后再查"}), 429
+        if code != 200:
+            message = str(data.get("detail") or data.get("message") or "").strip()
+            return (
+                jsonify({"status": "error", "message": message or f"站方返回 {code}"}),
+                502 if code == 0 or code >= 500 else 400,
+            )
+        remote_status = str(data.get("status") or "")
+        entry_slug = str(data.get("entry_slug") or "")
+        if remote_status:
+            self._submission_update(rid, remote_status, entry_slug)
+        return jsonify(
+            {
+                "status": "ok",
+                "request_id": rid,
+                "remote_status": remote_status,
+                "status_label": self._status_label(remote_status),
+                "entry_slug": entry_slug,
+                "duplicate": bool(data.get("duplicate")),
+                "updated_at": time.time(),
+            }
+        )
+
+    async def _api_contrib_rotate(self):
+        data = self._read_credentials()
+        token = str(data.get("token") or "")
+        if not token:
+            return jsonify({"status": "error", "message": "还没有投稿凭证"}), 400
+        code, resp = await self._wiki_request(
+            "POST", "/api/v1/integrations/credentials/rotate", {}, token=token, timeout=15.0
+        )
+        if code in (401, 403):
+            self._mark_token_invalid()
+            return jsonify({"status": "error", "message": "旧凭证已失效，需重新领取"}), 401
+        if code == 429:
+            return jsonify({"status": "error", "message": "站方限流（429），稍后再试"}), 429
+        if code != 200:
+            message = str(resp.get("detail") or resp.get("message") or "").strip()
+            return (
+                jsonify({"status": "error", "message": message or f"站方返回 {code}"}),
+                502 if code == 0 or code >= 500 else 400,
+            )
+        new_token = str(resp.get("token") or "")
+        if not new_token:
+            return jsonify({"status": "error", "message": "站方没有返回新 token"}), 502
+        data["token"] = new_token
+        data["expires_at"] = str(resp.get("expires_at") or "")
+        data["token_invalid"] = False
+        self._write_credentials(data)
+        return jsonify(
+            {
+                "status": "ok",
+                "credential": self._credential_state(),
+                "message": "凭证已轮换，旧 token 立即作废。",
+            }
+        )
+
+    async def _api_source_coverage(self):
+        conn = self._db()
+        if conn is None:
+            return jsonify({"status": "error", "message": "词库还没准备好"}), 503
+        try:
+            memes = int(conn.execute("SELECT COUNT(*) FROM memes").fetchone()[0])
+            built_at = ""
+            with contextlib.suppress(sqlite3.Error):
+                row = conn.execute("SELECT value FROM meta WHERE key = 'built_at'").fetchone()
+                built_at = str(row[0]) if row else ""
+            extras = 0
+            creators = 0
+            enabled = False
+            try:
+                extras = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM extras WHERE bvid != ''"
+                    ).fetchone()[0]
+                )
+                creators = int(
+                    conn.execute(
+                        "SELECT COUNT(DISTINCT creator) FROM extras WHERE creator != ''"
+                    ).fetchone()[0]
+                )
+                enabled = True
+            except sqlite3.Error:
+                enabled = False
+        except sqlite3.Error as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 读取出处覆盖失败: {exc}")
+            return jsonify({"status": "error", "message": "读词库失败"}), 500
+        finally:
+            conn.close()
+        return jsonify(
+            {
+                "status": "ok",
+                "enabled": enabled,
+                "memes": memes,
+                "extras": extras,
+                "creators": creators,
+                "built_at": built_at,
+            }
+        )
+
+    async def _api_miss(self):
+        try:
+            limit = int(request.args.get("limit") or 50)
+        except (TypeError, ValueError):
+            limit = 50
+        limit = max(1, min(limit, 100))
+        conn = None
+        items: list[dict] = []
+        try:
+            conn = self._archive_conn()
+            now = time.time()
+            for row in conn.execute(
+                "SELECT term, hint, searches, updated_at, ignored_until"
+                " FROM archive WHERE status = 'miss'"
+                " ORDER BY searches DESC, updated_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall():
+                ignored_until = float(row[4] or 0)
+                items.append(
+                    {
+                        "term": str(row[0]),
+                        "hint": str(row[1] or "")[:120],
+                        "searches": int(row[2] or 0),
+                        "updated_at": float(row[3] or 0),
+                        "ignored_until": ignored_until,
+                        "ignored": ignored_until > now,
+                    }
+                )
+        except sqlite3.Error as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 读取查不到的词失败: {exc}")
+            return jsonify({"status": "error", "message": "读档案失败"}), 500
+        finally:
+            if conn is not None:
+                conn.close()
+        return jsonify({"status": "ok", "items": items})
+
+    async def _api_miss_ignore(self):
+        data = (await request.get_json(silent=True)) or {}
+        term = str(data.get("term") or "").strip()
+        key = self._normalize_query(term)
+        if not key:
+            return jsonify({"status": "error", "message": "缺 term"}), 400
+        try:
+            days = int(data.get("days", 30))
+        except (TypeError, ValueError):
+            days = 30
+        until = 0.0 if days <= 0 else time.time() + days * 86400
+        conn = None
+        try:
+            conn = self._archive_conn()
+            with conn:
+                cur = conn.execute(
+                    "UPDATE archive SET ignored_until = ? WHERE term = ?", (until, key)
+                )
+            if cur.rowcount == 0:
+                return jsonify({"status": "error", "message": "档案里没有这个词"}), 404
+        except sqlite3.Error as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 忽略查不到的词失败: {exc}")
+            return jsonify({"status": "error", "message": "写档案失败"}), 500
+        finally:
+            if conn is not None:
+                conn.close()
+        return jsonify({"status": "ok", "term": key, "ignored_until": until})
+
+    async def _api_alias_pending(self):
+        pending = self._alias_pending()
+        items = [
+            {
+                "target": target,
+                "slug": self._slug_of(target),
+                "aliases": list(aliases),
+                "count": len(aliases),
+            }
+            for target, aliases in pending.items()
+        ]
+        return jsonify({"status": "ok", "items": items, "total": len(pending)})
+
+    async def _api_alias_upload(self):
+        data = (await request.get_json(silent=True)) or {}
+        scope = _valid_scope(str(data.get("scope") or ""))
+        targets = [str(item).strip() for item in (data.get("targets") or []) if str(item).strip()]
+        pending = self._alias_pending(targets)
+        if not pending:
+            return jsonify({"status": "error", "message": "没有待上传的别名"}), 400
+        blocked = self._require_contrib(scope)
+        if blocked:
+            return jsonify({"status": "error", "message": blocked}), 400
+        used = self._quota_count(24)
+        if used >= 100:
+            return jsonify({"status": "error", "message": "今天的投稿配额用完了（100 条/天）"}), 429
+        daily = int(self._cfg("alias_upload_daily", 5) or 0)
+        if daily > 0 and len(pending) > daily:
+            return (
+                jsonify(
+                    {"status": "error", "message": f"一次最多上传 {daily} 条词条，请分批"}
+                ),
+                400,
+            )
+        remaining = 100 - used
+        if len(pending) > remaining:
+            return (
+                jsonify(
+                    {"status": "error", "message": f"今天只剩 {remaining} 条配额，整批不发"}
+                ),
+                429,
+            )
+        token = str(self._read_credentials().get("token") or "")
+        if not token:
+            return jsonify({"status": "error", "message": "缺投稿凭证"}), 400
+        result = await self._alias_upload_core(scope, "webui", pending, token)
+        return jsonify({"status": "ok", "result": result})
+
+    async def _api_alias_reconcile(self):
+        summary = self._state.get("alias_reconcile")
+        if not isinstance(summary, dict):
+            summary = {}
+        pending = self._alias_pending()
+        return jsonify(
+            {
+                "status": "ok",
+                "summary": summary,
+                "pending": sum(len(items) for items in pending.values()),
             }
         )
 
@@ -3915,9 +4227,9 @@ class MemeWiki(Star):
         async for item in self._alias_upload_execute(event, scope, uid, pending, token):
             yield item
 
-    async def _alias_upload_execute(
-        self, event: AstrMessageEvent, scope: str, uid: str, pending: dict, token: str
-    ):
+    async def _alias_upload_core(
+        self, scope: str, uid: str, pending: dict, token: str
+    ) -> dict:
         ok = 0
         skipped: list[str] = []
         failed: list[str] = []
@@ -4014,6 +4326,21 @@ class MemeWiki(Star):
             async with self._aliases_lock:
                 await asyncio.to_thread(self._save_aliases)
             self._invalidate_term_cache()
+        return {
+            "ok": ok,
+            "skipped": skipped,
+            "failed": failed,
+            "stop_reason": stop_reason,
+        }
+
+    async def _alias_upload_execute(
+        self, event: AstrMessageEvent, scope: str, uid: str, pending: dict, token: str
+    ):
+        result = await self._alias_upload_core(scope, uid, pending, token)
+        ok = int(result.get("ok") or 0)
+        skipped = list(result.get("skipped") or [])
+        failed = list(result.get("failed") or [])
+        stop_reason = str(result.get("stop_reason") or "")
         lines: list[str] = []
         if ok:
             lines.append(f"已提交 {ok} 条词条的别名，等待审核。")
@@ -5822,6 +6149,12 @@ class MemeWiki(Star):
                     "ALTER TABLE archive ADD COLUMN searches INTEGER NOT NULL DEFAULT 0"
                 )
                 conn.commit()
+            if "ignored_until" not in cols:
+                # P5 面板「查不到的词」可忽略 30 天：到点前不再用 miss 短路联网。
+                conn.execute(
+                    "ALTER TABLE archive ADD COLUMN ignored_until REAL NOT NULL DEFAULT 0"
+                )
+                conn.commit()
         except sqlite3.Error as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 档案表迁移失败（按旧结构继续）: {exc}")
         return conn
@@ -5837,8 +6170,8 @@ class MemeWiki(Star):
             # 连接（Windows 上还会把 db 文件锁住）。外层 closing 负责关。
             with contextlib.closing(self._archive_conn()) as conn, conn:
                 row = conn.execute(
-                    "SELECT term, hint, source, status, created_at, updated_at, hits, searches"
-                    " FROM archive WHERE term = ?",
+                    "SELECT term, hint, source, status, created_at, updated_at, hits, searches,"
+                    " ignored_until FROM archive WHERE term = ?",
                     (key,),
                 ).fetchone()
         except sqlite3.Error as exc:  # noqa: BLE001
@@ -5856,8 +6189,11 @@ class MemeWiki(Star):
             "updated_at": stamp,
             "hits": int(row[6] or 0),
             "searches": int(row[7] or 0),
+            "ignored_until": float(row[8] or 0),
             "age": max(0.0, time.time() - stamp),
         }
+        if data["status"] == "miss" and data["ignored_until"] > time.time():
+            return None
         if max_age is not None and data["age"] > max_age:
             return None
         return data
@@ -5900,12 +6236,14 @@ class MemeWiki(Star):
             # 连接（Windows 上还会把 db 文件锁住）。外层 closing 负责关。
             with contextlib.closing(self._archive_conn()) as conn, conn:
                 conn.execute(
-                    "INSERT INTO archive (term, hint, source, status, created_at, updated_at, hits, searches)"
-                    " VALUES (?, ?, ?, ?, ?, ?, 0, ?)"
+                    "INSERT INTO archive (term, hint, source, status, created_at, updated_at,"
+                    " hits, searches, ignored_until) VALUES (?, ?, ?, ?, ?, ?, 0, ?, 0)"
                     " ON CONFLICT(term) DO UPDATE SET"
                     " hint = excluded.hint, source = excluded.source,"
                     " status = excluded.status, updated_at = excluded.updated_at,"
-                    " searches = searches + CASE WHEN excluded.status = 'miss' THEN 1 ELSE 0 END",
+                    " searches = searches + CASE WHEN excluded.status = 'miss' THEN 1 ELSE 0 END,"
+                    " ignored_until = CASE WHEN excluded.status = 'ok' THEN 0"
+                    " ELSE archive.ignored_until END",
                     (key, body, source, status, now, now, 1 if status == "miss" else 0),
                 )
         except sqlite3.Error as exc:  # noqa: BLE001

@@ -290,5 +290,72 @@ class PublicLookupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await p._public_lookup("x"))[0], "error")
 
 
+class ArchiveIgnoreTests(unittest.TestCase):
+    """P5「查不到的词」：miss 可以人工忽略，命中 ok 自动解除。"""
+
+    def _probe(self, tmp: str) -> Probe:
+        p = Probe()
+        p._archive_path = Path(tmp) / "search_archive.db"
+        p._cfg = lambda key, default=None: default
+        return p
+
+    def test_ignored_miss_is_hidden_and_ok_clears_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._probe(tmp)
+            hint = "一段够长的档案内容，里面确实提到了测试词。"
+            self.assertTrue(p._archive_put("测试词", hint, "search", "miss"))
+            row = p._archive_get("测试词")
+            self.assertIsNotNone(row)
+            self.assertEqual(row["status"], "miss")
+            self.assertEqual(row["ignored_until"], 0.0)
+
+            conn = p._archive_conn()
+            conn.execute(
+                "UPDATE archive SET ignored_until = ? WHERE term = ?",
+                (time.time() + 3600, "测试词"),
+            )
+            conn.commit()
+            conn.close()
+
+            self.assertIsNone(p._archive_get("测试词"))
+            # 再次 miss 不能把人工忽略改回去
+            p._archive_put("测试词", hint, "search", "miss")
+            self.assertIsNone(p._archive_get("测试词"))
+            # 真的搜到了（ok）就清掉忽略
+            p._archive_put("测试词", hint, "dict", "ok")
+            row = p._archive_get("测试词")
+            self.assertIsNotNone(row)
+            self.assertEqual(row["status"], "ok")
+            self.assertEqual(row["ignored_until"], 0.0)
+
+    def test_old_archive_table_gets_ignored_column(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "search_archive.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE archive (term TEXT PRIMARY KEY, hint TEXT NOT NULL DEFAULT '',"
+                " source TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'ok',"
+                " created_at REAL NOT NULL, updated_at REAL NOT NULL, hits INTEGER NOT NULL DEFAULT 0,"
+                " searches INTEGER NOT NULL DEFAULT 0)"
+            )
+            conn.commit()
+            conn.close()
+            p = self._probe(tmp)
+            conn = p._archive_conn()
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(archive)")}
+            conn.close()
+            self.assertIn("ignored_until", cols)
+
+
+class ContribCountsTests(unittest.TestCase):
+    def test_counts_by_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = make_probe(tmp)
+            p._submission_add("a1", "i1", "create", "A", "s", "queued")
+            p._submission_add("a2", "i2", "create", "B", "s", "queued")
+            p._submission_add("a3", "i3", "alias", "C", "s", "approved")
+            self.assertEqual(p._contrib_counts(), {"queued": 2, "approved": 1})
+
+
 if __name__ == "__main__":
     unittest.main()
