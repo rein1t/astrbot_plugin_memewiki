@@ -37,6 +37,16 @@ class MdParseTests(unittest.TestCase):
             self.assertLessEqual(font.getlength(joined), 60 + 1)
 
 
+class HtmlMarkdownTests(unittest.TestCase):
+    def test_strong_becomes_bold_marker(self):
+        text = Probe._html_to_text(
+            "<h2>来源</h2><p>这是<strong>粗体</strong>和<b>加粗</b>。</p>"
+        )
+        self.assertIn("## 来源", text)
+        self.assertIn("**粗体**", text)
+        self.assertIn("**加粗**", text)
+
+
 class CardMarkdownRenderTests(unittest.TestCase):
     def test_card_renders_markdown_structure(self):
         with tempfile.TemporaryDirectory() as tmp:

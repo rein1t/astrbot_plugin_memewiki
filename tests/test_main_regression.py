@@ -10,6 +10,7 @@ import ast
 import asyncio
 import contextlib
 import hashlib
+import html as htmllib
 import importlib.util
 import json
 import os
@@ -49,6 +50,7 @@ def _load_main_probes():
         "_terms_bucket",
         "_style_of", "_fit_hint", "_budget_hint", "_guidance_text",
         "_miss_hint", "_dict_hint", "_entry_text", "_clip", "_source_video_line",
+        "_html_to_text",
         "_md_inline_runs", "_md_wrap", "_md_paragraphs",
         "_is_single_digit", "_is_single_alnum",
         "_scope_label", "_annual_data", "_annual_summary", "_archive_conn",
@@ -137,6 +139,7 @@ def _load_main_probes():
     ns = {"os": os, "Path": Path, "contextlib": contextlib, "time": time,
           "re": re, "sqlite3": sqlite3, "asyncio": asyncio, "json": json,
           "hashlib": hashlib, "datetime": datetime, "logger": mock.Mock(),
+          "htmllib": htmllib,
           "parsedate_to_datetime": parsedate_to_datetime,
           "Image": Image, "ImageDraw": ImageDraw, "ImageFont": ImageFont,
           "_font": lambda *a, **k: ImageFont.load_default(),
