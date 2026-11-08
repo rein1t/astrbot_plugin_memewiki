@@ -27,6 +27,15 @@ class MdParseTests(unittest.TestCase):
         joined = "".join(seg for line in lines for seg, _ in line)
         self.assertEqual(joined, "基米和直播间")
 
+    def test_wrap_breaks_long_paragraph(self):
+        font = ImageFont.load_default()
+        text = "蓝色大肥鱼是网友对国产AI模型DeepSeek的调侃性代称。"
+        lines = Probe._md_wrap(text, font, 60)
+        self.assertGreater(len(lines), 1)
+        for line in lines:
+            joined = "".join(seg for seg, _ in line)
+            self.assertLessEqual(font.getlength(joined), 60 + 1)
+
 
 class CardMarkdownRenderTests(unittest.TestCase):
     def test_card_renders_markdown_structure(self):

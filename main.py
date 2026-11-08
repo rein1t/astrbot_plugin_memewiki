@@ -360,7 +360,7 @@ def _md_wrap(text: str, font, width: int) -> list[list[tuple[str, bool]]]:
         buf = ""
         for ch in seg:
             w = font.getlength(ch)
-            if cur and cur_w + w > width:
+            if cur_w + w > width and (cur or buf):
                 if buf:
                     cur.append((buf, bold))
                     buf = ""
