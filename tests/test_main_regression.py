@@ -76,7 +76,7 @@ def _load_main_probes():
         "_submission_recent", "_submission_prune_synced", "_quota_add", "_quota_count",
         "_contrib_quota_block", "_parse_upload", "_validate_contribution",
         "_merge_list", "_split_keywords", "_status_label", "_short_id",
-        "_alias_pending", "_slug_of",
+        "_alias_pending", "_slug_of", "alias_cmd",
         "_archive_put", "_archive_get", "_archive_enabled", "_normalize_query",
         "_contrib_counts",
         "_build_term_indexes", "_local_exact", "_pick_candidates",

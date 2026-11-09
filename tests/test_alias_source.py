@@ -1,4 +1,4 @@
-"""P1：出处可见（卡片 / 注入 / 梗龄）与别名体系（对象化 / 对账）。
+﻿"""P1：出处可见（卡片 / 注入 / 梗龄）与别名体系（对象化 / 对账）。
 
 覆盖：
 1. `_alias_entry` 兼容 v1 字符串与 v2 对象，坏值不抛；
@@ -354,6 +354,60 @@ class RenderCardTests(unittest.TestCase):
             }
             path = p._render_card(data)
             self.assertTrue(path.exists())
+
+
+class _AliasEvent:
+    """最小事件桩：只够 alias_cmd 判 scope 和取文案。"""
+
+    def __init__(self, message_str: str, group_id: str = ""):
+        self.message_str = message_str
+        self.unified_msg_origin = f"test:GroupMessage:{group_id}" if group_id else "test:PrivateMessage:1"
+        self._gid = group_id
+
+    def get_group_id(self):
+        return self._gid
+
+    def plain_result(self, text):
+        return ("plain", text)
+
+
+class AliasListCardTests(unittest.TestCase):
+    """别名列表卡片：没有本群别名时标题必须是「全局别名」，不能写「群别名」。"""
+
+    def _run(self, group_id: str, group_alias: bool):
+        p = Probe()
+        p._aliases = {"token来": {"target": "token来", "author": "u1", "ts": "2026-11-09 10:00:00"}}
+        p._aliases_groups = {}
+        if group_alias:
+            p._aliases_groups["test:GroupMessage:1"] = {"mj": {"target": "MJ", "author": "u1"}}
+        captured = {}
+        p._metric = lambda key: None
+
+        async def fake_rich(event, spec, fallback, kind):
+            captured["spec"] = spec
+            captured["kind"] = kind
+            if False:
+                yield None
+
+        p._rich = fake_rich
+        import asyncio
+
+        async def run():
+            async for _ in p.alias_cmd(_AliasEvent("/梗别名 列表", group_id)):
+                pass
+
+        asyncio.run(run())
+        return captured["spec"]
+
+    def test_global_only_title(self):
+        spec = self._run("", False)
+        self.assertEqual(spec["title"], "全局别名")
+        self.assertIn("所有群", spec["subtitle"])
+
+    def test_group_alias_keeps_priority_title(self):
+        spec = self._run("1", True)
+        self.assertEqual(spec["title"], "梗别名")
+        self.assertIn("本群别名优先", spec["subtitle"])
 
 
 if __name__ == "__main__":
