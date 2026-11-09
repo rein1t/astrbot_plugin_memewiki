@@ -746,7 +746,6 @@ class MemeWiki(Star):
             ("/astrbot_plugin_memewiki/contrib/rotate", self._api_contrib_rotate, ["POST"], "续期投稿凭证"),
             ("/astrbot_plugin_memewiki/contrib/connect", self._api_contrib_connect, ["POST"], "领取投稿凭证"),
             ("/astrbot_plugin_memewiki/contrib/create", self._api_contrib_create, ["POST"], "面板补一条"),
-        ("/astrbot_plugin_memewiki/contrib/feedback", self._api_contrib_feedback, ["POST"], "反馈词条错误"),
             ("/astrbot_plugin_memewiki/guess/top", self._api_guess_top, ["GET"], "猜梗榜"),
             ("/astrbot_plugin_memewiki/source/coverage", self._api_source_coverage, ["GET"], "出处信息覆盖"),
             ("/astrbot_plugin_memewiki/miss", self._api_miss, ["GET"], "查不到的词"),
@@ -1521,69 +1520,6 @@ class MemeWiki(Star):
             if conn is not None:
                 conn.close()
         return counts
-
-    async def _api_contrib_feedback(self):
-        """面板「反馈」：先 preview 让模型改一版，改完 submit 送审。"""
-        data = (await request.get_json(silent=True)) or {}
-        action = str(data.get("action") or "preview").strip().lower()
-        title = str(data.get("title") or "").strip()
-        note = str(data.get("note") or "").strip()
-        usage = str(data.get("usage") or "").strip()
-        if not title:
-            return jsonify({"status": "error", "message": "缺词条标题"}), 400
-        row = await asyncio.to_thread(self._entry_row, title)
-        if row is None:
-            return jsonify({"status": "error", "message": f"词库里没有「{title}」"}), 404
-        entry = self._db_row_data(row)
-        slug = str(entry.get("slug") or "")
-        if not slug:
-            return jsonify({"status": "error", "message": "这条没有 slug，改不了站上词条"}), 400
-        blocked = self._require_contrib("")
-        if blocked:
-            return jsonify({"status": "error", "message": blocked}), 400
-        if action == "submit":
-            if len(usage) < 20:
-                return jsonify({"status": "error", "message": "新正文至少 20 个字"}), 400
-            quota = self._contrib_quota_block("webui")
-            if quota:
-                return jsonify({"status": "error", "message": quota}), 429
-            record = {
-                "title": title,
-                "slug": slug,
-                "usage_old": entry.get("usage") or "",
-                "usage_new": usage,
-                "note": note,
-                "reason": (
-                    f"面板反馈词条有误：{note[:80]}" if note else "面板提交词条正文修正"
-                ),
-                "scope": "",
-            }
-            status, message, request_id = await self._feedback_send_core(record, "webui")
-            if status == 202:
-                return jsonify({"status": "ok", "message": message, "request_id": request_id})
-            code = status if status in (401, 403, 429) else 502
-            return jsonify({"status": "error", "message": message}), code
-        proposed = usage
-        if not proposed:
-            if not note:
-                return jsonify({"status": "error", "message": "先写一句哪里不对"}), 400
-            proposed = await self._feedback_propose(entry, note)
-            if not proposed:
-                return (
-                    jsonify(
-                        {"status": "error", "message": "模型这次没改出来，可以直接手写新正文"}
-                    ),
-                    502,
-                )
-        return jsonify(
-            {
-                "status": "ok",
-                "title": title,
-                "slug": slug,
-                "current": entry.get("usage") or "",
-                "proposed": proposed,
-            }
-        )
 
     async def _api_contrib_status(self):
         scope = _valid_scope(str(request.args.get("scope") or ""))

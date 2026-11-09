@@ -391,8 +391,8 @@
       </div>
       <div class="hint" id="rankHint"></div>
       <div class="tableWrap" style="margin-top:10px;">
-        <table><thead><tr><th style="width:52px">#</th><th style="width:190px">词</th><th>次数</th><th style="width:80px">标记</th><th style="width:80px">操作</th></tr></thead>
-        <tbody id="rankBody"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody></table>
+        <table><thead><tr><th style="width:52px">#</th><th style="width:190px">词</th><th>次数</th><th style="width:100px">标记</th></tr></thead>
+        <tbody id="rankBody"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody></table>
       </div>
       <div class="status" id="rankStatus"></div>
     </div>
@@ -596,23 +596,6 @@
       <div class="modalActions">
         <button id="arcUploadCancel">取消</button>
         <button class="primary" id="arcUploadGo">确认上传</button>
-      </div>
-    </div>
-  </div>
-
-  <div class="modalMask" id="arcFeedbackModal">
-    <div class="modalBox">
-      <h3>反馈词条问题</h3>
-      <div class="hint">写清哪里不对，点「生成修改」让模型改一版；你可以直接改「拟提交正文」，确认后送站方审核。</div>
-      <div class="field"><label for="fbTitle">词条</label><input id="fbTitle" readonly /></div>
-      <div class="field"><label for="fbCurrent">当前用法</label><pre id="fbCurrent" style="white-space:pre-wrap;word-break:break-word;max-height:18vh;overflow:auto;background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:10px;font-size:13px;line-height:1.6;margin:0;"></pre></div>
-      <div class="field"><label for="fbNote">哪里不对</label><textarea id="fbNote" maxlength="500" placeholder="比如：这个用法过时了，现在多指直播翻车"></textarea></div>
-      <div class="field"><label for="fbBody">拟提交正文（20–600 字）</label><textarea id="fbBody" maxlength="600" placeholder="点「生成修改」后可以在这里直接改"></textarea></div>
-      <div class="status" id="fbStatus"></div>
-      <div class="modalActions">
-        <button id="fbCancel">取消</button>
-        <button id="fbGenerate">生成修改</button>
-        <button class="primary" id="fbSubmit">提交审核</button>
       </div>
     </div>
   </div>
@@ -1063,34 +1046,26 @@
 
   async function loadRanking() {
     if (!isGroup()) {
-      $("rankBody").innerHTML = '<tr><td colspan="5" class="empty">请先在顶部选一个群</td></tr>';
+      $("rankBody").innerHTML = '<tr><td colspan="4" class="empty">请先在顶部选一个群</td></tr>';
       return;
     }
     try {
-      $("rankBody").innerHTML = '<tr><td colspan="5" class="empty">加载中…</td></tr>';
+      $("rankBody").innerHTML = '<tr><td colspan="4" class="empty">加载中…</td></tr>';
       var payload = unwrap(await api("GET", withScope("ranking?period=" + encodeURIComponent(rankPeriod))));
       var rows = (payload && payload.items) || [];
       var max = rows.length ? Math.max.apply(null, rows.map(function (r) { return r.hits || 0; })) : 1;
       $("rankBody").innerHTML = rows.length ? rows.map(function (r, i) {
         return '<tr><td class="meta">' + (i + 1) + '</td><td class="name">' + esc(r.term) + '</td>' +
           '<td><div style="display:flex;align-items:center;gap:8px;"><div class="bar" style="flex:1;"><i style="width:' + Math.round((r.hits || 0) / Math.max(1, max) * 100) + '%"></i></div><span>' + (r.hits || 0) + '</span></div></td>' +
-          '<td>' + (r.new ? '<span class="badge ok">新</span>' : '') + '</td>' +
-          '<td><button class="mini rank-feedback" data-term="' + esc(r.term) + '">反馈</button></td></tr>';
-      }).join("") : '<tr><td colspan="5" class="empty">这几天还没捕捉到梗，多聊点带梗的。</td></tr>';
+          '<td>' + (r.new ? '<span class="badge ok">新</span>' : '') + '</td></tr>';
+      }).join("") : '<tr><td colspan="4" class="empty">这几天还没捕捉到梗，多聊点带梗的。</td></tr>';
       var total = payload.total || 0;
       var terms = payload.terms || 0;
       setStatus($("rankStatus"), rows.length ? "共捕捉 " + total + " 次，涉及 " + terms + " 个梗。" : "");
     } catch (e) {
-      $("rankBody").innerHTML = '<tr><td colspan="5" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
+      $("rankBody").innerHTML = '<tr><td colspan="4" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
     }
   }
-  $("rankBody").addEventListener("click", function (ev) {
-    var btn = ev.target.closest("button.rank-feedback");
-    if (!btn) return;
-    var term = btn.getAttribute("data-term") || "";
-    if (term) openArcFeedback({ term: term, hint: "" });
-  });
-
   Array.prototype.forEach.call(document.querySelectorAll("[data-period]"), function (btn) {
     btn.addEventListener("click", function () {
       rankPeriod = btn.dataset.period;
@@ -1202,65 +1177,6 @@
       await loadSubmissions();
     } catch (e) {
       setStatus($("arcUploadStatus"), "上传失败：" + (e.message || e), "err");
-    } finally { btn.disabled = false; }
-  });
-
-  var fbItem = null;
-  function openArcFeedback(item) {
-    fbItem = item;
-    $("fbTitle").value = item.term || "";
-    $("fbCurrent").textContent = item.hint || "（点「生成修改」会从词库取当前正文）";
-    $("fbNote").value = "";
-    $("fbBody").value = "";
-    setStatus($("fbStatus"), "");
-    $("arcFeedbackModal").classList.add("show");
-  }
-  function closeArcFeedback() {
-    $("arcFeedbackModal").classList.remove("show");
-    fbItem = null;
-  }
-  $("fbCancel").addEventListener("click", closeArcFeedback);
-  $("arcFeedbackModal").addEventListener("click", function (ev) {
-    if (ev.target === this) closeArcFeedback();
-  });
-  document.addEventListener("keydown", function (ev) {
-    if (ev.key === "Escape" && $("arcFeedbackModal").classList.contains("show")) closeArcFeedback();
-  });
-  $("fbGenerate").addEventListener("click", async function () {
-    var title = ($("fbTitle").value || "").trim();
-    var note = ($("fbNote").value || "").trim();
-    if (!title) { setStatus($("fbStatus"), "缺词条名", "err"); return; }
-    if (note.length < 4) { setStatus($("fbStatus"), "先写一句哪里不对（至少 4 个字）", "err"); return; }
-    var btn = this;
-    btn.disabled = true;
-    setStatus($("fbStatus"), "生成中…（模型改写约 5–20 秒）");
-    try {
-      var p = unwrap(await api("POST", "contrib/feedback", { action: "preview", title: title, note: note }));
-      if (p && p.status === "error") throw new Error(p.message || "生成失败");
-      $("fbCurrent").textContent = p.current || "（空）";
-      $("fbBody").value = p.proposed || "";
-      setStatus($("fbStatus"), "已生成，可以直接改下面的正文再提交", "ok");
-    } catch (e) {
-      setStatus($("fbStatus"), "生成失败：" + (e.message || e), "err");
-    } finally { btn.disabled = false; }
-  });
-  $("fbSubmit").addEventListener("click", async function () {
-    var title = ($("fbTitle").value || "").trim();
-    var note = ($("fbNote").value || "").trim();
-    var body = ($("fbBody").value || "").trim();
-    if (!title) { setStatus($("fbStatus"), "缺词条名", "err"); return; }
-    if (body.length < 20) { setStatus($("fbStatus"), "拟提交正文至少 20 个字", "err"); return; }
-    var btn = this;
-    btn.disabled = true;
-    setStatus($("fbStatus"), "提交中…");
-    try {
-      var p = unwrap(await api("POST", "contrib/feedback", { action: "submit", title: title, note: note, usage: body }));
-      if (p && p.status === "error") throw new Error(p.message || "提交失败");
-      closeArcFeedback();
-      flash(p.message || "已提交审核", "ok");
-      await loadSubmissions();
-    } catch (e) {
-      setStatus($("fbStatus"), "提交失败：" + (e.message || e), "err");
     } finally { btn.disabled = false; }
   });
 

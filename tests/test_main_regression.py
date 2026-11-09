@@ -72,7 +72,7 @@ def _load_main_probes():
         "_mark_token_invalid", "_credential_state", "_contribute_on",
         "feedback_cmd", "_feedback_split", "_feedback_take", "_feedback_keep",
         "_feedback_drop", "_entry_row", "_feedback_propose", "_feedback_send_core",
-        "_feedback_submit", "_api_contrib_feedback",
+        "_feedback_submit",
         "_contribute_admin", "_require_contrib", "_wiki_request",
         "_public_lookup", "_submissions_conn", "_submission_find_idem",
         "_submission_by_prefix", "_submission_add", "_submission_update",
