@@ -116,7 +116,7 @@ class FlowTests(unittest.TestCase):
 
             async def propose(data, note):
                 calls["note"] = note
-                return "新用法：主播一开播，弹幕就刷「康神开播了」，现在也用来吐槽离谱场面。"
+                return {"usage": "新用法：主播一开播，弹幕就刷「康神开播了」，现在也用来吐槽离谱场面。"}
 
             p._feedback_propose = propose
 
@@ -131,6 +131,7 @@ class FlowTests(unittest.TestCase):
             joined = "\n".join(out)
             self.assertIn("将提交修改", joined)
             self.assertIn("改为：新用法", joined)
+            self.assertIn("【用法】", joined)
             self.assertIn("回「确认」提交审核", joined)
             self.assertEqual(calls["note"], "现在不光是开播，翻车也会刷")
 
@@ -160,6 +161,71 @@ class FlowTests(unittest.TestCase):
             p._search_titles = lambda q, n=3: ["康神开播了"]
             out = _collect(p, "/梗反馈 康神 说明")
             self.assertTrue(any("词库里没有" in line for line in out), out)
+
+
+class OriginFixTests(unittest.TestCase):
+    def test_origin_only_fix_submits_origin_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = make_probe(tmp)
+            calls = {}
+
+            async def propose(data, note):
+                return {"origin": "《英雄联盟》亡灵战神塞恩的台词，不是瑟提的。"}
+
+            p._feedback_propose = propose
+
+            async def fake_request(method, path, payload=None, **kwargs):
+                calls["payload"] = payload
+                return 202, {"request_id": "req-abcdef"}
+
+            p._wiki_request = fake_request
+            p._short_id = lambda rid: rid[:8]
+
+            out = _collect(p, "/梗反馈 康神开播了 这句是塞恩的台词，不是瑟提的")
+            joined = "\n".join(out)
+            self.assertIn("【来源】", joined)
+            self.assertNotIn("【用法】", joined)
+            self.assertIn("改为：《英雄联盟》亡灵战神塞恩的台词", joined)
+
+            _collect(p, "确认")
+            changes = calls["payload"]["changes"]
+            self.assertEqual(set(changes), {"origin"})
+            self.assertIn("塞恩", changes["origin"])
+
+
+class ProposeParseTests(unittest.TestCase):
+    def test_json_fence_keeps_only_changed_field(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = make_probe(tmp)
+
+            class _Resp:
+                completion_text = '```json\n{"origin": "出自《英雄联盟》塞恩台词", "usage": "主播一开播就刷这句话。"}\n```'
+
+            class _Provider:
+                async def text_chat(self, **kwargs):
+                    return _Resp()
+
+            p._pick_gate_provider = lambda: _Provider()
+            data = {"title": "康神开播了", "origin": "B 站切片", "usage": "主播一开播就刷这句话。"}
+            out = asyncio.run(p._feedback_propose(data, "来源写错了"))
+            self.assertEqual(out, {"origin": "出自《英雄联盟》塞恩台词"})
+
+    def test_plain_text_falls_back_to_usage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = make_probe(tmp)
+
+            class _Resp:
+                completion_text = "这句现在也用来吐槽离谱场面，主播翻车时刷得最多，语气是起哄。"
+
+            class _Provider:
+                async def text_chat(self, **kwargs):
+                    return _Resp()
+
+            p._pick_gate_provider = lambda: _Provider()
+            data = {"title": "康神开播了", "origin": "B 站切片", "usage": "主播一开播就刷这句话。"}
+            out = asyncio.run(p._feedback_propose(data, "用法补一句"))
+            self.assertIn("usage", out)
+            self.assertNotIn("origin", out)
 
 
 if __name__ == "__main__":

@@ -78,7 +78,7 @@ _HELP_SECTIONS = (
     ("投稿", (
         ("/梗上传 <标题>=<正文>", "投稿新词条（人工审核）", True),
         ("/梗关键词 <词条>=<词1,词2>", "补充关键词，一次最多 5 个", True),
-        ("/梗反馈 <词条> <问题>", "反馈词条有误，改好正文送审", False),
+        ("/梗反馈 <词条> <问题>", "反馈词条有误，改来源或用法送审", False),
         ("/梗别名 上传 [叫法…]", "把全局别名提交到站上", True),
         ("/梗投稿", "最近 10 条投稿", False),
         ("/梗投稿 状态 <编号>", "查单条审核进度", False),
@@ -5211,54 +5211,84 @@ class MemeWiki(Star):
             return parts[0].strip(), "", False
         return parts[0].strip(), parts[1].strip(), False
 
-    async def _feedback_propose(self, data: dict, note: str) -> str:
-        """让模型按反馈把「用法」重写一版；没模型/失败返回空串。"""
+    async def _feedback_propose(self, data: dict, note: str) -> dict:
+        """让模型判断问题在「来源」还是「用法」，返回只含改动字段的 dict。
+
+        没模型、超时、解析失败或模型认为不用改时返回空 dict。
+        """
         provider = self._pick_gate_provider()
         if provider is None:
-            return ""
+            return {}
         prompt = (
-            "你在维护「梗百科」词条的正文。下面是词条当前的用法与来源，以及群友反馈的问题。\n"
-            "请只重写「用法」这一段：保持原有口语风格，说清什么场景、什么语气用，80-150 字；\n"
-            "把反馈里的有效信息并进去，没把握的内容不要编；不要标题、不要列表、不要加引号。\n\n"
+            "你在维护「梗百科」词条。下面是词条当前的来源与用法，以及群友反馈的问题。\n"
+            "先判断问题出在哪一段，只改有问题的那一段：\n"
+            "- 来源：出处作品/人物/台词归属，20-120 字，写清出自哪部作品、谁说的；\n"
+            "- 用法：群里怎么用、什么语气，80-150 字。\n"
+            "没问题的字段原样返回，不要改；没把握的内容不要编；不要标题、不要列表。\n\n"
             f"词条：{data.get('title') or ''}\n"
-            f"当前用法：{data.get('usage') or '（空）'}\n"
             f"当前来源：{data.get('origin') or '（空）'}\n"
+            f"当前用法：{data.get('usage') or '（空）'}\n"
             f"群友反馈：{note[:500]}\n\n"
-            "只输出新的用法正文。"
+            '只输出 JSON：{"origin": "改后的来源（不改就原样）", "usage": "改后的用法（不改就原样）"}'
         )
         try:
             resp = await asyncio.wait_for(
                 provider.text_chat(
                     prompt=prompt,
                     contexts=[],
-                    system_prompt="你是梗百科的资料维护助手，只改写词条正文，不回答用户。",
+                    system_prompt="你是梗百科的资料维护助手，只按反馈改词条字段，不回答用户。",
                     extra_user_content_parts=[],
                 ),
                 timeout=25.0,
             )
         except asyncio.TimeoutError:
             logger.info(f"[memewiki] 反馈改写超时: {data.get('title')}")
-            return ""
+            return {}
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[memewiki] 反馈改写失败: {exc}")
-            return ""
+            return {}
         text = (getattr(resp, "completion_text", "") or "").strip()
         text = re.sub(r"^```[a-zA-Z]*\s*|```$", "", text).strip()
-        text = text.strip("「」『』\"'“”")
-        if len(text) < 20:
-            return ""
-        return text[:600]
+        parsed: dict = {}
+        if "{" in text and "}" in text:
+            try:
+                raw = json.loads(text[text.index("{"): text.rindex("}") + 1])
+                if isinstance(raw, dict):
+                    parsed = raw
+            except (ValueError, TypeError):
+                parsed = {}
+        origin = str(parsed.get("origin") or "").strip().strip("「」『』\"'“”")
+        usage = str(parsed.get("usage") or "").strip().strip("「」『』\"'“”")
+        if not parsed:
+            usage = text.strip("「」『』\"'“”")
+            origin = ""
+        out: dict = {}
+        old_origin = str(data.get("origin") or "").strip()
+        old_usage = str(data.get("usage") or "").strip()
+        if origin and origin != old_origin and 2 <= len(origin) <= 200:
+            out["origin"] = origin[:200]
+        if usage and usage != old_usage and 20 <= len(usage) <= 600:
+            out["usage"] = usage[:600]
+        if not parsed:
+            out.pop("origin", None)
+        return out
 
     async def _feedback_send_core(self, record: dict, uid: str) -> tuple[int, str, str]:
         """提交一条反馈修改，返回 (HTTP 状态, 给用户的话, request_id)。"""
         token = str(self._read_credentials().get("token") or "")
         slug = record["slug"]
-        usage = record["usage_new"]
-        idem = hashlib.sha256(f"{slug}|usage|{usage}".encode("utf-8")).hexdigest()[:40]
+        changes: dict = {}
+        if record.get("usage_new"):
+            changes["usage"] = record["usage_new"]
+        if record.get("origin_new"):
+            changes["origin"] = record["origin_new"]
+        idem = hashlib.sha256(
+            f"{slug}|{json.dumps(changes, ensure_ascii=False, sort_keys=True)}".encode("utf-8")
+        ).hexdigest()[:40]
         payload = {
             "kind": "edit",
             "entry_slug": slug,
-            "changes": {"usage": usage},
+            "changes": changes,
             "reason": record["reason"],
             "search_query": record["title"],
         }
@@ -5324,7 +5354,7 @@ class MemeWiki(Star):
             return
         if not raw:
             yield event.plain_result(
-                "用法：/梗反馈 <词条> <哪里不对>\n"
+                "用法：/梗反馈 <词条> <哪里不对>（来源或用法写错都行）\n"
                 "或：/梗反馈 <词条>=<改好的正文>\n"
                 "发完会先给你看清单，回「确认」才提交审核。"
             )
@@ -5355,6 +5385,8 @@ class MemeWiki(Star):
             yield event.plain_result("你今天反馈得有点多（上限 10 条），明天再试。")
             return
 
+        new_usage = ""
+        new_origin = ""
         if direct:
             new_usage = note.strip()
             if len(new_usage) < 20:
@@ -5366,10 +5398,12 @@ class MemeWiki(Star):
                     "还差一句问题说明。例：/梗反馈 康神开播了 这个用法过时了，现在多指直播翻车"
                 )
                 return
-            new_usage = await self._feedback_propose(data, note)
-            if not new_usage:
+            proposal = await self._feedback_propose(data, note)
+            new_usage = str(proposal.get("usage") or "")
+            new_origin = str(proposal.get("origin") or "")
+            if not new_usage and not new_origin:
                 yield event.plain_result(
-                    "模型这次没改出来（或没有可用模型）。可以直接把改好的正文发我：\n"
+                    "模型这次没看出要改哪一段（或没有可用模型）。可以直接把新正文发我：\n"
                     f"/梗反馈 {title}=<新正文>"
                 )
                 return
@@ -5379,6 +5413,8 @@ class MemeWiki(Star):
             "slug": data["slug"],
             "usage_old": data.get("usage") or "",
             "usage_new": new_usage,
+            "origin_old": data.get("origin") or "",
+            "origin_new": new_origin,
             "note": note,
             "reason": (
                 f"群友反馈词条内容有问题：{note[:80]}"
@@ -5387,12 +5423,20 @@ class MemeWiki(Star):
             ),
         }
         self._feedback_keep(scope, uid, record)
-        detail = f"说明：{note}" if note else "来源：群友直接给的新正文"
+        blocks = []
+        if new_origin:
+            blocks.append(
+                f"【来源】\n当前：{self._clip(record['origin_old'] or '（空）', 120)}\n改为：{new_origin}"
+            )
+        if new_usage:
+            blocks.append(
+                f"【用法】\n当前：{self._clip(record['usage_old'] or '（空）', 120)}\n改为：{new_usage}"
+            )
+        detail = f"说明：{note}" if note else "说明：群友直接给的新正文"
         yield event.plain_result(
             f"《{title}》将提交修改\n\n"
-            f"当前：{self._clip(record['usage_old'] or '（空）', 120)}\n\n"
-            f"改为：{new_usage}\n\n"
-            f"{detail}\n"
+            + "\n\n".join(blocks)
+            + f"\n\n{detail}\n"
             "回「确认」提交审核，回「取消」放弃（5 分钟内有效）。"
         )
 
