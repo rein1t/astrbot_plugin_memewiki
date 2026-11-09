@@ -78,6 +78,7 @@ _HELP_SECTIONS = (
     ("投稿", (
         ("/梗上传 <标题>=<正文>", "投稿新词条（人工审核）", True),
         ("/梗关键词 <词条>=<词1,词2>", "补充关键词，一次最多 5 个", True),
+        ("/梗反馈 <词条> <问题>", "反馈词条有误，改好正文送审", False),
         ("/梗别名 上传 [叫法…]", "把全局别名提交到站上", True),
         ("/梗投稿", "最近 10 条投稿", False),
         ("/梗投稿 状态 <编号>", "查单条审核进度", False),
@@ -634,6 +635,8 @@ class MemeWiki(Star):
         self._alias_index: dict[str, str] = {}
         self._kw_index: dict[str, str] = {}
         self._pending_pick: dict[tuple[str, str], tuple[float, list[dict]]] = {}
+        # /梗反馈 的两段确认（5 分钟内有效），key = scope|uid。
+        self._feedback_pending: dict[str, tuple[float, dict]] = {}
         self._cand_online: dict[str, tuple[float, list[dict]]] = {}
         # P3 猜梗：局状态只在内存，重启即丢；分数落 community.db。
         self._guess: dict[str, dict] = {}
@@ -743,6 +746,7 @@ class MemeWiki(Star):
             ("/astrbot_plugin_memewiki/contrib/rotate", self._api_contrib_rotate, ["POST"], "续期投稿凭证"),
             ("/astrbot_plugin_memewiki/contrib/connect", self._api_contrib_connect, ["POST"], "领取投稿凭证"),
             ("/astrbot_plugin_memewiki/contrib/create", self._api_contrib_create, ["POST"], "面板补一条"),
+        ("/astrbot_plugin_memewiki/contrib/feedback", self._api_contrib_feedback, ["POST"], "反馈词条错误"),
             ("/astrbot_plugin_memewiki/guess/top", self._api_guess_top, ["GET"], "猜梗榜"),
             ("/astrbot_plugin_memewiki/source/coverage", self._api_source_coverage, ["GET"], "出处信息覆盖"),
             ("/astrbot_plugin_memewiki/miss", self._api_miss, ["GET"], "查不到的词"),
@@ -1517,6 +1521,69 @@ class MemeWiki(Star):
             if conn is not None:
                 conn.close()
         return counts
+
+    async def _api_contrib_feedback(self):
+        """面板「反馈」：先 preview 让模型改一版，改完 submit 送审。"""
+        data = (await request.get_json(silent=True)) or {}
+        action = str(data.get("action") or "preview").strip().lower()
+        title = str(data.get("title") or "").strip()
+        note = str(data.get("note") or "").strip()
+        usage = str(data.get("usage") or "").strip()
+        if not title:
+            return jsonify({"status": "error", "message": "缺词条标题"}), 400
+        row = await asyncio.to_thread(self._entry_row, title)
+        if row is None:
+            return jsonify({"status": "error", "message": f"词库里没有「{title}」"}), 404
+        entry = self._db_row_data(row)
+        slug = str(entry.get("slug") or "")
+        if not slug:
+            return jsonify({"status": "error", "message": "这条没有 slug，改不了站上词条"}), 400
+        blocked = self._require_contrib("")
+        if blocked:
+            return jsonify({"status": "error", "message": blocked}), 400
+        if action == "submit":
+            if len(usage) < 20:
+                return jsonify({"status": "error", "message": "新正文至少 20 个字"}), 400
+            quota = self._contrib_quota_block("webui")
+            if quota:
+                return jsonify({"status": "error", "message": quota}), 429
+            record = {
+                "title": title,
+                "slug": slug,
+                "usage_old": entry.get("usage") or "",
+                "usage_new": usage,
+                "note": note,
+                "reason": (
+                    f"面板反馈词条有误：{note[:80]}" if note else "面板提交词条正文修正"
+                ),
+                "scope": "",
+            }
+            status, message, request_id = await self._feedback_send_core(record, "webui")
+            if status == 202:
+                return jsonify({"status": "ok", "message": message, "request_id": request_id})
+            code = status if status in (401, 403, 429) else 502
+            return jsonify({"status": "error", "message": message}), code
+        proposed = usage
+        if not proposed:
+            if not note:
+                return jsonify({"status": "error", "message": "先写一句哪里不对"}), 400
+            proposed = await self._feedback_propose(entry, note)
+            if not proposed:
+                return (
+                    jsonify(
+                        {"status": "error", "message": "模型这次没改出来，可以直接手写新正文"}
+                    ),
+                    502,
+                )
+        return jsonify(
+            {
+                "status": "ok",
+                "title": title,
+                "slug": slug,
+                "current": entry.get("usage") or "",
+                "proposed": proposed,
+            }
+        )
 
     async def _api_contrib_status(self):
         scope = _valid_scope(str(request.args.get("scope") or ""))
@@ -5142,6 +5209,255 @@ class MemeWiki(Star):
         message = str(data.get("detail") or data.get("message") or "").strip()
         yield event.plain_result(
             "提交失败（HTTP %d）%s" % (status, f"：{message}" if message else "")
+        )
+
+    # ---- /梗反馈：群友说这条词条哪里不对，改好原文送审 ----
+
+    _FEEDBACK_TTL = 300.0
+
+    def _feedback_take(self, scope: str, uid: str) -> dict | None:
+        key = f"{scope}|{uid}"
+        item = self._feedback_pending.get(key)
+        if not item:
+            return None
+        ts, record = item
+        if time.time() - ts > self._FEEDBACK_TTL:
+            self._feedback_pending.pop(key, None)
+            return None
+        return record
+
+    def _feedback_keep(self, scope: str, uid: str, record: dict) -> None:
+        self._feedback_pending[f"{scope}|{uid}"] = (time.time(), record)
+
+    def _feedback_drop(self, scope: str, uid: str) -> None:
+        self._feedback_pending.pop(f"{scope}|{uid}", None)
+
+    def _entry_row(self, title: str):
+        """按标题取本地词库行（title/slug/tags/usage/origin/other/summary）。"""
+        conn = self._db()
+        if conn is None:
+            return None
+        try:
+            return conn.execute(
+                "SELECT title, slug, tags, usage, origin, other, summary "
+                "FROM memes WHERE title = ? LIMIT 1",
+                (title,),
+            ).fetchone()
+        except sqlite3.Error:
+            return None
+        finally:
+            conn.close()
+
+    def _feedback_split(self, raw: str) -> tuple[str, str, bool]:
+        """拆出 (标题, 反馈文本, 是否直接给了新正文)。
+
+        优先 `<标题>=<新正文>`；否则在文本开头匹配已知标题（标题含空格也行），
+        剩下的当问题说明；都不匹配就按第一个空白切。
+        """
+        text = (raw or "").strip()
+        if not text:
+            return "", "", False
+        if "=" in text:
+            title, body = text.split("=", 1)
+            return title.strip().strip("「」『』"), body.strip(), True
+        titles = sorted(self._all_titles(), key=len, reverse=True)
+        lowered = text.casefold()
+        for title in titles:
+            if len(title) < 2:
+                continue
+            if lowered.startswith(title.casefold()):
+                rest = text[len(title):]
+                if rest and not rest[0].isspace() and rest[0] not in "，,：:":
+                    continue
+                return title, rest.strip(" ，,：:").strip(), False
+        parts = text.split(maxsplit=1)
+        if len(parts) == 1:
+            return parts[0].strip(), "", False
+        return parts[0].strip(), parts[1].strip(), False
+
+    async def _feedback_propose(self, data: dict, note: str) -> str:
+        """让模型按反馈把「用法」重写一版；没模型/失败返回空串。"""
+        provider = self._pick_gate_provider()
+        if provider is None:
+            return ""
+        prompt = (
+            "你在维护「梗百科」词条的正文。下面是词条当前的用法与来源，以及群友反馈的问题。\n"
+            "请只重写「用法」这一段：保持原有口语风格，说清什么场景、什么语气用，80-150 字；\n"
+            "把反馈里的有效信息并进去，没把握的内容不要编；不要标题、不要列表、不要加引号。\n\n"
+            f"词条：{data.get('title') or ''}\n"
+            f"当前用法：{data.get('usage') or '（空）'}\n"
+            f"当前来源：{data.get('origin') or '（空）'}\n"
+            f"群友反馈：{note[:500]}\n\n"
+            "只输出新的用法正文。"
+        )
+        try:
+            resp = await asyncio.wait_for(
+                provider.text_chat(
+                    prompt=prompt,
+                    contexts=[],
+                    system_prompt="你是梗百科的资料维护助手，只改写词条正文，不回答用户。",
+                    extra_user_content_parts=[],
+                ),
+                timeout=25.0,
+            )
+        except asyncio.TimeoutError:
+            logger.info(f"[memewiki] 反馈改写超时: {data.get('title')}")
+            return ""
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[memewiki] 反馈改写失败: {exc}")
+            return ""
+        text = (getattr(resp, "completion_text", "") or "").strip()
+        text = re.sub(r"^```[a-zA-Z]*\s*|```$", "", text).strip()
+        text = text.strip("「」『』\"'“”")
+        if len(text) < 20:
+            return ""
+        return text[:600]
+
+    async def _feedback_send_core(self, record: dict, uid: str) -> tuple[int, str, str]:
+        """提交一条反馈修改，返回 (HTTP 状态, 给用户的话, request_id)。"""
+        token = str(self._read_credentials().get("token") or "")
+        slug = record["slug"]
+        usage = record["usage_new"]
+        idem = hashlib.sha256(f"{slug}|usage|{usage}".encode("utf-8")).hexdigest()[:40]
+        payload = {
+            "kind": "edit",
+            "entry_slug": slug,
+            "changes": {"usage": usage},
+            "reason": record["reason"],
+            "search_query": record["title"],
+        }
+        status, data = await self._wiki_request(
+            "POST",
+            INTEGRATION_ENTRY_PATH,
+            payload,
+            token=token,
+            idem=idem,
+            timeout=15.0,
+        )
+        if status in (401, 403):
+            self._mark_token_invalid()
+            return status, "投稿凭证失效了，请管理员重新领取后再试。", ""
+        if status == 429:
+            return status, "站方限流了（429），过一会儿再试；这次没有提交。", ""
+        if status == 202:
+            request_id = str(data.get("request_id") or "")
+            self._submission_add(
+                request_id, idem, "feedback", record["title"], record.get("scope") or "", "queued", slug
+            )
+            self._quota_add("feedback", uid)
+            short = self._short_id(request_id)
+            logger.info(
+                f"[memewiki] 反馈修改已提交 request={request_id} title={record['title']}"
+            )
+            return status, f"反馈已提交，等待审核（编号 {short}）。跟进发 /梗投稿 状态 {short}", request_id
+        if status == 0 or status >= 500:
+            return status, "站方暂时不可用，这次没有提交成功，60 秒后再试。", ""
+        message = str(data.get("detail") or data.get("message") or "").strip()
+        return status, "提交失败（HTTP %d）%s" % (status, f"：{message}" if message else ""), ""
+
+    async def _feedback_submit(self, event: AstrMessageEvent, scope: str, uid: str, record: dict):
+        record["scope"] = scope
+        _status, message, _rid = await self._feedback_send_core(record, uid)
+        yield event.plain_result(message)
+
+    @filter.command("梗反馈")
+    async def feedback_cmd(self, event: AstrMessageEvent):
+        """反馈词条问题：/梗反馈 <词条> <问题>（或 <词条>=<新正文>）"""
+        raw = re.sub(r"^/?梗反馈\s*", "", (event.message_str or "").strip()).strip()
+        scope = self._scope_of(event)
+        uid, nick = self._sender_identity(event)
+
+        if raw in ("确认", "确定", "提交", "确认提交"):
+            record = self._feedback_take(scope, uid)
+            if not record:
+                yield event.plain_result("没有待确认的反馈（清单 5 分钟内有效），重新发 /梗反馈 吧。")
+                return
+            self._feedback_drop(scope, uid)
+            async for item in self._feedback_submit(event, scope, uid, record):
+                yield item
+            return
+        if raw in ("取消", "算了", "撤销"):
+            self._feedback_drop(scope, uid)
+            yield event.plain_result("已取消，没有提交。")
+            return
+
+        if not self._contribute_on(scope):
+            yield event.plain_result(
+                "投稿回流没开。管理员可在插件配置里打开「开启投稿回流」（contribute_enable）。"
+            )
+            return
+        if not raw:
+            yield event.plain_result(
+                "用法：/梗反馈 <词条> <哪里不对>\n"
+                "或：/梗反馈 <词条>=<改好的正文>\n"
+                "发完会先给你看清单，回「确认」才提交审核。"
+            )
+            return
+
+        title, note, direct = self._feedback_split(raw)
+        if not title:
+            yield event.plain_result("没认出词条名。格式：/梗反馈 <词条> <哪里不对>")
+            return
+        row = await asyncio.to_thread(self._entry_row, title)
+        if row is None:
+            near = self._search_titles(title, 3)
+            hint = f"\n相近的有：{'、'.join(near)}" if near else ""
+            yield event.plain_result(f"词库里没有「{title}」这条。{hint}")
+            return
+        data = self._db_row_data(row)
+        if not data.get("slug"):
+            yield event.plain_result(f"「{title}」没有 slug，改不了站上词条。")
+            return
+        blocked = self._require_contrib(scope)
+        if blocked:
+            yield event.plain_result(blocked)
+            return
+        if self._quota_count(24) >= 100:
+            yield event.plain_result("今天的投稿配额用完了（全接入方 100 条/天），明天再试。")
+            return
+        if self._quota_count(24, uid) >= 10:
+            yield event.plain_result("你今天反馈得有点多（上限 10 条），明天再试。")
+            return
+
+        if direct:
+            new_usage = note.strip()
+            if len(new_usage) < 20:
+                yield event.plain_result("新正文至少 20 个字；只想说问题就别用等号，直接写问题。")
+                return
+        else:
+            if not note:
+                yield event.plain_result(
+                    "还差一句问题说明。例：/梗反馈 康神开播了 这个用法过时了，现在多指直播翻车"
+                )
+                return
+            new_usage = await self._feedback_propose(data, note)
+            if not new_usage:
+                yield event.plain_result(
+                    "模型这次没改出来（或没有可用模型）。可以直接把改好的正文发我：\n"
+                    f"/梗反馈 {title}=<新正文>"
+                )
+                return
+
+        record = {
+            "title": title,
+            "slug": data["slug"],
+            "usage_old": data.get("usage") or "",
+            "usage_new": new_usage,
+            "note": note,
+            "reason": (
+                f"群友反馈词条内容有问题：{note[:80]}"
+                if note
+                else "群友反馈词条正文有误，提交修正版"
+            ),
+        }
+        self._feedback_keep(scope, uid, record)
+        detail = f"说明：{note}" if note else "来源：群友直接给的新正文"
+        yield event.plain_result(
+            f"《{title}》将提交修改\n\n"
+            f"当前：{self._clip(record['usage_old'] or '（空）', 120)}\n\n"
+            f"改为：{new_usage}\n\n"
+            f"{detail}\n"
+            "回「确认」提交审核，回「取消」放弃（5 分钟内有效）。"
         )
 
     @filter.command("梗投稿")
