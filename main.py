@@ -2945,6 +2945,106 @@ class MemeWiki(Star):
         s = re.sub(r"\n{3,}", "\n\n", s)
         return s.strip()
 
+    @staticmethod
+    def _html_to_md(raw: str) -> str:
+        """把站上 content_html 还原成 Markdown（反馈提交整篇 content_md 用）。"""
+        from html.parser import HTMLParser as _HTMLParser
+
+        class _MD(_HTMLParser):
+            def __init__(self):
+                super().__init__(convert_charrefs=True)
+                self.out: list[str] = []
+                self.lists: list[str] = []
+                self.counters: list[int] = []
+                self.link = ""
+                self.skip = 0
+
+            def handle_starttag(self, tag, attrs):
+                a = dict(attrs)
+                if tag in ("table", "iframe", "video", "figure", "script", "style"):
+                    self.skip += 1
+                    return
+                if self.skip:
+                    return
+                if tag in ("h1", "h2", "h3", "h4"):
+                    self._blank(2)
+                    self.out.append("#" * int(tag[1]) + " ")
+                elif tag == "p":
+                    self._blank(2)
+                elif tag == "br":
+                    self.out.append("\n")
+                elif tag in ("ul", "ol"):
+                    self._blank(2)
+                    self.lists.append(tag)
+                    self.counters.append(0)
+                elif tag == "li":
+                    self.out.append("\n")
+                    if self.lists and self.lists[-1] == "ol":
+                        self.counters[-1] += 1
+                        self.out.append(f"{self.counters[-1]}. ")
+                    else:
+                        self.out.append("- ")
+                elif tag in ("strong", "b"):
+                    self.out.append("**")
+                elif tag in ("em", "i"):
+                    self.out.append("*")
+                elif tag == "code":
+                    self.out.append("`")
+                elif tag == "a":
+                    self.out.append("[")
+                    self.link = str(a.get("href") or "")
+                elif tag == "img":
+                    self.out.append(f"![{a.get('alt') or ''}]({a.get('src') or ''})")
+
+            def handle_endtag(self, tag):
+                if tag in ("table", "iframe", "video", "figure", "script", "style"):
+                    self.skip = max(0, self.skip - 1)
+                    return
+                if self.skip:
+                    return
+                if tag in ("h1", "h2", "h3", "h4"):
+                    self._blank(2)
+                elif tag == "p":
+                    self._blank(2)
+                elif tag in ("ul", "ol"):
+                    if self.lists:
+                        self.lists.pop()
+                    if self.counters:
+                        self.counters.pop()
+                    self._blank(2)
+                elif tag == "li":
+                    self.out.append("\n")
+                elif tag in ("strong", "b"):
+                    self.out.append("**")
+                elif tag in ("em", "i"):
+                    self.out.append("*")
+                elif tag == "code":
+                    self.out.append("`")
+                elif tag == "a":
+                    self.out.append(f"]({self.link})")
+                    self.link = ""
+
+            def handle_data(self, data):
+                if self.skip:
+                    return
+                text = re.sub(r"\s+", " ", data)
+                if text.strip():
+                    self.out.append(text)
+
+            def _blank(self, n: int):
+                cur = "".join(self.out)
+                have = len(cur) - len(cur.rstrip("\n"))
+                if have < n:
+                    self.out.append("\n" * (n - have))
+
+        parser = _MD()
+        parser.feed(raw or "")
+        text = "".join(parser.out)
+        text = re.sub(r"[ \t]+\n", "\n", text)
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        text = re.sub(r"\n\s*-\s*\n+", "\n- ", text)
+        return text.strip() + "\n"
+
     # ---------------- 本地群梗 ----------------
 
     def _lookup_slang(self, query: str, scope: str = "") -> str | None:
@@ -5273,15 +5373,86 @@ class MemeWiki(Star):
             out.pop("origin", None)
         return out
 
+    @staticmethod
+    def _md_replace(md: str, old: str, new: str) -> str | None:
+        """在还原出来的 Markdown 里替换一段正文；空白、列表编号差异也能对上。"""
+        if old and old in md:
+            return md.replace(old, new, 1)
+        norm_old = re.sub(r"\s+", " ", re.sub(r"(?m)^\d+\. ", "- ", old or "")).strip()
+        if not norm_old:
+            return None
+        out: list[str] = []
+        index: list[int] = []
+        i = 0
+        while i < len(md):
+            if i == 0 or md[i - 1] == "\n":
+                m = re.match(r"\d+\. ", md[i:])
+                if m:
+                    for ch in "- ":
+                        out.append(ch)
+                        index.append(i)
+                    i += m.end()
+                    continue
+            ch = md[i]
+            if ch.isspace():
+                j = i
+                while j < len(md) and md[j].isspace():
+                    j += 1
+                out.append(" ")
+                index.append(i)
+                i = j
+                continue
+            out.append(ch)
+            index.append(i)
+            i += 1
+        while out and out[0] == " ":
+            out.pop(0)
+            index.pop(0)
+        norm = "".join(out)
+        at = norm.find(norm_old)
+        if at < 0:
+            return None
+        start = index[at]
+        end = index[at + len(norm_old) - 1] + 1
+        return md[:start] + new + md[end:]
+
+    async def _feedback_content_md(self, slug: str, record: dict) -> tuple[str, str]:
+        """取站上正文还原成 Markdown，替换这条反馈要改的那段；返回 (正文, 错误)。"""
+        from urllib.parse import quote as _quote
+
+        data = await self._api_get(API_BASE + "/" + _quote(slug, safe="")) or {}
+        item = data.get("item") if isinstance(data, dict) else None
+        raw = str((item or {}).get("content_html") or "")
+        if not raw:
+            return "", "没取到站上正文（可能网络不稳），这次没有提交，稍后再试。"
+        md = self._html_to_md(raw)
+        for old_key, new_key, label in (
+            ("origin_old", "origin_new", "来源"),
+            ("usage_old", "usage_new", "用法"),
+        ):
+            old = str(record.get(old_key) or "").strip()
+            new = str(record.get(new_key) or "").strip()
+            if not new:
+                continue
+            replaced = self._md_replace(md, old, new)
+            if replaced is None:
+                return "", (
+                    f"站上正文里没找到原来的【{label}】，可能已经被人改过；"
+                    "这次没有提交，可以到站上手动改。"
+                )
+            md = replaced
+        return md, ""
+
     async def _feedback_send_core(self, record: dict, uid: str) -> tuple[int, str, str]:
         """提交一条反馈修改，返回 (HTTP 状态, 给用户的话, request_id)。"""
         token = str(self._read_credentials().get("token") or "")
         slug = record["slug"]
         changes: dict = {}
-        if record.get("usage_new"):
-            changes["usage"] = record["usage_new"]
-        if record.get("origin_new"):
-            changes["origin"] = record["origin_new"]
+        if record.get("usage_new") or record.get("origin_new"):
+            md, err = await self._feedback_content_md(slug, record)
+            if err:
+                return 0, err, ""
+            changes["content_md"] = md
         idem = hashlib.sha256(
             f"{slug}|{json.dumps(changes, ensure_ascii=False, sort_keys=True)}".encode("utf-8")
         ).hexdigest()[:40]
@@ -5439,6 +5610,48 @@ class MemeWiki(Star):
             + f"\n\n{detail}\n"
             "回「确认」提交审核，回「取消」放弃（5 分钟内有效）。"
         )
+
+    async def _feedback_on_message(self, event: AstrMessageEvent) -> None:
+        """群友在群里直接回「确认」「取消」时走这里（不用带 /梗反馈）。"""
+        if self._is_self(event):
+            return
+        text = self._strip_mentions(event.message_str or "").strip()
+        if not text or text.startswith(("/", "!")):
+            return
+        if text in ("确认", "确定", "提交", "确认提交"):
+            action = "confirm"
+        elif text in ("取消", "算了", "撤销"):
+            action = "cancel"
+        else:
+            return
+        scope = self._scope_of(event)
+        uid, _nick = self._sender_identity(event)
+        record = self._feedback_take(scope, uid)
+        if not record:
+            return
+        self._feedback_drop(scope, uid)
+        try:
+            event.stop_event()
+        except Exception:  # noqa: BLE001
+            pass
+        if action == "cancel":
+            yield event.plain_result("已取消，这条反馈没有提交。")
+            return
+        async for item in self._feedback_submit(event, scope, uid, record):
+            yield item
+
+    if _EVENT_ALL is not None:
+
+        @filter.event_message_type(_EVENT_ALL)
+        async def feedback_watch(self, event: AstrMessageEvent):
+            async for item in self._feedback_on_message(event):
+                yield item
+
+    else:
+
+        async def feedback_watch(self, event: AstrMessageEvent):
+            async for item in self._feedback_on_message(event):
+                yield item
 
     @filter.command("梗投稿")
     async def contribute_status_cmd(self, event: AstrMessageEvent):
