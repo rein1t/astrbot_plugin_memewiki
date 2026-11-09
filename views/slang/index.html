@@ -474,14 +474,14 @@
       <div class="hint" id="contribCred">读取中…</div>
       <div class="status" id="contribStatusLine"></div>
       <div class="row" style="gap:6px;margin-top:10px;flex-wrap:wrap;">
-        <input id="connClientId" placeholder="client_id（如 astrbot-memewiki-prod）" style="width:230px" />
+        <input id="connClientId" placeholder="出口编号（如 astrbot-memewiki-prod）" title="机器人在站方的固定身份。字母开头、别用纯数字；定好后不要再改，改了等于换新出口，配额和历史都不算数。" style="width:230px" />
         <input id="connName" placeholder="公开署名（如 AstrBot 梗百科插件）" style="width:230px" />
         <input id="connContact" placeholder="联系方式（邮箱/QQ）" style="width:190px" />
         <input id="connPlatform" placeholder="平台（默认 QQ）" style="width:110px" />
         <button class="mini" id="connConnect">领取/更换凭证</button>
       </div>
       <div class="status" id="connStatus"></div>
-      <div class="hint">站方每个出口 24h 最多领 3 次；若返回 429，请换出口领取后把 credentials.json 放上来。凭证保存在服务器 data/credentials.json，面板不显示完整 token；续期后旧 token 立即作废。</div>
+      <div class="hint">「出口编号」是这台机器人在站方的固定身份：字母开头（如 astrbot-memewiki-prod），别用纯数字、别用 test，定好后不要再改——改了站方按新出口算，配额和历史都不继承。每个出口 24h 最多领 3 次；若返回 429，请换出口领取后把 credentials.json 放上来。凭证保存在服务器 data/credentials.json，面板不显示完整 token；续期后旧 token 立即作废。</div>
     </div>
 
     <div class="panel">
@@ -1505,7 +1505,11 @@
     var contact = ($("connContact").value || "").trim();
     var platform = ($("connPlatform").value || "QQ").trim();
     if (clientId.length < 2 || name.length < 2 || contact.length < 2) {
-      setStatus($("connStatus"), "client_id、公开署名、联系方式都要填（各至少 2 字符）", "err");
+      setStatus($("connStatus"), "出口编号、公开署名、联系方式都要填（各至少 2 字符）", "err");
+      return;
+    }
+    if (!/^[A-Za-z]/.test(clientId) || clientId.length < 4) {
+      setStatus($("connStatus"), "出口编号要字母开头、至少 4 位（如 astrbot-memewiki-prod）；纯数字是旧编号，别再用它换出口。", "err");
       return;
     }
     var ok = confirmInline(btn, async function () {

@@ -1651,7 +1651,8 @@ class MemeWiki(Star):
                 jsonify(
                     {
                         "status": "error",
-                        "message": "client_id、公开署名、联系方式都要填（各至少 2 字符）",
+                        "message": "出口编号（client_id）、公开署名、联系方式都要填（各至少 2 字符）；"
+                        "出口编号建议字母开头，定好后别再改，改了等于换新出口。",
                     }
                 ),
                 400,
