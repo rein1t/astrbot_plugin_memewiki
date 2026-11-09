@@ -401,13 +401,13 @@ class AliasListCardTests(unittest.TestCase):
 
     def test_global_only_title(self):
         spec = self._run("", False)
-        self.assertEqual(spec["title"], "全局别名")
-        self.assertIn("所有群", spec["subtitle"])
+        self.assertEqual(spec["title"], "梗别名")
+        self.assertEqual(spec["subtitle"], "梗别名全局可用")
 
-    def test_group_alias_keeps_priority_title(self):
+    def test_group_alias_uses_same_title(self):
         spec = self._run("1", True)
         self.assertEqual(spec["title"], "梗别名")
-        self.assertIn("本群别名优先", spec["subtitle"])
+        self.assertEqual(spec["subtitle"], "梗别名全局可用")
 
 
 if __name__ == "__main__":

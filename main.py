@@ -4637,12 +4637,8 @@ class MemeWiki(Star):
                     {"type": "note", "text": f"还有 {total - shown} 条，发 /梗别名 列表 查看全部。"}
                 )
             spec = {
-                "title": "梗别名" if group else "全局别名",
-                "subtitle": (
-                    "本群别名优先；全局别名所有群可用"
-                    if group
-                    else "所有群都能用；在群里另加的别名优先"
-                ),
+                "title": "梗别名",
+                "subtitle": "梗别名全局可用",
                 "sections": sections,
                 "footer": "梗百科 v2.0.0 · 别名",
                 "max_rows": 40,
