@@ -603,7 +603,7 @@ def _retry_after(value: str | None, default: float = 3.0) -> float:
     "astrbot_plugin_memewiki",
     "in1t",
     "遇到不懂的网络梗时查本地梗字典与 cnmeme.wiki",
-    "2.0.0",
+    "2.0.1",
 )
 class MemeWiki(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -1663,7 +1663,7 @@ class MemeWiki(Star):
             "name": name,
             "contact": contact,
             "plugin_name": "astrbot_plugin_memewiki",
-            "plugin_version": "2.0.0",
+            "plugin_version": "2.0.1",
             "homepage": homepage
             or "https://github.com/in1t1a1/astrbot_plugin_memewiki",
             "description": "AstrBot memewiki plugin (QQ groups, self-hosted)",
@@ -4448,7 +4448,7 @@ class MemeWiki(Star):
         uid = str(self._sender_identity(event)[0] or "")
 
         # 猜梗局内不查词条，避免 answer 被 /梗 提前泄底。
-        if self._guess.get(scope):
+        if self._guess.get(scope) or scope in getattr(self, "_guess_judging", set()):
             yield event.plain_result("这题正在猜，等公布再查。")
             return
 
@@ -4578,7 +4578,7 @@ class MemeWiki(Star):
                 "title": "群黑话",
                 "subtitle": "本群优先；全局黑话所有群可用",
                 "sections": sections,
-                "footer": "梗百科 v2.0.0 · 黑话",
+                "footer": "梗百科 v2.0.1 · 黑话",
                 "max_rows": 40,
             }
             self._metric("lookup.cmd")
@@ -4744,7 +4744,7 @@ class MemeWiki(Star):
                 "title": "梗别名",
                 "subtitle": "梗别名全局可用",
                 "sections": sections,
-                "footer": "梗百科 v2.0.0 · 别名",
+                "footer": "梗百科 v2.0.1 · 别名",
                 "max_rows": 40,
             }
             self._metric("lookup.cmd")
@@ -5789,10 +5789,7 @@ class MemeWiki(Star):
         return None
 
     def _guess_hint(self, data: dict) -> str:
-        source = data.get("source") or {}
-        published = str(source.get("published") or "")
-        if published[:4].isdigit():
-            return f"提示：出自 B 站 · {published[:4]} 年"
+        # source.published 是资料视频的发布时间，不一定是梗的诞生年份。
         title = str(data.get("title") or "")
         tags = [t for t in (data.get("tags") or []) if t and t not in title]
         if tags:
@@ -5824,52 +5821,62 @@ class MemeWiki(Star):
             logger.warning(f"[memewiki] 猜梗消息发送失败: {exc}")
 
     async def _guess_on_message(self, event: AstrMessageEvent) -> None:
-        """局内只认 @bot 的作答；其它消息零动作。"""
+        """局内只认 @bot 的作答；普通群聊、已匹配命令继续原路由。"""
         scope = self._scope_of(event)
         if not scope:
             return
         state = self._guess.get(scope)
-        if not state or self._is_self(event):
+        if not state or state.get("starting") or self._is_self(event):
+            return
+        if time.monotonic() >= float(state.get("deadline") or 0):
             return
         if not bool(getattr(event, "is_at_or_wake_command", False)):
             return
+        # 4.29.4 在 ALL 回调之前剥掉唤醒前缀；不能只检查文本中的 /。
+        get_extra = getattr(event, "get_extra", None)
+        if callable(get_extra) and get_extra("handlers_parsed_params"):
+            return
         text = self._strip_mentions(str(getattr(event, "message_str", "") or "")).strip()
+        get_messages = getattr(event, "get_messages", None)
+        if callable(get_messages):
+            messages = get_messages()
+            # wake 标志也包括引用、@全体和主动唤醒，不能当作 @bot。
+            if not any(getattr(m, "type", "") == "At"
+                       and str(getattr(m, "qq", "")) == str(event.get_self_id())
+                       for m in messages):
+                return
+            text = "".join(str(getattr(m, "text", "")) for m in messages
+                           if getattr(m, "type", "") == "Plain").strip()
         if not text or text.startswith(("/", "!")):
             return
         if len(re.sub(r"[\W_]+", "", text)) < 2:
             return
-        if time.monotonic() > float(state.get("deadline") or 0):
-            return
         uid, nick = self._sender_identity(event)
         if not uid:
             return
+        # 先消费局内答案，再处理不计分/限额/重复；所有早退均不能漏回普通 LLM。
+        event.stop_event()
         if uid == str(state.get("starter_uid") or ""):
+            if not state.get("starter_notified"):
+                state["starter_notified"] = True
+                await self._guess_send(state, event.plain_result("发起人本局不计分，等公布后再查答案。"))
             return
         answers = state["answers"]
-        if len(answers) >= 30:
-            return
         mine = [item for item in answers if item["uid"] == uid]
-        if len(mine) >= 3:
+        text = text[:200]
+        if len(answers) >= 30 or len(mine) >= 3:
             return
         if any(item["uid"] == uid and item["text"] == text for item in answers):
             return
         answers.append(
             {
                 "uid": uid,
-                "text": text[:200],
+                "text": text,
                 "ts": time.time(),
                 "seq": len(answers),
                 "nick": nick,
             }
         )
-        try:
-            event.stop_event()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            event.should_call_llm(False)
-        except Exception:  # noqa: BLE001
-            pass
         if not mine:
             await self._guess_send(state, event.plain_result("记下了"))
 
@@ -5886,19 +5893,19 @@ class MemeWiki(Star):
         rows = data.get("scores") if isinstance(data, dict) else None
         if not isinstance(rows, list):
             return {}
-        out: dict[str, tuple[int, str]] = {key_id: (0, "") for key_id in ids}
+        out: dict[str, tuple[int, str]] = {}
         for row in rows:
             if not isinstance(row, dict):
                 continue
             key = str(row.get("id") or "").strip().upper()
-            if key not in out:
+            if key not in ids:
                 continue
-            try:
-                score = int(row.get("score") or 0)
-            except (TypeError, ValueError):
-                score = 0
+            value = row.get("score")
+            if isinstance(value, bool) or not re.fullmatch(r"-?\d+", str(value)):
+                continue
+            score = int(value)
             out[key] = (max(0, min(score, 3)), str(row.get("why") or "")[:20])
-        return out
+        return out if set(out) == set(ids) else {}
 
     def _quiz_prompt(self, data: dict, answers: list[dict]) -> str:
         source = data.get("source") or {}
@@ -5907,6 +5914,7 @@ class MemeWiki(Star):
             "标签：" + "、".join((data.get("tags") or [])[:6]),
             f"出处：{source.get('video_title') or ''} · UP 主 {source.get('creator') or ''}"
             f" · {str(source.get('published') or '')[:7]}",
+            "来历：" + str(data.get("origin") or "")[:300],
             "标准用法：" + str(data.get("usage") or "")[:300],
             "作答：",
         ]
@@ -5970,7 +5978,7 @@ class MemeWiki(Star):
                 except asyncio.TimeoutError:
                     logger.info("[memewiki] 猜梗判分超时，改用本地关键词评分")
                 except Exception as exc:  # noqa: BLE001
-                    logger.info(f"[memewiki] 猜梗判分失败，改用本地关键词评分: {exc}")
+                    logger.info("[memewiki] 猜梗判分失败，改用本地关键词评分")
         return self._judge_by_keywords(data, answers)
 
     def _guess_ranking(self, scored: list[dict]) -> list[dict]:
@@ -6133,6 +6141,7 @@ class MemeWiki(Star):
                 await asyncio.sleep(max(0.0, deadline - time.monotonic()))
             if self._guess.get(scope) is not state:
                 return
+            self._guess_judging.add(scope)
             self._guess.pop(scope, None)
             self._guess_last_end[scope] = time.time()
             answers = list(state["answers"])
@@ -6197,7 +6206,7 @@ class MemeWiki(Star):
         if not self._guess_on(scope):
             yield event.plain_result("这个群没开猜梗，管理员发 `/猜梗 开` 就能玩。")
             return
-        if scope in self._guess:
+        if scope in self._guess or scope in self._guess_judging:
             yield event.plain_result("这局还没结束，等公布。")
             return
         now = time.time()
@@ -6216,7 +6225,17 @@ class MemeWiki(Star):
         if len(rounds) >= 2:
             yield event.plain_result("这个群 10 分钟内最多玩 2 局，歇一会儿。")
             return
-        data = await asyncio.to_thread(self._guess_entry, scope)
+        # 抽题在线程中进行，先占位，避免两个开局同时越过检查。
+        reservation = {"starting": True}
+        self._guess[scope] = reservation
+        try:
+            data = await asyncio.to_thread(self._guess_entry, scope)
+        except Exception:  # noqa: BLE001
+            logger.warning("[memewiki] 猜梗抽题失败")
+            data = None
+        finally:
+            if self._guess.get(scope) is reservation:
+                self._guess.pop(scope, None)
         if not data:
             yield event.plain_result("抽不到题，可能词库还没同步，发 /梗同步 更新一下。")
             return
@@ -6224,7 +6243,8 @@ class MemeWiki(Star):
         starter_uid, _ = self._sender_identity(event)
         state = {
             "row": data,
-            "deadline": time.monotonic() + seconds,
+            "starting": True,
+            "deadline": 0.0,
             "answers": [],
             "event": event,
             "starter_uid": starter_uid,
@@ -6234,13 +6254,22 @@ class MemeWiki(Star):
             "task": None,
         }
         self._guess[scope] = state
-        recent = self._guess_recent.setdefault(scope, deque(maxlen=20))
-        recent.append(str(data.get("title") or ""))
-        rounds.append(now)
-        state["task"] = asyncio.create_task(self._guess_finish(scope))
-        spec, text = self._guess_quiz_spec(data, seconds)
-        async for item in self._rich(event, spec, text, "quiz"):
-            yield item
+        ready = False
+        try:
+            spec, text = self._guess_quiz_spec(data, seconds)
+            async for item in self._rich(event, spec, text, "quiz"):
+                yield item
+            # 渲染/发送题面不占答题时间，也不能在题面前公布答案。
+            state["deadline"] = time.monotonic() + seconds
+            state["starting"] = False
+            recent = self._guess_recent.setdefault(scope, deque(maxlen=20))
+            recent.append(str(data.get("title") or ""))
+            rounds.append(now)
+            state["task"] = asyncio.create_task(self._guess_finish(scope))
+            ready = True
+        finally:
+            if not ready and self._guess.get(scope) is state:
+                self._guess.pop(scope, None)
 
     @filter.command("梗昵称")
     async def guess_nick_cmd(self, event: AstrMessageEvent, arg: str = ""):
@@ -6320,7 +6349,7 @@ class MemeWiki(Star):
 
     if _EVENT_ALL is not None:
 
-        @filter.event_message_type(_EVENT_ALL)
+        @filter.event_message_type(_EVENT_ALL, priority=100)
         async def guess_watch(self, event: AstrMessageEvent):
             await self._guess_on_message(event)
 
@@ -6422,7 +6451,7 @@ class MemeWiki(Star):
                 {"type": "list", "rows": rows},
                 {"type": "note", "text": "用法：/梗档案 <词> 看单条；/梗档案 清空 全删（管理员）"},
             ],
-            "footer": "梗百科 v2.0.0 · 检索存档",
+            "footer": "梗百科 v2.0.1 · 检索存档",
         }
         self._metric("lookup.cmd")
         async for item in self._rich(event, spec, self._spec_to_text(spec), "archive"):
@@ -8350,7 +8379,7 @@ class MemeWiki(Star):
                 y += line_h(font_small) + 12
 
         _dashed_line(draw, PAD, total - PAD - 26, W - PAD, total - PAD - 26)
-        footer = "梗百科 v2.0.0 · 年度报告"
+        footer = "梗百科 v2.0.1 · 年度报告"
         _draw_text(draw, (PAD, total - PAD - 20), footer, font_small, _INK_FAINT)
 
         self._cards_dir.mkdir(parents=True, exist_ok=True)
@@ -8784,7 +8813,7 @@ class MemeWiki(Star):
                 },
                 {"type": "note", "text": "只统计词库已知梗，不记录聊天原文。"},
             ],
-            "footer": "梗百科 v2.0.0 · 群梗榜",
+            "footer": "梗百科 v2.0.1 · 群梗榜",
         }
         self._metric("lookup.cmd")
         async for item in self._rich(event, spec, self._spec_to_text(spec), "rank"):
@@ -8967,7 +8996,7 @@ class MemeWiki(Star):
                 return line_h(font_small) * max(1, len(wrap(op[1], font_small, inner))) + 10
             return line_h(font_body) * max(1, len(wrap(op[1], font_body, inner))) + 8
 
-        footer = str(spec.get("footer") or "梗百科 v2.0.0")
+        footer = str(spec.get("footer") or "梗百科 v2.0.1")
         total_h = PAD + sum(measure(op) for op in ops) + 34 + PAD
         img = _paper_image(W, total_h)
         draw = ImageDraw.Draw(img)
@@ -9160,7 +9189,7 @@ class MemeWiki(Star):
 
         title = str(spec.get("title") or "")
         subtitle = str(spec.get("subtitle") or "")
-        footer = str(spec.get("footer") or "梗百科 v2.0.0")
+        footer = str(spec.get("footer") or "梗百科 v2.0.1")
         head_h = PAD
         if title:
             head_h += line_h(font_title) + 12
@@ -9266,9 +9295,9 @@ class MemeWiki(Star):
             )
         return {
             "title": "梗百科指令帮助",
-            "subtitle": "v2.0.0 · 带「管理员」的指令受 /梗权限 控制",
+            "subtitle": "v2.0.1 · 带「管理员」的指令受 /梗权限 控制",
             "sections": sections,
-            "footer": "梗百科 v2.0.0",
+            "footer": "梗百科 v2.0.1",
             "columns": 2,
         }
 
@@ -9668,8 +9697,9 @@ class MemeWiki(Star):
         try:
             scope = self._scope_of(event)
             self._metric("prefetch.total")
-            # 猜梗局内不注入、不查梗：题面只给名字，别把答案提前端上来。
-            if getattr(self, "_guess", {}).get(scope):
+            # 猜梗局内及判分中不注入、不查梗，公布前保密。
+            if (getattr(self, "_guess", {}).get(scope)
+                    or scope in getattr(self, "_guess_judging", set())):
                 return
             raw = getattr(event, "message_str", "") or ""
             # ① 标题直通旁路：整句（或去掉 @/唤醒词后）正好是库里的标题就直接查，

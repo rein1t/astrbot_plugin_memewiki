@@ -1,6 +1,6 @@
 name: astrbot_plugin_memewiki
 display_name: 梗百科
-version: 2.0.0
+version: 2.0.1
 author: in1t
 repo: https://github.com/in1t1a1/astrbot_plugin_memewiki
 astrbot_version: ">=4.13,<5"

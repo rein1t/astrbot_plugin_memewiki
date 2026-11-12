@@ -54,13 +54,13 @@ SAMPLE = {
 class ParseScoresTests(unittest.TestCase):
     def test_valid_and_missing_and_clamp(self) -> None:
         text = '```json\n{"scores":[{"id":"A1","score":3,"why":"接住了"},{"id":"A2","score":9}]}\n```'
-        out = Probe._parse_scores(text, ["A1", "A2", "A3"])
+        out = Probe._parse_scores(text, ["A1", "A2"])
         self.assertEqual(out["A1"], (3, "接住了"))
         self.assertEqual(out["A2"][0], 3)      # 夹到 0–3
-        self.assertEqual(out["A3"], (0, ""))   # 缺项补 0
+        self.assertEqual(Probe._parse_scores(text, ["A1", "A2", "A3"]), {})  # 缺项整批降级
 
     def test_unknown_and_bad_json(self) -> None:
-        self.assertEqual(Probe._parse_scores('{"scores":[{"id":"A9","score":3}]}', ["A1"]), {"A1": (0, "")})
+        self.assertEqual(Probe._parse_scores('{"scores":[{"id":"A9","score":3}]}', ["A1"]), {})
         self.assertEqual(Probe._parse_scores("not json", ["A1"]), {})
 
 
@@ -128,9 +128,10 @@ class RankingTests(unittest.TestCase):
 
 
 class HintAndSpecTests(unittest.TestCase):
-    def test_hint_year_then_tag(self) -> None:
+    def test_hint_uses_tag_not_unverified_video_year(self) -> None:
         probe = Probe()
-        self.assertIn("2025", probe._guess_hint(SAMPLE))
+        self.assertNotIn("2025", probe._guess_hint(SAMPLE))
+        self.assertNotIn("出自 B 站", probe._guess_hint(SAMPLE))
         self.assertIn("虚拟主播", probe._guess_hint({"title": "康神开播了", "tags": ["虚拟主播"]}))
         self.assertEqual(probe._guess_hint({"title": "x", "tags": [], "source": {}}), "")
 
@@ -273,7 +274,7 @@ class GuessWatcherTests(unittest.TestCase):
     def _run(self, probe, event):
         return asyncio.run(probe._guess_on_message(event))
 
-    def test_starter_message_is_not_counted(self) -> None:
+    def test_starter_screenshot_answer_is_handled_without_scoring(self) -> None:
         probe = self._probe()
         state = {
             "answers": [],
@@ -282,8 +283,11 @@ class GuessWatcherTests(unittest.TestCase):
             "event": None,
         }
         probe._guess["s"] = state
-        self._run(probe, _FakeMessageEvent("猜梗"))
-        self.assertEqual(state["answers"], [])
+        probe._guess_send = unittest.mock.AsyncMock()
+        event = _FakeMessageEvent("@奶汐 人类高质量男性求偶视频")
+        self._run(probe, event)
+        self.assertEqual(state["answers"], [])  # README 契约：发起人不计分
+        self.assertTrue(event.stopped)  # 但不能落入普通闲聊
 
     def test_other_member_message_is_counted(self) -> None:
         probe = self._probe()

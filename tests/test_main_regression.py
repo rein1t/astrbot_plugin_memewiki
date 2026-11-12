@@ -20,6 +20,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from collections import deque
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from unittest import mock
@@ -91,6 +92,8 @@ def _load_main_probes():
         "_judge_by_keywords", "_guess_ranking", "_guess_hint", "_guess_quiz_spec",
         "_guess_result_spec", "_guess_names", "_guess_top", "_guess_score_save",
         "_guess_entry", "_pick_judge_provider", "_guess_on_message",
+        "_quiz_prompt", "_judge_round", "_guess_finish", "_guess_send", "guess_cmd", "_is_self",
+        "prefetch_meme",
     }
     wanted_constants = {
         "_EDGE_CHARS", "_AT_MENTION", "_WAKE_WORDS", "_ASK_PATTERN",
@@ -107,7 +110,7 @@ def _load_main_probes():
         "_STYLE_LABELS", "_HELP_SECTIONS", "_LEGACY_CONFIG", "_LEGACY_MISSING",
         "_SOCIAL_PHRASES", "_ARCHIVE_JUNK", "_SUBMIT_LABELS", "SEARCH_CLIP",
         "WIKI_ORIGIN", "INTEGRATION_ENTRY_PATH", "INTEGRATION_REQUEST_PATH",
-        "PUBLIC_MEMES_PATH",
+        "PUBLIC_MEMES_PATH", "_QUIZ_PROMPT",
     }
     helpers = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted_methods]
     module_classes = [
@@ -145,7 +148,7 @@ def _load_main_probes():
     from PIL import Image, ImageDraw, ImageFont
     ns = {"os": os, "Path": Path, "contextlib": contextlib, "time": time,
           "re": re, "sqlite3": sqlite3, "asyncio": asyncio, "json": json,
-          "hashlib": hashlib, "datetime": datetime, "logger": mock.Mock(),
+          "hashlib": hashlib, "datetime": datetime, "deque": deque, "logger": mock.Mock(),
           "htmllib": htmllib,
           "parsedate_to_datetime": parsedate_to_datetime,
           "Image": Image, "ImageDraw": ImageDraw, "ImageFont": ImageFont,
