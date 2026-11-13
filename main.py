@@ -6153,7 +6153,7 @@ class MemeWiki(Star):
                     event.plain_result(
                         "这局没人作答，标准答案：\n"
                         + self._entry_text(data, for_llm=False, full=True)
-                    ).chain,
+                    ),
                 )
                 return
             scored = await self._judge_round(data, answers)
