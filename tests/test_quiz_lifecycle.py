@@ -79,7 +79,7 @@ class QuizLifecycleTests(unittest.IsolatedAsyncioTestCase):
         ns = Probe._guess_finish.__globals__
         self.logger = Mock()
         self.patches = [patch.dict(ns, time=NS(monotonic=self.clock.monotonic,
-                                               time=lambda: 100000.0),
+                                               time=lambda: 100000.0, time_ns=lambda: 100000000000000),
                                    asyncio=NS(**{name: getattr(asyncio, name) for name in
                                                ('create_task', 'to_thread', 'wait_for',
                                                 'CancelledError', 'TimeoutError', 'gather')},
@@ -94,10 +94,11 @@ class QuizLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
 
-    async def start(self, scope="group:123", before_resume=None):
+    async def start(self, scope="group:123", before_resume=None, seconds=30):
         event = self.Event("猜梗", "u1", scope)
         generator = self.p.guess_cmd(event)
         question = await anext(generator)
+        self.question = question
         self.assertTrue(question.chain)
         state = self.p._guess[scope]
         self.assertTrue(state['starting'])
@@ -109,21 +110,21 @@ class QuizLifecycleTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(StopAsyncIteration):
             await anext(generator)
         self.assertFalse(state['starting'])
-        self.assertEqual(state['deadline'], self.clock.now + 30)
+        self.assertEqual(state['deadline'], self.clock.now + seconds)
         self.tasks.append(state['task'])
-        self.assertEqual(await self.clock.requests.get(), 15)
+        self.assertEqual(await asyncio.wait_for(self.clock.requests.get(), 1), seconds / 2)
         return event, state
 
-    async def deadline(self):
-        self.clock.advance(15)
-        self.assertEqual(await self.clock.requests.get(), 15)
-        self.clock.advance(15)
+    async def deadline(self, seconds=30):
+        self.clock.advance(seconds / 2)
+        self.assertEqual(await asyncio.wait_for(self.clock.requests.get(), 1), seconds / 2)
+        self.clock.advance(seconds / 2)
 
     async def settled(self, event, state, scope="group:123", nobody=False):
         await asyncio.wait_for(state['task'], 1)
         self.assertNotIn(scope, self.p._guess)
         self.assertNotIn(scope, self.p._guess_judging)
-        self.assertTrue(any(('这局没人作答，标准答案：' if nobody else '猜梗结果') in
+        self.assertTrue(any(('这局没人作答' if nobody else '猜梗结果') in
                             text for text in event.sent),
                         f"settlement missing; sent={event.sent!r}; warnings={self.logger.warning.call_args_list!r}")
 
@@ -134,15 +135,17 @@ class QuizLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.p._guess_score_save.assert_not_called()
         self.logger.warning.assert_not_called()
 
-    async def test_only_starter_answer_still_sends_no_answers_result(self):
+    async def test_only_starter_answer_scores_and_saves(self):
         event, state = await self.start()
         answer = self.Event('真的假的', 'u1', 'group:123')
         await self.p._guess_on_message(answer)
         self.assertTrue(answer.is_stopped())
-        self.assertEqual(state['answers'], [])
-        self.assertTrue(any('不计分' in text for text in event.sent))
+        self.assertEqual([a['uid'] for a in state['answers']], ['u1'])
+        self.assertEqual(event.sent, ["记下了"])
         await self.deadline()
-        await self.settled(event, state, nobody=True)
+        await self.settled(event, state)
+        self.p._guess_score_save.assert_called_once()
+        self.assertEqual(self.p._guess_score_save.call_args.args[1][0]['uid'], 'u1')
 
     async def answer(self):
         event, state = await self.start()
@@ -192,7 +195,7 @@ class QuizLifecycleTests(unittest.IsolatedAsyncioTestCase):
             Probe._judge_round.__globals__['asyncio'].create_task = asyncio.create_task
             event, state = await self.answer()
             await self.deadline()
-            await entered.wait()
+            await asyncio.wait_for(entered.wait(), 1)
             self.assertIn('group:123', self.p._guess_judging)
             await self.settled(event, state)
         self.assertTrue(cancelled.is_set())
@@ -210,13 +213,15 @@ class QuizLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.p._pick_judge_provider = lambda: NS(text_chat=pending)
         event, state = await self.answer()
         await self.deadline()
-        await entered.wait()
+        await asyncio.wait_for(entered.wait(), 1)
         state['task'].cancel()
         with self.assertRaises(asyncio.CancelledError):
             await state['task']
         self.assertTrue(cancelled.is_set())
         self.assertNotIn('group:123', self.p._guess_judging)
-        self.assertFalse(any('本局' in text for text in event.sent))
+        self.assertFalse(any(marker in text for text in event.sent
+                             for marker in ('猜梗结果', '标准答案', '排名', '这局没人')))
+        self.p._guess_score_save.assert_not_called()
 
     async def test_send_failure_does_not_leak_state_or_unhandled_task(self):
         event, state = await self.start()

@@ -56,7 +56,7 @@ def _load_main_probes():
         "_font_serif", "_paper_image", "_paper_decor", "_dashed_line", "_is_bold_face",
         "_is_single_digit", "_is_single_alnum",
         "_scope_label", "_annual_data", "_annual_summary", "_archive_conn",
-        "_spec_to_text", "_render_doc", "_render_doc_columns", "_help_spec", "_rich",
+        "_spec_to_text", "_render_doc", "_render_doc_columns", "_help_spec", "_rich", "_want_image",
         "_archive_page", "_archive_search_summary", "_summarize_search", "_summary_prompt",
         "_schedule_search_summary", "_find", "_local_lookup", "_search_online",
         "_pick_gate_provider", "_group_label", "_set_group_label", "_scope_overview",

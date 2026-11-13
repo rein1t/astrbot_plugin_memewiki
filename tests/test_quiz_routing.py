@@ -157,14 +157,14 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.clock.start()
         self.addCleanup(self.clock.stop)
 
-    async def test_starter_consumed_once_without_scoring(self):
+    async def test_starter_consumed_and_deduplicated_for_scoring(self):
         for _ in range(2):
             e = Event("人类高质量男性求偶视频", "u1")
             await self.p._guess_on_message(e)
             self.assertTrue(e.is_stopped())
-        self.assertEqual(self.state["answers"], [])
+        self.assertEqual([a["uid"] for a in self.state["answers"]], ["u1"])
         self.p._guess_send.assert_awaited_once()
-        self.assertIn("不计分", self.p._guess_send.call_args.args[1].text)
+        self.assertEqual(self.p._guess_send.call_args.args[1].text, "记下了")
 
     async def test_non_at_other_at_private_and_empty_at_untouched(self):
         events = [Event("真的假的", at=False), Event("真的假的", scope="private:x"),
@@ -205,6 +205,22 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
         await self.p._guess_on_message(e)
         self.assertTrue(e.is_stopped())
         self.assertEqual(len(self.state["answers"]), 32)
+
+    async def test_starter_has_same_dedup_per_user_and_global_limits(self):
+        for text in ("真的假的", "真的假的", "回答乙", "回答丙", "回答丁"):
+            event = Event(text, uid="u1")
+            await self.p._guess_on_message(event)
+            self.assertTrue(event.is_stopped())
+        self.assertEqual([a["uid"] for a in self.state["answers"]], ["u1"] * 3)
+        # Reach the real 30-answer boundary with legal distinct players.
+        for i in range(27):
+            await self.p._guess_on_message(Event("有效作答", uid=f"player-{i}"))
+        self.assertEqual(len(self.state["answers"]), 30)
+        for uid in ("u1", "new-player"):
+            event = Event("满额作答", uid=uid)
+            await self.p._guess_on_message(event)
+            self.assertTrue(event.is_stopped())
+        self.assertEqual(len(self.state["answers"]), 30)
 
     async def test_scope_isolation_and_wrong_answer_is_still_answer(self):
         other = active(self.p, "group:other")
@@ -502,7 +518,7 @@ class OfficialRouteTests(unittest.IsolatedAsyncioTestCase):
         e = self.Event("人类高质量男性求偶视频", "u1")
         await self.route(e)
         self.assertTrue(e.is_stopped())
-        self.assertEqual(self.state["answers"], [])
+        self.assertEqual([a["uid"] for a in self.state["answers"]], ["u1"])
         self.assertEqual(self.calls, [])
         self.assertGreater(self.watch_priority, 0)
 

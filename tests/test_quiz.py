@@ -274,7 +274,7 @@ class GuessWatcherTests(unittest.TestCase):
     def _run(self, probe, event):
         return asyncio.run(probe._guess_on_message(event))
 
-    def test_starter_screenshot_answer_is_handled_without_scoring(self) -> None:
+    def test_starter_screenshot_answer_is_queued_for_scoring(self) -> None:
         probe = self._probe()
         state = {
             "answers": [],
@@ -286,7 +286,7 @@ class GuessWatcherTests(unittest.TestCase):
         probe._guess_send = unittest.mock.AsyncMock()
         event = _FakeMessageEvent("@奶汐 人类高质量男性求偶视频")
         self._run(probe, event)
-        self.assertEqual(state["answers"], [])  # README 契约：发起人不计分
+        self.assertEqual([a["uid"] for a in state["answers"]], ["u1"])
         self.assertTrue(event.stopped)  # 但不能落入普通闲聊
 
     def test_other_member_message_is_counted(self) -> None:

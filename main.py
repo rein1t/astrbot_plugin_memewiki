@@ -89,7 +89,7 @@ _HELP_SECTIONS = (
         ("/梗榜 总", "全部", False),
     )),
     ("玩法", (
-        ("/猜梗", "开一局：30 秒内 @我 接梗", False),
+        ("/猜梗", "开一局：默认 60 秒内 @我 接梗", False),
         ("/猜梗 开|关", "管理员开关本群猜梗", True),
         ("/梗昵称 <名字>", "改猜梗榜显示名", False),
         ("/梗积分", "看本群猜梗榜", False),
@@ -189,7 +189,7 @@ def _scoped_payload(glob: dict, groups: dict[str, dict]) -> dict:
 # 只从 prefetch/指令计数（见 _watch_group_message 的注释）。
 _EVENT_ALL = getattr(getattr(filter, "EventMessageType", None), "ALL", None)
 
-_QUIZ_PROMPT = """你是群聊「猜梗」游戏的裁判。玩家在 30 秒内 @ 机器人，说出一个梗的来历或用法。
+_QUIZ_PROMPT = """你是群聊「猜梗」游戏的裁判。玩家在本局作答时间内 @ 机器人，说出一个梗的来历或用法。
 按 0–3 分四档打分：
 3 接住了：给出这个梗的标准接法/原句，或造出语感一致的句子；
 2 说对了：说清出处（视频/作品/人物/UP 主）或用法；
@@ -5748,9 +5748,9 @@ class MemeWiki(Star):
 
     def _guess_seconds(self) -> int:
         try:
-            seconds = int(self._cfg("guess_seconds", 30) or 30)
+            seconds = int(self._cfg("guess_seconds", 60) or 60)
         except (TypeError, ValueError):
-            seconds = 30
+            seconds = 60
         return max(15, min(seconds, 300))
 
     def _pick_judge_provider(self):
@@ -5854,13 +5854,8 @@ class MemeWiki(Star):
         uid, nick = self._sender_identity(event)
         if not uid:
             return
-        # 先消费局内答案，再处理不计分/限额/重复；所有早退均不能漏回普通 LLM。
+        # 先消费局内答案，再处理限额/重复；发起人与其他玩家遵守同一规则。
         event.stop_event()
-        if uid == str(state.get("starter_uid") or ""):
-            if not state.get("starter_notified"):
-                state["starter_notified"] = True
-                await self._guess_send(state, event.plain_result("发起人本局不计分，等公布后再查答案。"))
-            return
         answers = state["answers"]
         mine = [item for item in answers if item["uid"] == uid]
         text = text[:200]
@@ -6111,8 +6106,8 @@ class MemeWiki(Star):
                 lines.append(f"最佳接梗：{best_text}")
             footer = "本地评分" if any(s.get("by") == "keyword" for s in scored) else "模型评分"
         else:
-            sections.append({"type": "note", "text": "这局没人接住，标准答案见下。"})
-            lines.extend(["", "这局没人接住。"])
+            sections.append({"type": "note", "text": "这局没人作答，标准答案见下。"})
+            lines.extend(["", "这局没人作答。"])
         sections.append({"type": "section", "title": "标准答案"})
         sections.append({"type": "text", "text": answer})
         lines.extend(["", "标准答案：", answer, "", f"（{footer}）"])
@@ -6130,9 +6125,9 @@ class MemeWiki(Star):
             return
         event = state["event"]
         try:
-            seconds = float(state.get("seconds") or 30)
+            seconds = float(state.get("seconds") or 60)
             deadline = float(state.get("deadline") or 0)
-            hint_at = max(1.0, min(15.0, seconds / 2))
+            hint_at = seconds / 2
             await asyncio.sleep(max(0.0, min(hint_at, deadline - time.monotonic())))
             if self._guess.get(scope) is state and time.monotonic() < deadline:
                 hint = self._guess_hint(state["row"])
@@ -6147,27 +6142,12 @@ class MemeWiki(Star):
             answers = list(state["answers"])
             data = dict(state["row"])
             data["scope"] = scope
-            if not answers:
-                await self._guess_send(
-                    state,
-                    event.plain_result(
-                        "这局没人作答，标准答案：\n"
-                        + self._entry_text(data, for_llm=False, full=True)
-                    ),
-                )
-                return
-            scored = await self._judge_round(data, answers)
-            ranked = self._guess_ranking(scored)
+            # 空局只公布答案，不构造参赛人、不调用判分或保存积分。
+            scored = await self._judge_round(data, answers) if answers else []
+            ranked = self._guess_ranking(scored) if answers else []
             spec, text = self._guess_result_spec(data, scored, ranked)
-            if self._want_image():
-                try:
-                    path = await asyncio.to_thread(self._render_doc, "quiz_result", spec)
-                    await self._guess_send(state, event.image_result(path.resolve().as_posix()))
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(f"[memewiki] 猜梗结果图渲染失败，回退文字: {exc}")
-                    await self._guess_send(state, event.plain_result(text))
-            else:
-                await self._guess_send(state, event.plain_result(text))
+            async for result in self._rich(event, spec, text, "quiz_result"):
+                await self._guess_send(state, result)
             if ranked:
                 await asyncio.to_thread(self._guess_score_save, scope, ranked)
         except asyncio.CancelledError:
