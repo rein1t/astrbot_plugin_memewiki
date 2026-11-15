@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 from .correction_source import public_url, SourceReadError
+from .tag_catalog import normalize_tag
 
 
 class SummaryDraft(str):
@@ -37,7 +38,7 @@ def evidence_links(evidence):
     return result[:3]
 
 
-def parse_summary(text, evidence, *, strict=False, allow_legacy=False):
+def parse_summary(text, evidence, *, strict=False, allow_legacy=False, catalog=()):
     tags, keywords, optional_evidence = [], [], {}
     if text.startswith("{"):
         try:
@@ -57,8 +58,26 @@ def parse_summary(text, evidence, *, strict=False, allow_legacy=False):
     if legacy and allow_legacy:
         text = "## 来源\n" + legacy[1].strip() + "\n## 用法\n" + legacy[2].strip()
     # Labels must be grounded in the supplied evidence, never invented to fill slots.
-    tags = [t for t in tags if t.casefold() in evidence.casefold()]
-    keywords = [k for k in keywords if k.casefold() in evidence.casefold()]
+    # 目录（catalog）里已有的规范分类名是站方认可的分类：语义匹配即可，不要求逐字出现在
+    # 材料里，否则「游戏梗」这类分类只要原文没写这四个字就会被误删。目录之外的标签仍必须
+    # 逐字有据，避免「目录里有这个标签就随便贴」和无据自创。目录取不到时（空）退回旧行为。
+    lower = evidence.casefold()
+    canonical = {}
+    for name in catalog or ():
+        key = normalize_tag(name)
+        if key and key not in canonical:
+            canonical[key] = name
+    tags = [t for t in tags if t.casefold() in lower or normalize_tag(t) in canonical]
+    keywords = [k for k in keywords if k.casefold() in lower]
+    # 命中目录的标签改用站方原名（大小写/空白按目录归一），并按规范形态去重。
+    seen, merged = set(), []
+    for tag in tags:
+        key = normalize_tag(tag)
+        tag = canonical.get(key, tag)
+        if key and key not in seen:
+            seen.add(key)
+            merged.append(tag)
+    tags = merged
     text = text.strip()
     if strict:
         heads = re.findall(r"^##\s*([^\n]+?)\s*$", text, re.M)

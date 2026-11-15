@@ -85,6 +85,9 @@ class SingleArchiveEditorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_real_list_and_detail_api_order_validation(self):
         for term in ("甲词", "乙词", "丙词"): self.put(term)
+        # created_at 只到秒：三条连续写入可能跨秒，编号会随时间漂移。
+        # 这里钉死时间戳，让编号只由 term 决定（与本文件其它分页用例一致）。
+        self.sql("UPDATE archive SET created_at=42, updated_at=999")
         result = await self.invoke("_api_archive", args={"size":"2", "page":"1"})
         self.assertEqual([r["number"] for r in result["items"]], [3,2])
         self.assertEqual(result["order"], "desc")

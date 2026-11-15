@@ -428,8 +428,9 @@
       </div>
       <div class="hint">最早入库编号为 1；同时间按词键排序，删除后剩余编号连续重排，搜索与倒序不改变编号。详情 /梗档案 2；翻页 /梗档案 翻页 2。删除进入独立回收站，保留原文与来源，永久停止该词的联网和 LLM 整理；本地词库查阅不受影响。数字词名可用 /梗档案 删除 按名 666。</div>
       <div class="row" style="margin-top:10px;">
+        <div class="field" style="flex:0 0 auto;"><button class="primary" id="arcBatchRefresh">一键整理</button></div>
         <div class="field" style="flex:0 0 auto;"><button class="del" id="arcDeleteSelected">删除选中档案</button></div>
-        <div class="field" style="flex:1 1 320px;"><div class="hint">单条管理可编辑正文、填写重整方向并预览纠错结果；保存后才更新本地档案。方向含公开网页 URL 时读取指定页作为纠错证据；未提供 URL 时只用已存材料。</div></div>
+        <div class="field" style="flex:1 1 320px;"><div class="hint">一键整理：勾选则只整理所选，不勾选则从最久没整理的那条开始整理全部待整理的档案（本轮最多 200 条 / 15 分钟，剩下的再点一次接着往下走）。整理只改本地正文，不会自动上传；单条管理可编辑正文、填写重整方向并预览纠错结果；保存后才更新本地档案。方向含公开网页 URL 时读取指定页作为纠错证据；未提供 URL 时只用已存材料。</div></div>
       </div>
       <div class="status" id="arcStatus"></div>
     </div>
@@ -472,7 +473,7 @@
       <div class="status" id="syncStatus"></div>
       <h3>本次日志</h3>
       <div class="log" id="syncLog">（无）</div>
-      <div class="hint">同步在后台跑，面板会轮询状态；900 秒超时会杀掉子进程并保留旧库，失败不影响机器人正常回复。</div>
+      <div class="hint">同步在后台跑，面板每 1.5 秒刷新一次。一次同步最多 1 小时（抓取预算默认 50 分钟，末段留给重建词库和收尾），到点会停下并把没抓完的详情留到下一轮；重建超时或失败一律保留旧词库，失败不影响机器人正常回复。抓取被截断时这里会写清「本轮增量 / 尚余详情」，不会当成全量成功。</div>
     </div>
   </div>
 
@@ -1338,7 +1339,9 @@
       $("arcEditTags").value = (result.tags || []).join(", ");
       $("arcEditKeywords").value = (result.keywords || []).join(", ");
       editor.revision += 1;
-      setStatus($("arcEditStatus"), "预览已回填，可继续编辑；尚未保存。", "ok");
+      var catalogNote = result.tag_catalog_ok === false ? (result.tag_catalog_note || "分类目录未取到，本次保留模型原标签") + "；" : "";
+      var matchedNote = result.tag_matched ? "其中 " + result.tag_matched + " 个标签用了站方规范名。" : "";
+      setStatus($("arcEditStatus"), catalogNote + "预览已回填" + matchedNote + "可继续编辑；尚未保存。", result.tag_catalog_ok === false ? "warn" : "ok");
     } catch (e) {
       if (arcEditor === editor) setStatus($("arcEditStatus"), "重新整理失败：" + (e.message || e) + "；当前编辑与原档案均保留。", "err");
     } finally {
@@ -1401,6 +1404,27 @@
     var checked = this.checked;
     Array.prototype.forEach.call(document.querySelectorAll(".arc-select"), function (cb) { cb.checked = checked; });
   });
+  $("arcBatchRefresh").addEventListener("click", function () {
+    var btn = this;
+    var terms = selectedArchiveTerms();
+    var label = terms.length ? "整理选中的 " + terms.length + " 条" : "整理全部待整理档案";
+    var body = terms.length ? { terms: terms } : {};
+    setStatus($("arcStatus"), "准备" + label + "；整理只改本地正文，不会自动上传。");
+    confirmInline(btn, async function () {
+      btn.disabled = true;
+      setStatus($("arcStatus"), "正在" + label + "，单条最多 20 秒，请保持页面打开…");
+      try {
+        var p = unwrap(await api("POST", "archive/batch", body));
+        if (!p || p.status !== "ok") throw new Error((p && p.message) || "整理失败");
+        var done = (p.done || []).length;
+        var text = p.message || ("本轮整理成功 " + done + " 条");
+        await loadArchive();
+        setStatus($("arcStatus"), text, (p.failed && p.failed.length) ? "warn" : "ok");
+      } catch (e) {
+        setStatus($("arcStatus"), "一键整理失败：" + (e.message || e) + "；本地档案未改。", "err");
+      } finally { btn.disabled = false; }
+    }, "确认" + label);
+  });
   $("arcDeleteSelected").addEventListener("click", function () {
     var terms = selectedArchiveTerms();
     if (!terms.length) { setStatus($("arcStatus"), "请先勾选档案", "err"); return; }
@@ -1444,10 +1468,35 @@
 
   function renderSync(payload) {
     var db = payload.db || {};
-    $("syncInfo").innerHTML = "词库：" + (db.count || 0) + " 条 · " + fmtSize(db.size) +
+    var line = "词库：" + (db.count || 0) + " 条 · " + fmtSize(db.size) +
       (db.bundled ? " · 随包词库" : " · 运行词库") +
-      "<br>上次更新：" + fmtTime(payload.last_sync_at) + "（rc " + (payload.last_sync_rc == null ? "–" : payload.last_sync_rc) + "）" +
-      (payload.running ? "<br><strong>正在更新…</strong>" : "");
+      "<br>上次更新：" + fmtTime(payload.last_sync_at) + "（rc " + (payload.last_sync_rc == null ? "–" : payload.last_sync_rc) + "）";
+    var s = payload.summary || {};
+    var bits = [];
+    if (typeof s.list_fetched === "number") {
+      var inc = "本轮增量：列表 " + s.list_fetched + " 条";
+      if (typeof s.new === "number") inc += "、新增 " + s.new;
+      if (typeof s.changed === "number") inc += "、变更 " + s.changed;
+      bits.push(inc);
+    }
+    if (typeof s.detail_pending === "number") {
+      bits.push(s.detail_pending
+        ? "尚余详情 " + s.detail_pending + " 条" + (typeof s.detail_total === "number" ? "（共 " + s.detail_total + " 条）" : "") + "，下一轮续抓"
+        : "详情已抓全");
+    }
+    if (s.pack === "ok") {
+      bits.push(s.complete
+        ? "本轮完整完成"
+        : "本轮为部分完成（" + (s.list_complete ? "详情未抓全" : "列表未翻到底") + "），已发布可用词库");
+    } else if (s.pack) {
+      bits.push({ skipped: "剩余时间不足，未重建词库", timeout: "重建超时，旧词库已保留",
+        failed: "重建失败，旧词库已保留", missing: "找不到打包脚本，旧词库已保留",
+        "list-only": "只更新列表，未重建词库" }[s.pack] || ("打包状态：" + s.pack));
+    }
+    var progress = payload.progress || (bits.length ? bits.join("；") : "");
+    if (progress) line += "<br>" + esc(progress);
+    if (payload.running) line += "<br><strong>正在更新…</strong>";
+    $("syncInfo").innerHTML = line;
     var log = payload.log || [];
     $("syncLog").textContent = log.length ? log.join("\n") : "（无）";
   }

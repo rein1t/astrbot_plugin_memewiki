@@ -30,7 +30,7 @@ async function api(method,endpoint,data){
   }else if(endpoint.startsWith("archive?"))result={page:1,pages:1,total:rows.length,items:rows.map(r=>({...r}))};
   else if(endpoint==="archive/summarize")result={status:"ok",term:data.term,version:data.version,hint:corrected+"\n\n## 参考链接\n- [参考 1](<https://source.example/article>)",tags:["生成标签"],keywords:["生成关键词"]};
   else if(endpoint==="archive/save")result=null;
-  else if(endpoint==="contrib/create")result={status:"ok",short_id:"offline-id"};
+  else if(endpoint==="archive/batch")result={status:"ok",mode:"full",requested:2,done:["甲词"],failed:[{term:"乙词",reason:"已回收、版本变化或输出不合格，旧档案保留"}],skipped:[],remaining:1,queue_total:3,stopped:"",message:"本轮整理成功 1 条，1 条未改动（旧档案保留），还有 1 条没整理，再点一次接着上一轮往下走"};
   else throw new Error("Unexpected API "+endpoint);
   if(pauseRule===endpoint){pauseRule=null; await new Promise(resolve=>{pendingRelease=resolve;});}
   if(failure===endpoint){failure=null; throw new Error("offline request failure");}
@@ -40,7 +40,8 @@ async function api(method,endpoint,data){
   }
   return result;
 }
-const document={getElementById:element,querySelectorAll(){return [];},addEventListener(type,fn){(documentHandlers[type] ||= []).push(fn);}};
+let selectedIdx=[];
+const document={getElementById:element,querySelectorAll(selector){(documentHandlers[selector] ||= []);return selector===".arc-select:checked"?selectedIdx.map(idx=>({checked:true,dataset:{idx:String(idx)}})):[];},addEventListener(type,fn){(documentHandlers[type] ||= []).push(fn);}};
 const context=vm.createContext({document,window:{},api,unwrap:x=>x,esc:String,mdPreview:String,fmtTime:()=>"now",setStatus:(n,text)=>{n.textContent=text;},flash(){},
   loadSubmissions:async()=>{},setTimeout:(...args)=>{const t=setTimeout(...args); t.unref();return t;},clearTimeout,
   Date:{now:()=>clock},WeakMap,URL,console});
@@ -104,6 +105,24 @@ async function main(){
   await open();await input("arcEditDirection","整理");pause("archive/summarize");const metadataRace=fire("arcEditRewrite");await settle();await input("arcEditTags","生成中手工标签");pendingRelease();await metadataRace;assert.equal(element("arcEditTags").value,"生成中手工标签");assert.match(element("arcEditStatus").textContent,/未覆盖/);
   const oldSaves=count("archive/save");await input("arcEditTags","坏,,标签");await fire("arcEditSave");assert.equal(count("archive/save"),oldSaves);assert.match(element("arcEditStatus").textContent,/标签/);
   await input("arcEditBody","## 参考链接\n- [危险](<javascript:alert(1)>)\n- [安全](<https://source.example/?q=%22>)");assert.ok(!element("arcEditReferences").innerHTML.includes("javascript:"));
-  console.log("archive editor: 13 scenarios passed");
+  // 12. One-click refresh with no selection asks for the confirmation, then整理整库 but never auto-uploads.
+  reset();selectedIdx=[];calls=[];
+  await fire("arcBatchRefresh");assert.equal(count("archive/batch"),0);assert.equal(element("arcBatchRefresh").textContent,"确认整理全部待整理档案");
+  clock+=400;await fire("arcBatchRefresh");assert.equal(count("archive/batch"),1);
+  const batchCall=calls.find(c=>c.endpoint==="archive/batch");assert.deepEqual(Object.keys(batchCall.data),[]);
+  assert.equal(count("contrib/create"),0);assert.match(element("arcStatus").textContent,/本轮整理成功 1 条/);assert.match(element("arcStatus").textContent,/还有 1 条没整理/);
+  assert.equal(element("arcBatchRefresh").disabled,false);
+  // 13. With rows checked the batch is limited to the selection and reports its own bound.
+  reset();selectedIdx=[1];calls=[];
+  await fire("arcBatchRefresh");assert.equal(element("arcBatchRefresh").textContent,"确认整理选中的 1 条");
+  clock+=400;await fire("arcBatchRefresh");
+  const picked=calls.find(c=>c.endpoint==="archive/batch");assert.deepEqual(Array.from(picked.data.terms),["乙词"]);
+  assert.equal(count("archive/save"),0);assert.equal(count("contrib/create"),0);
+  // 14. A failed batch leaves the local archive untouched and clears the disabled state.
+  reset();selectedIdx=[];failure="archive/batch";
+  await fire("arcBatchRefresh");clock+=400;await fire("arcBatchRefresh");
+  assert.match(element("arcStatus").textContent,/一键整理失败/);assert.match(element("arcStatus").textContent,/本地档案未改/);
+  assert.equal(element("arcBatchRefresh").disabled,false);assert.equal(count("archive/save"),0);
+  console.log("archive editor: 16 scenarios passed");
 }
 main().catch(error=>{console.error(error);process.exitCode=1;});

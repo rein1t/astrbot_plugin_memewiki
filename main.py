@@ -36,6 +36,7 @@ from quart import jsonify, request
 from .recycle_guard import recycle_key, recycle_lock
 from .correction_source import SourceReadError, correction_urls, fetch_correction_sources
 from .archive_draft import parse_summary, metadata_values
+from . import tag_catalog
 
 from astrbot.api import llm_tool, logger
 from astrbot.api.event import AstrMessageEvent, filter
@@ -51,6 +52,28 @@ PLUGIN_DIR = Path(__file__).parent
 BUNDLED_DB_PATH = PLUGIN_DIR / "data" / "memes.db"   # 随插件分发的只读快照
 DEFAULT_DATA_DIR = PLUGIN_DIR / "data"               # 兜底（拿不到 plugin_data 时）
 SYNC_SCRIPT = PLUGIN_DIR / "scripts" / "sync_memes.py"
+# 同步脚本的总硬上限（两条入口共用）。2026-11-16 主人拍板「因为有全量更新，
+# 把 900 秒阈值设计到 1 小时」——外层只负责最后收尸，真正的节奏由脚本内部的
+# 协作截止（--budget + pack 预留）控制，到点会自己停下并保留旧库。
+SYNC_HARD_TIMEOUT = 3600.0
+SYNC_TIMEOUT_MSG = "同步超过 3600 秒，已强制结束"
+# 协作抓取预算（秒）：脚本会在这个时间内尽量抓，剩下的时间留给重建词库与收尾。
+# 3600（外层硬上限）- 540（pack 上限）- 20（收尾）再留 40 秒余量 = 3000。
+# 没有「0 = 不限」：只接受有限区间，越界按边界值执行。
+SYNC_BUDGET_DEFAULT = 3000.0
+SYNC_BUDGET_MIN = 60.0
+SYNC_BUDGET_MAX = 3000.0
+SYNC_SUMMARY_PREFIX = "SYNC_SUMMARY "
+# 一键整理没填方向时的默认要求：只核对已有材料，不引入新渠道。
+ARCHIVE_REFRESH_DIRECTION = (
+    "按现有材料重新核对「来源」和「用法」，删掉混入的同名无关内容（例如同名景点、商品、新闻），"
+    "保留已有参考链接与真实清空，不要新增材料里没有的事实。"
+)
+# 一键整理：单次请求最多处理多少条、最多花多少秒。超了就先返回本轮结果，
+# 下次点击从上轮没整理成功的档案继续（按 updated_at 升序，成功即排到队尾）。
+ARCHIVE_BATCH_MAX = 200
+ARCHIVE_BATCH_BUDGET = 900.0
+ARCHIVE_BATCH_MIN_ROOM = 15.0
 CACHE_TTL = 6 * 3600
 CACHE_MAX = 300
 MAX_CHARS = 1200
@@ -705,6 +728,9 @@ class MemeWiki(Star):
         self._last_sync_day: str = ""
         self._sync_lock = asyncio.Lock()
         self._sync_manual_task: asyncio.Task | None = None
+        # 一键整理是面板触发的长任务：锁保证同时只有一轮，任务句柄供热重载收割。
+        self._archive_batch_lock = asyncio.Lock()
+        self._archive_batch_task: asyncio.Task | None = None
         self._sync_state: dict[str, Any] = {
             "running": False,
             "started_at": 0.0,
@@ -740,6 +766,7 @@ class MemeWiki(Star):
             ("/astrbot_plugin_memewiki/archive/save", self._api_archive_save, ["POST"], "编辑档案"),
             ("/astrbot_plugin_memewiki/archive/delete", self._api_archive_delete, ["POST"], "删除档案"),
             ("/astrbot_plugin_memewiki/archive/summarize", self._api_archive_summarize, ["POST"], "单条档案纠错预览"),
+            ("/astrbot_plugin_memewiki/archive/batch", self._api_archive_summarize_batch, ["POST"], "一键整理选中的或全部档案"),
             ("/astrbot_plugin_memewiki/archive/detail", self._api_archive_detail, ["GET"], "加载单条档案与编辑版本"),
             ("/astrbot_plugin_memewiki/contrib/status", self._api_contrib_status, ["GET"], "投稿连接与队列概览"),
             ("/astrbot_plugin_memewiki/contrib/submissions", self._api_contrib_submissions, ["GET"], "投稿队列"),
@@ -1028,6 +1055,7 @@ class MemeWiki(Star):
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[memewiki] 读取同步状态里的词库信息失败: {exc}")
         state = self._sync_state
+        summary = state.get("summary") or {}
         return jsonify(
             {
                 "status": "ok",
@@ -1036,6 +1064,10 @@ class MemeWiki(Star):
                 "rc": state.get("rc"),
                 "log": list(state.get("log") or []),
                 "db": db,
+                # 面板要能区分「本轮完整完成」和「只推进了一批、还剩详情」：
+                # 只报条数会把截断/部分批次显示成全部成功。
+                "summary": summary,
+                "progress": self._sync_progress_text(summary),
                 "last_sync_at": self._sync_ts(self._state.get("last_sync_at")) or None,
                 "last_sync_rc": self._state.get("last_sync_rc"),
             }
@@ -1429,8 +1461,148 @@ class MemeWiki(Star):
             return jsonify({"status":"error", "message":f"指定网页未能取材：{exc}；未调用模型，原档案未改"}), 422
         if not preview:
             return jsonify({"status":"error", "message":"未生成预览（已回收、版本变化、无可用模型、超时或输出不合格）；原档案未改"}), 409
-        return jsonify({"status":"ok", "term":term, "hint":str(preview["hint"]), "tags":preview["tags"], "keywords":preview["keywords"], "version":preview["material"]["version"],
-                        "message":"仅为预览，点击保存编辑内容后才落库"})
+        hint = preview["hint"]
+        payload = {"status":"ok", "term":term, "hint":str(hint), "tags":preview["tags"], "keywords":preview["keywords"],
+                   "version":preview["material"]["version"],
+                   "tag_catalog_ok":bool(getattr(hint, "tag_catalog_ok", True)),
+                   "tag_catalog_note":str(getattr(hint, "tag_catalog_note", "") or ""),
+                   "tag_matched":int(getattr(hint, "tag_matched", 0) or 0),
+                   "message":"仅为预览，点击保存编辑内容后才落库"}
+        if not payload["tag_catalog_ok"] and payload["tag_catalog_note"]:
+            payload["message"] = f"{payload['tag_catalog_note']}；本次预览可保存，标签沿用模型原词。"
+        return jsonify(payload)
+
+    async def _api_archive_summarize_batch(self):
+        """一键整理：不填方向就走内置核对要求；勾选只整理所选，不勾选整理全部待整理档案。"""
+        data = (await request.get_json(silent=True)) or {}
+        raw = data.get("terms")
+        if raw is None:
+            raw = []
+        if not isinstance(raw, list):
+            return jsonify({"status":"error", "message":"请以列表形式提交要整理的档案"}), 400
+        if len(raw) > ARCHIVE_BATCH_MAX:
+            return jsonify({"status":"error", "message":f"一次最多整理 {ARCHIVE_BATCH_MAX} 条；其余请下一轮继续"}), 400
+        if any(not isinstance(item, str) or not item.strip() for item in raw):
+            return jsonify({"status":"error", "message":"请选择要整理的档案"}), 400
+        direction = str(data.get("direction") or "").strip()
+        if len(direction) > 2000:
+            return jsonify({"status":"error", "message":"重整方向最多 2000 字"}), 400
+        if not direction:
+            direction = ARCHIVE_REFRESH_DIRECTION
+        if not self._archive_enabled():
+            return jsonify({"status":"error", "message":"档案功能未开启，未做任何整理"}), 409
+        lock = getattr(self, "_archive_batch_lock", None)
+        if lock is None:
+            lock = self._archive_batch_lock = asyncio.Lock()
+        if lock.locked():
+            return jsonify({"status":"busy", "message":"上一轮整理还没结束，等它收工再点"}), 409
+        async with lock:
+            task = asyncio.current_task()
+            self._archive_batch_task = task
+            try:
+                payload = await self._archive_batch_run([item.strip() for item in raw], direction)
+            finally:
+                if getattr(self, "_archive_batch_task", None) is task:
+                    self._archive_batch_task = None
+        return jsonify(payload)
+
+    async def _archive_batch_run(self, selectors: list[str], direction: str) -> dict:
+        """逐条走「预览 + CAS 落库」；单条失败不影响整轮，也绝不自动上传。"""
+        queue_total = await asyncio.to_thread(self._archive_pending_count)
+        targets, skipped = await asyncio.to_thread(self._archive_batch_targets, selectors, ARCHIVE_BATCH_MAX)
+        deadline = time.monotonic() + ARCHIVE_BATCH_BUDGET
+        done: list[str] = []
+        failed: list[dict] = []
+        stopped = ""
+        for term in targets:
+            if deadline - time.monotonic() <= ARCHIVE_BATCH_MIN_ROOM:
+                stopped = "时间预算用完"
+                break
+            try:
+                ok = await self._archive_rewrite(term, direction)
+            except SourceReadError as exc:
+                failed.append({"term": term, "reason": f"指定网页未能取材：{exc}"})
+                continue
+            except Exception as exc:  # noqa: BLE001 - 单条异常不许拖垮整轮
+                logger.warning(f"[memewiki] 一键整理「{term}」失败: {exc}")
+                failed.append({"term": term, "reason": "生成失败或超时，旧档案保留"})
+                continue
+            if ok:
+                done.append(term)
+            else:
+                failed.append({"term": term, "reason": "已回收、版本变化或输出不合格，旧档案保留"})
+        handled = len(done) + len(failed)
+        if selectors:
+            remaining = 0
+        else:
+            remaining = max(0, queue_total - len(done))
+            if stopped and remaining <= 0:
+                remaining = max(0, len(targets) - handled)
+        parts = [f"本轮整理成功 {len(done)} 条"]
+        if failed:
+            parts.append(f"{len(failed)} 条未改动（旧档案保留）")
+        if skipped:
+            parts.append(f"{len(skipped)} 条跳过")
+        if remaining > 0:
+            parts.append(f"还有 {remaining} 条没整理，再点一次接着上一轮往下走")
+        else:
+            parts.append("待整理的档案已全部处理，未自动上传")
+        message = "，".join(parts)
+        message += f"；本轮上限 {ARCHIVE_BATCH_MAX} 条 / {int(ARCHIVE_BATCH_BUDGET // 60)} 分钟"
+        if stopped:
+            message += f"（{stopped}，提前收工）"
+        return {"status":"ok", "mode":("selected" if selectors else "full"),
+                "requested":len(targets), "done":done, "failed":failed, "skipped":skipped,
+                "remaining":remaining, "queue_total":queue_total, "stopped":stopped,
+                "direction":direction, "message":message}
+
+    def _archive_pending_count(self) -> int:
+        """还有多少条有正文的档案，供面板回报总数。"""
+        if not getattr(self, "_archive_path", None):
+            return 0
+        try:
+            with contextlib.closing(self._archive_conn()) as conn:
+                row = conn.execute("SELECT COUNT(*) FROM archive WHERE hint<>''").fetchone()
+        except sqlite3.Error as exc:
+            logger.warning(f"[memewiki] 统计待整理档案失败: {exc}")
+            return 0
+        return int(row[0]) if row else 0
+
+    def _archive_pending_terms(self, limit: int) -> list[str]:
+        """按 updated_at 升序取待整理词条：整理成功会刷新 updated_at，自动排到队尾。"""
+        if not getattr(self, "_archive_path", None):
+            return []
+        try:
+            with contextlib.closing(self._archive_conn()) as conn:
+                rows = conn.execute(
+                    "SELECT term FROM archive WHERE hint<>'' ORDER BY updated_at ASC, term COLLATE BINARY ASC LIMIT ?",
+                    (max(1, int(limit)),)).fetchall()
+        except sqlite3.Error as exc:
+            logger.warning(f"[memewiki] 读取待整理档案失败: {exc}")
+            return []
+        return [str(row[0]) for row in rows]
+
+    def _archive_batch_targets(self, selectors: list[str], limit: int) -> tuple[list[str], list[dict]]:
+        """把选择器解析成词名列表；没给选择器就取整库等得最久的那一批。"""
+        if not selectors:
+            return self._archive_pending_terms(limit), []
+        picked: list[str] = []
+        skipped: list[dict] = []
+        for selector in selectors:
+            if len(picked) >= limit:
+                skipped.append({"term": selector, "reason": "超过单轮上限，留到下次"})
+                continue
+            try:
+                term = str(self._archive_resolve(selector, by_name=True)["term"])
+            except ValueError as exc:
+                skipped.append({"term": selector, "reason": str(exc)})
+                continue
+            except sqlite3.Error as exc:
+                skipped.append({"term": selector, "reason": f"读取档案失败（{type(exc).__name__}）"})
+                continue
+            if term not in picked:
+                picked.append(term)
+        return picked, skipped
 
 
 
@@ -2030,12 +2202,29 @@ class MemeWiki(Star):
 
     # ---------------- 每天自动同步 / 手动更新 ----------------
 
+    def _sync_budget(self) -> float:
+        """协作抓取预算，夹在有限上下界内；配错/负数一律回落到默认值。"""
+        try:
+            value = float(self._cfg("sync_time_budget", SYNC_BUDGET_DEFAULT))
+        except (TypeError, ValueError):
+            return SYNC_BUDGET_DEFAULT
+        if value != value or value <= 0:  # NaN 或「不限」写法
+            return SYNC_BUDGET_DEFAULT
+        return max(SYNC_BUDGET_MIN, min(SYNC_BUDGET_MAX, value))
+
     def _sync_cmd(self, full: bool = False) -> list[str]:
         try:
             detail_limit = int(self._cfg("sync_detail_limit", 1000) or 0)
         except (TypeError, ValueError):
             detail_limit = 1000
-        cmd = [sys.executable, str(SYNC_SCRIPT), "--data-dir", str(self._data_dir)]
+        cmd = [
+            sys.executable,
+            str(SYNC_SCRIPT),
+            "--data-dir",
+            str(self._data_dir),
+            "--budget",
+            str(int(self._sync_budget())),
+        ]
         if detail_limit > 0:
             cmd += ["--limit", str(detail_limit)]
         if full:
@@ -2064,6 +2253,72 @@ class MemeWiki(Star):
             if conn is not None:
                 conn.close()
 
+    @staticmethod
+    def _sync_summary_from(raw: str) -> dict:
+        """从脚本输出里取最后一条结构化摘要（本轮增量/尚余详情/是否完整）。
+
+        脚本把摘要写成单独一行带前缀的 JSON；解析失败就当没有，
+        面板会退回「只显示日志」，绝不让摘要问题影响同步本身。
+        """
+        found: dict = {}
+        for line in (raw or "").splitlines():
+            text = line.strip()
+            if not text.startswith(SYNC_SUMMARY_PREFIX):
+                continue
+            try:
+                data = json.loads(text[len(SYNC_SUMMARY_PREFIX):])
+            except ValueError:
+                continue
+            if isinstance(data, dict):
+                found = data
+        return found
+
+    @staticmethod
+    def _sync_progress_text(summary: dict) -> str:
+        """把脚本摘要翻成一句能直接看懂的进度：本轮增量、尚余详情、完成边界。"""
+        if not summary:
+            return ""
+        parts = []
+        fetched = summary.get("list_fetched")
+        added = summary.get("new")
+        changed = summary.get("changed")
+        if isinstance(fetched, int):
+            bits = f"本轮列表 {fetched} 条"
+            detail_bits = []
+            if isinstance(added, int):
+                detail_bits.append(f"新增 {added}")
+            if isinstance(changed, int):
+                detail_bits.append(f"变更 {changed}")
+            if detail_bits:
+                bits += "（" + "、".join(detail_bits) + "）"
+            parts.append(bits)
+        pending = summary.get("detail_pending")
+        total = summary.get("detail_total")
+        if isinstance(pending, int):
+            if pending:
+                tail = f"，共 {total} 条" if isinstance(total, int) and total else ""
+                parts.append(f"详情尚余 {pending} 条待下轮续抓{tail}")
+            else:
+                parts.append("详情已抓全")
+        pack = summary.get("pack")
+        if pack == "ok":
+            if summary.get("complete"):
+                parts.append("本轮完整完成")
+            else:
+                reason = "列表未翻到底" if not summary.get("list_complete") else "详情未抓全"
+                parts.append(f"本轮为部分完成（{reason}），已发布可用词库")
+        elif pack in ("skipped", "timeout", "failed", "missing"):
+            label = {
+                "skipped": "剩余时间不足，未重建词库",
+                "timeout": "重建超时，旧词库已保留",
+                "failed": "重建失败，旧词库已保留",
+                "missing": "找不到打包脚本，旧词库已保留",
+            }[pack]
+            parts.append(label)
+        elif pack == "list-only":
+            parts.append("只更新列表，未重建词库")
+        return "；".join(parts)
+
     async def _run_sync(self, trigger: str = "manual", full: bool = False) -> dict:
         """串行执行一次 sync_memes.py；手动与自动共用这把锁。"""
         if self._sync_lock.locked():
@@ -2082,6 +2337,7 @@ class MemeWiki(Star):
                 }
             )
             state["log"].clear()
+            state["summary"] = {}
             state["log"].append(f"{time.strftime('%H:%M:%S')} 开始更新（{trigger}{' / full' if full else ''}）")
             rc = -1
             raw = ""
@@ -2096,9 +2352,19 @@ class MemeWiki(Star):
             except Exception as exc:  # noqa: BLE001
                 error = str(exc)
                 logger.warning(f"[memewiki] 同步失败（{trigger}）: {exc}")
-            lines = [ln.strip() for ln in (raw or "").strip().splitlines() if ln.strip()]
+            summary_data = self._sync_summary_from(raw)
+            state["summary"] = summary_data
+            # 结构化摘要行不再原样塞进日志，改成一句人话（面板另有字段展示细节）。
+            lines = [
+                ln.strip()
+                for ln in (raw or "").strip().splitlines()
+                if ln.strip() and not ln.strip().startswith(SYNC_SUMMARY_PREFIX)
+            ]
             for line in lines[-20:]:
                 state["log"].append(line[:300])
+            progress_line = self._sync_progress_text(summary_data)
+            if progress_line:
+                state["log"].append(progress_line)
             finished = time.time()
             state["rc"] = rc
             state["finished_at"] = finished
@@ -2232,14 +2498,49 @@ class MemeWiki(Star):
         优先用异步子进程。但 Windows 上 curl_cffi / hypercorn 之类会在被 import 时把
         事件循环策略切成 SelectorEventLoop，而 Selector 循环实现不了异步子进程
         （create_subprocess_exec 直接抛 NotImplementedError）；1.7.3 遇到这种情况整次
-        同步都会失败，所以这里退回「线程 + subprocess.run」。
+        同步都会失败，所以这里退回「线程 + Popen」。
+
+        超时/取消时要连**整棵子树**一起收割：sync_memes.py 自己会再起 pack_data.py
+        子进程，只杀外层会让内部进程继续跑并替换词库。所以这里用局部 import 拿
+        os/signal（本方法会被测试单独 exec，不能依赖模块级新名字）。
         """
+        import os as _os
+        import signal as _signal
+
+        def _kill_tree(proc) -> None:
+            if proc is None or proc.returncode is not None:
+                return
+            if _os.name == "nt":
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=10,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            else:
+                try:
+                    _os.killpg(_os.getpgid(proc.pid), _signal.SIGKILL)
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+
+        kwargs = {}
+        if _os.name != "nt":
+            # 单独进程组，超时才能 killpg 连 pack_data 子进程一起收掉。
+            kwargs["start_new_session"] = True
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 env=env,
+                **kwargs,
             )
         except (NotImplementedError, RuntimeError) as exc:
             logger.info(f"[memewiki] 当前事件循环不支持异步子进程（{exc.__class__.__name__}），改用线程执行")
@@ -2247,36 +2548,79 @@ class MemeWiki(Star):
 
         self._sync_proc = proc
         try:
-            # 1.7.3 没有超时：脚本卡住（网络半死、Windows 换库重试）会一直挂着。
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=900)
+            # 3600 秒只是最后兜底：脚本内部有协作截止（--budget + pack 预留），
+            # 正常会在到点后自己停下、保留旧库并打印本轮增量。这里接住的是
+            # 「脚本自己也没停下来」的情况。
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=3600.0)
         except asyncio.TimeoutError:
-            proc.kill()
+            await asyncio.to_thread(_kill_tree, proc)
             try:
                 await asyncio.wait_for(proc.wait(), timeout=15)
             except Exception:  # noqa: BLE001
                 pass
-            raise TimeoutError("同步超过 900 秒，已强制结束")
+            raise TimeoutError("同步超过 3600 秒，已强制结束")
+        except asyncio.CancelledError:
+            # 热重载 / 面板取消：取消等待任务前先把整棵树收掉，否则 pack 子进程
+            # 会在旧实例被回收后继续跑完并把库换掉。
+            await asyncio.to_thread(_kill_tree, proc)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=15)
+            except Exception:  # noqa: BLE001
+                pass
+            raise
         finally:
             self._sync_proc = None
         return int(proc.returncode or 0), (out or b"").decode("utf-8", "ignore")
 
     @staticmethod
     def _run_sync_process_blocking(cmd: list[str], env: dict) -> tuple[int, str]:
-        """异步子进程不可用时的退路：线程里跑同步 subprocess，输出按 UTF-8 解。"""
+        """异步子进程不可用时的退路：线程里跑同步 Popen，输出按 UTF-8 解。
+
+        超时参数与 SYNC_HARD_TIMEOUT（3600 秒）保持一致，写成字面量是因为本方法
+        会被测试单独 exec，不能引用模块级新名字。
+        """
+        import os as _os
+        import signal as _signal
+
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            start_new_session=(_os.name != "nt"),
+        )
         try:
-            done = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=env,
-                timeout=900,
-            )
+            out, _ = proc.communicate(timeout=3600.0)
         except subprocess.TimeoutExpired as exc:
-            raise TimeoutError("同步超过 900 秒，已强制结束") from exc
-        merged = (done.stdout or "") + (done.stderr or "")
-        return int(done.returncode or 0), merged
+            # 同样要连 pack 子进程一起收：只 kill 外层会让内部进程继续替换词库。
+            if _os.name == "nt":
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=10,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            else:
+                try:
+                    _os.killpg(_os.getpgid(proc.pid), _signal.SIGKILL)
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                proc.communicate(timeout=10)
+            except Exception:  # noqa: BLE001
+                pass
+            raise TimeoutError("同步超过 3600 秒，已强制结束") from exc
+        return int(proc.returncode or 0), (out or "")
 
     # ---------------- 基础设施 ----------------
 
@@ -2820,9 +3164,29 @@ class MemeWiki(Star):
     async def terminate(self):
         # 先取出并终止子进程，再取消等待任务；否则取消 communicate() 会先进入
         # _run_sync_process 的 finally 清空 _sync_proc，使热重载漏掉仍在运行的孩子。
+        # 同步脚本内部还会再起 pack_data.py，只杀外层会留下它继续把库换掉，
+        # 所以要按进程树收割（局部 import，测试会把本方法单独 exec）。
+        import os as _os
+        import signal as _signal
+
         proc = self._sync_proc
         if proc is not None and proc.returncode is None:
             try:
+                if _os.name == "nt":
+                    try:
+                        subprocess.run(
+                            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=10,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                else:
+                    try:
+                        _os.killpg(_os.getpgid(proc.pid), _signal.SIGKILL)
+                    except Exception:  # noqa: BLE001
+                        pass
                 proc.kill()
                 await asyncio.wait_for(proc.wait(), timeout=5)
             except Exception:  # noqa: BLE001
@@ -2842,6 +3206,14 @@ class MemeWiki(Star):
                 await asyncio.wait_for(
                     asyncio.gather(manual, return_exceptions=True), timeout=5
                 )
+        batch = getattr(self, "_archive_batch_task", None)
+        if batch is not None and not batch.done():
+            batch.cancel()
+            try:
+                await asyncio.wait_for(asyncio.gather(batch, return_exceptions=True), timeout=5)
+            except Exception:  # noqa: BLE001
+                pass
+        self._archive_batch_task = None
         state = getattr(self, "_sync_state", None)
         if isinstance(state, dict):
             state["running"] = False
@@ -3085,6 +3457,34 @@ class MemeWiki(Star):
         except Exception:
             return -1
 
+    @staticmethod
+    def _db_body_rows(path: Path) -> int:
+        """数一下「有正文」的行数：usage/origin/other/summary 任一非空。
+
+        只用来在同条数的两个库之间做取舍——条数一样时，正文更全的那个才是真词库，
+        否则一次「详情还没抓到」的增量重建就会让查询退化成只剩列表摘要。
+        读不出来返回 -1，调用方退回旧规则。
+        """
+        try:
+            conn = sqlite3.connect(
+                MemeWiki._ro_uri(path), uri=True, check_same_thread=False
+            )
+            try:
+                cols = {
+                    str(row[1])
+                    for row in conn.execute("PRAGMA table_info(memes)").fetchall()
+                }
+                keys = [c for c in ("usage", "origin", "other", "summary") if c in cols]
+                if not keys:
+                    return 0
+                where = " OR ".join(f"COALESCE({c}, '') != ''" for c in keys)
+                row = conn.execute(f"SELECT COUNT(*) FROM memes WHERE {where}").fetchone()
+                return int(row[0]) if row else 0
+            finally:
+                conn.close()
+        except Exception:  # noqa: BLE001
+            return -1
+
     def _db_signature(self) -> tuple:
         """两个候选库的 (路径, mtime_ns, size)，用来判断选库缓存是否还有效。"""
         sig = []
@@ -3125,6 +3525,24 @@ class MemeWiki(Star):
             return None
         counted = [(self._db_count(path), path) for path in candidates]
         best_count, best_path = max(counted, key=lambda item: item[0])
+        # 条数只是第一道主键（升级/冷启动沿用旧规则，绝不让「条数更少」的旧库
+        # 遮住更全的随包库）。条数打平时才看正文：一次「详情还没抓到」的增量
+        # 重建会产出同样条数但正文全空的库，若不看正文，查询会静默退化成只剩
+        # 列表摘要。条数相同即候选互换不影响覆盖范围，这是最小保守保护。
+        if best_count > 0:
+            tied = [path for count, path in counted if count == best_count]
+            if len(tied) > 1:
+                weighed = [(self._db_body_rows(path), path) for path in tied]
+                best_body, pick = max(weighed, key=lambda item: item[0])
+                if pick != best_path:
+                    logger.warning(
+                        "[memewiki] 条数相同（"
+                        f"{best_count} 条）但正文更全：{pick} 有 {best_body} 条正文，"
+                        f"原候选 {best_path} 只有 "
+                        f"{next((b for b, p in weighed if p == best_path), -1)} 条；"
+                        "本次使用正文更全的词库"
+                    )
+                    best_path = pick
         if best_count <= 0:   # 0 条的空库同样不可用（1.7.3 只判了 < 0）
             detail = "；".join(
                 f"{path} -> {'损坏/无 memes 表' if count < 0 else count}"
@@ -8298,12 +8716,71 @@ class MemeWiki(Star):
         self._summary_tasks[key] = task
         task.add_done_callback(_done)
 
+    # ---------------- 站方分类标签目录（只读、可缓存、失败不改变标签） ----------------
+
+    def _tag_catalog_path(self) -> Path | None:
+        """分类目录缓存文件；实例没有数据目录时返回 None（不读也不写缓存）。
+
+        目录只是增强信息：拿不到数据目录不该让整理失败，只是这一轮少一层本地缓存。
+        """
+        data_dir = getattr(self, "_data_dir", None)
+        return None if data_dir is None else Path(data_dir) / tag_catalog.CACHE_FILE
+
+    async def _tag_catalog(self) -> dict:
+        """取站方分类目录：内存 → 本地缓存 → 官方公开接口。
+
+        返回 {"names": [...], "table": {规范名: 站方原名}, "ok": bool, "note": str}。
+        取不到时 ok=False、names 为空、note 说明原因；调用方据此保留模型原标签并向用户
+        提示，绝不把「取不到目录」当成「站方没有这个标签」而静默改成自造标签。
+        单次响应最多约 1000 条且没有 offset，所以未命中只代表「本页目录里没有」。
+        """
+        now = time.time()
+        cache = getattr(self, "_tag_cache", None)
+        if isinstance(cache, dict):
+            ttl = tag_catalog.CACHE_TTL if cache.get("ok") else 120.0
+            if now - float(cache.get("at") or 0.0) < ttl:
+                return cache
+        cache_path = self._tag_catalog_path()
+        try:
+            loaded = tag_catalog.load_cache(cache_path, now) if cache_path is not None else None
+        except OSError:
+            loaded = None
+        if loaded:
+            entry = {"names": loaded["tags"], "table": tag_catalog.canonical_map(loaded["tags"]),
+                     "ok": True, "note": "", "total": loaded.get("total"), "at": float(loaded["fetched_at"])}
+            self._tag_cache = entry
+            return entry
+        payload, note = None, ""
+        try:
+            payload = await self._api_get(WIKI_ORIGIN + tag_catalog.TAGS_PATH, dict(tag_catalog.TAGS_QUERY))
+        except Exception as exc:  # noqa: BLE001 — 目录只是增强信息，失败不能影响整理
+            note = f"分类目录获取失败（{type(exc).__name__}）"
+        items = payload.get("items") if isinstance(payload, dict) else None
+        names = tag_catalog.clean_tags(items)
+        if not names:
+            entry = {"names": [], "table": {}, "ok": False, "at": now, "total": None,
+                     "note": (note or "分类目录未取到") + "；本次保留原标签，不按目录自造"}
+            self._tag_cache = entry
+            return entry
+        total = payload.get("count")
+        entry = {"names": names, "table": tag_catalog.canonical_map(names),
+                 "ok": True, "note": "", "total": total, "at": now}
+        self._tag_cache = entry
+        if cache_path is not None:
+            try:
+                tag_catalog.write_cache(cache_path, tag_catalog.dump_cache(names, total, now))
+            except OSError:
+                pass
+        return entry
+
     @staticmethod
     def _summary_format_rules() -> str:
         return ('只输出 JSON 对象：{"content_md":"Markdown正文", "tags":[], "keywords":[], "optional_evidence":{}}。'
                 '正文最多1200字，来源和用法必填；可在两节之后加 ## 常见搭配、## 演化，只有材料支持才加，找不到整节省略。'
                 '可选节须在 optional_evidence 中以节名映射一段材料逐字原文作为依据，否则省略；不能用无、未知凑节。'
-                'tags是分类标签，keywords是检索关键词，各最多10项、每项1–30字，只选材料实际出现且与该梗相关的短语，无依据留空数组。'
+                'tags是分类标签，优先从给定目录里挑已有的规范分类名；目录里没有合适分类时，才用材料里有正文依据的短语自创。'
+                'keywords是检索关键词，选材料里实际出现且与该梗相关的短语。'
+                'tags和keywords各最多10项、每项1–30字，无依据留空数组，不得为了凑数硬贴。'
                 '禁止生成任何URL、Markdown链接和参考节；插件只从已有材料或本次实际取材中提取真实链接，另附正文末尾，不混入来源。')
 
     def _summary_prompt(self, query: str, ref: str, instructions: str = "") -> str:
@@ -8351,9 +8828,19 @@ class MemeWiki(Star):
             evidence = correction["material"]["raw"][:12000] + "\n" + correction["material"]["hint"]
             evidence += "\n" + "\n".join(str(source.get(key) or "") for source in correction.get("sources") or []
                                              for key in ("title", "text", "url", "requested_url"))
-        result = parse_summary(text, evidence, strict=True, allow_legacy=not correction)
+        catalog = await self._tag_catalog()
+        table = catalog.get("table") or {}
+        result = parse_summary(text, evidence, strict=True, allow_legacy=not correction,
+                               catalog=list(table.values()))
         if not result or "来源" not in result or "用法" not in result:
             return ""
+        # 目录只用于「候选优先匹配」，失败不改变正文结论；把情况挂在草稿上交给面板提示。
+        try:
+            result.tag_catalog_ok = bool(catalog.get("ok"))
+            result.tag_catalog_note = catalog.get("note") or ""
+            result.tag_matched = sum(1 for tag in result.tags if tag in set(table.values()))
+        except AttributeError:
+            pass
         empty_origin = "来源：无" in result or re.search(r"##\s*来源\s*\n+\s*无", result)
         if len(result) < 40 and not empty_origin:
             return ""

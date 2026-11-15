@@ -39,6 +39,66 @@ MAX_RETRY = 3
 MAX_NAME_BYTES = 240   # ext4/xfs 单个文件名上限 255 字节，留点余量
 PENDING_FILE = "pending_details.json"   # 详情抓取失败/没抓完的重试队列
 
+# 时间预算：插件两个入口的外层硬超时是 3600 秒（main.SYNC_HARD_TIMEOUT）。
+# 这里的是「协作截止」——抓取到点就停下、把没抓的留进重试队列，把剩余时间让给
+# 重建词库；外层 3600 秒只是最后兜底（超了直接杀进程树、保留旧库）。
+DEFAULT_BUDGET = 3000.0        # 列表 + 详情的协作预算（秒），可由 --budget 覆盖
+BUDGET_MIN = 60.0
+# 上限由外层硬超时反推：3600 - pack 540 - 收尾 20，再留 40 秒余量。
+BUDGET_MAX = 3000.0
+OUTER_TIMEOUT = 3600.0         # 与 main.SYNC_HARD_TIMEOUT 对齐，仅用于推算预留
+BUILD_FLOOR = 30.0             # 剩余不足 30 秒就不启动 pack，直接保留旧库
+PACK_TIMEOUT_MAX = 540.0       # 单次重建的上限，不随剩余预算反向放大
+REQUEST_TIMEOUT = 20.0         # 单次 socket 操作上限（不是整个请求的总时限）
+REQUEST_TIMEOUT_MIN = 1.0
+MIN_USEFUL = 2.0               # 剩余预算低于此值不再发起新请求/重试
+FINISH_MARGIN = 20.0           # 留给收尾（写索引、汇总日志）的余量
+SUMMARY_MARKER = "SYNC_SUMMARY "   # 给插件面板解析的一行机器可读汇总
+
+
+class Deadline:
+    """单调时钟上的协作截止；remaining() 永不返回负数。
+
+    origin 用来让「外层硬超时」和「内部抓取预算」共享同一个 monotonic 起点，
+    这样 pack 预留（outer.remaining() 减去收尾余量）才是准的。
+    """
+
+    def __init__(self, seconds: float, origin: float | None = None):
+        self.seconds = max(0.0, float(seconds))
+        self.started = time.monotonic() if origin is None else float(origin)
+        self.at = self.started + self.seconds
+
+    def remaining(self) -> float:
+        return max(0.0, self.at - time.monotonic())
+
+    def expired(self) -> bool:
+        return self.remaining() <= MIN_USEFUL
+
+    def extend(self, seconds: float) -> "Deadline":
+        """返回一个「以同一 monotonic 起点、截止后移」的新视图（不改原对象）。"""
+        other = Deadline(0.0)
+        other.started = self.started
+        other.seconds = self.seconds + max(0.0, float(seconds))
+        other.at = other.started + other.seconds
+        return other
+
+
+def _backoff(wait: float, deadline: Deadline | None) -> float:
+    """退避时把睡眠夹进剩余预算；返回 0 表示「预算不够，别等了」。"""
+    if deadline is None:
+        return max(0.0, wait)
+    room = deadline.remaining() - MIN_USEFUL
+    if room <= 0:
+        return 0.0
+    return min(max(0.0, wait), room)
+
+
+def _emit_summary(**fields) -> None:
+    """机器可读的一行汇总，插件按前缀解析成面板上的「本轮增量/尚余详情」。"""
+    payload = {"ok": True}
+    payload.update(fields)
+    print(SUMMARY_MARKER + json.dumps(payload, ensure_ascii=False), flush=True)
+
 
 def _fs_path(path) -> str:
     r"""Windows 长路径加 `\\?\` 前缀；POSIX 原样返回。
@@ -127,24 +187,51 @@ def log(msg: str) -> None:
     print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True)
 
 
-def api_get(url: str, timeout: int = 20) -> dict:
+def _timeout_for(deadline: Deadline | None, base: float = REQUEST_TIMEOUT) -> float:
+    """单次 socket 操作超时：既不超 base，也不超剩余预算。
+
+    注意这**不是**整个请求的总时限——服务端慢速分块时每次 recv 都重新计时，
+    真正的总时限由协作 Deadline + 插件外层硬超时共同保证。
+    """
+    if deadline is None:
+        return max(REQUEST_TIMEOUT_MIN, float(base))
+    room = deadline.remaining()
+    if room <= MIN_USEFUL:
+        return 0.0
+    return max(REQUEST_TIMEOUT_MIN, min(float(base), room))
+
+
+def api_get(url: str, timeout: float = REQUEST_TIMEOUT) -> dict:
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def api_get_retry(url: str, what: str, permit=None) -> dict | None:
+def api_get_retry(url: str, what: str, permit=None, deadline: Deadline | None = None) -> dict | None:
+    """带重试的单次请求。deadline 控制「还剩多少时间可用」：预算不够就不再重试。"""
     for attempt in range(MAX_RETRY):
+        if deadline is not None and deadline.expired():
+            log(f"  时间预算已用完，本次不再请求（{what}）")
+            return None
+        timeout = _timeout_for(deadline)
+        if timeout <= 0:
+            log(f"  时间预算已用完，本次不再请求（{what}）")
+            return None
         try:
             with permit() if permit is not None else contextlib.nullcontext(True) as allowed:
-                return api_get(url) if allowed else None
+                return api_get(url, timeout=timeout) if allowed else None
         except (RecycleBusy, sqlite3.Error) as exc:
             log(f"  回收站守卫未放行，保留旧缓存（{what}）：{exc}")
             return None
         except urllib.error.HTTPError as exc:
             if exc.code == 429:
-                # 服务端可能给 HTTP-date，也可能给一个离谱的大数；都夹到 2 分钟以内。
+                # 服务端可能给 HTTP-date，也可能给一个离谱的大数；都夹到 2 分钟以内，
+                # 再夹进剩余预算——预算不够就放弃，别把时间耗在退避上。
                 wait = min(120.0, _retry_after(exc.headers.get("Retry-After"), 5.0))
+                wait = _backoff(wait, deadline)
+                if wait <= 0:
+                    log(f"  429 限流，但剩余时间不足以退避，本次放弃（{what}）")
+                    return None
                 log(f"  429 限流，等 {wait:.0f}s（{what}）")
                 time.sleep(wait)
                 continue
@@ -152,12 +239,19 @@ def api_get_retry(url: str, what: str, permit=None) -> dict | None:
                 log(f"  HTTP {exc.code}（{what}）")
                 return None
             # 5xx 是服务端临时故障，值得重试；1.7.3 一律当失败直接放弃。
+            wait = _backoff(2 + attempt * 2, deadline)
+            if wait <= 0:
+                log(f"  HTTP {exc.code}，剩余时间不足以退避，本次放弃（{what}）")
+                return None
             log(f"  HTTP {exc.code}，退避后重试（{what}）")
-            time.sleep(2 + attempt * 2)
+            time.sleep(wait)
             continue
         except Exception as exc:  # noqa: BLE001
+            wait = _backoff(1 + attempt, deadline)
             log(f"  请求失败：{type(exc).__name__} {exc}（{what}）")
-            time.sleep(1 + attempt)
+            if wait <= 0:
+                return None
+            time.sleep(wait)
     return None
 
 
@@ -179,10 +273,20 @@ def _updated_at(item: dict) -> str:
     return str(item.get("updated_at") or "")
 
 
-def fetch_list(sleep: float, prev: list[dict], incremental: bool, max_pages: int = 0) -> tuple[list[dict], dict]:
+def fetch_list(
+    sleep: float,
+    prev: list[dict],
+    incremental: bool,
+    max_pages: int = 0,
+    deadline: Deadline | None = None,
+) -> tuple[list[dict], dict]:
     """翻列表页。incremental=True 时遇到「整页都没更新」就提前停。
 
-    返回 (fetched_items, stats)；stats 里 stopped_early 表示是否提前停止。
+    返回 (fetched_items, stats)；stats 里 stopped_early 表示是否提前停止，
+    complete 表示列表是否「翻到底且没有为省时间提前收工」，
+    budget 表示这次是不是被时间预算截断的。时间预算用完时返回已翻到的部分
+    （调用方会 merge_prev 补上没翻到的老词条），但只要一条都没翻到就返回空，
+    让调用方保留旧数据。
     """
     seen = {str(it.get("slug")): _updated_at(it) for it in prev}
     fetched: list[dict] = []
@@ -192,10 +296,21 @@ def fetch_list(sleep: float, prev: list[dict], incremental: bool, max_pages: int
     pages = 0
     clean_pages = 0
     stopped_early = False
+    budget_stopped = False
 
     while True:
-        data = api_get_retry(f"{API_BASE}?limit={PAGE_LIMIT}&offset={offset}", f"list@{offset}")
+        if deadline is not None and deadline.expired():
+            log(f"列表时间预算已用完（已取 {len(fetched)} 条），剩余列表沿用旧缓存")
+            budget_stopped = True
+            break
+        data = api_get_retry(
+            f"{API_BASE}?limit={PAGE_LIMIT}&offset={offset}", f"list@{offset}", deadline=deadline
+        )
         if not data:
+            if deadline is not None and deadline.expired():
+                log(f"列表时间预算已用完（已取 {len(fetched)} 条），剩余列表沿用旧缓存")
+                budget_stopped = True
+                break
             log(f"列表在 offset={offset} 中断，本次结果作废")
             return [], {}
         batch = data.get("items") or []
@@ -240,11 +355,22 @@ def fetch_list(sleep: float, prev: list[dict], incremental: bool, max_pages: int
             break
         if not data.get("has_more"):
             break
-        time.sleep(sleep)
+        wait = _backoff(sleep, deadline)
+        if wait <= 0:
+            log(f"列表时间预算已用完（已取 {len(fetched)} 条），剩余列表沿用旧缓存")
+            budget_stopped = True
+            break
+        time.sleep(wait)
+
+    if budget_stopped and not fetched:
+        log("列表翻页未取到任何词条（时间预算不足），本次结果作废")
+        return [], {}
 
     stats = {
         "pages": pages,
         "stopped_early": stopped_early,
+        "budget": budget_stopped,
+        "complete": not stopped_early and not budget_stopped,
         "new": new_count,
         "changed": changed,
         "unchanged": unchanged,
@@ -252,7 +378,7 @@ def fetch_list(sleep: float, prev: list[dict], incremental: bool, max_pages: int
     }
     log(
         f"列表翻页 {pages} 页：{len(fetched)} 条（新增 {new_count}、变更 {changed}、未变 {unchanged}）"
-        + ("，已提前停止" if stopped_early else "，已翻到底")
+        + ("，已达本次翻页上限" if stopped_early else ("，已按时间预算停止" if budget_stopped else "，已翻到底"))
     )
     return fetched, stats
 
@@ -336,11 +462,15 @@ def _detail_name(slug: str) -> str | None:
 
 
 def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: int = 0,
-                  refresh: set[str] | None = None) -> tuple[int, set[str]]:
+                  refresh: set[str] | None = None, deadline: Deadline | None = None,
+                  stop_at: Deadline | None = None) -> tuple[int, set[str]]:
     """抓详情。只抓「缺缓存」和「updated_at 变更 / 上次没抓成」的词条；成功后原子覆盖。
 
-    返回 (待抓总数（含本次因 limit 没抓的）, 本次已了结、不用再重试的 slug 集合)。
+    返回 (待抓总数（含本次因 limit / 时间预算没抓的）, 本次已了结、不用再重试的 slug 集合)。
     文件名超限的词条永远抓不了，也算「已了结」，免得重试队列里越积越多。
+
+    deadline/stop_at 是协作截止：到点就停止抓取、未抓的留在重试队列里，
+    把剩余时间让给重建词库。停下来的词条**不算已了结**，下一轮自动续抓。
     """
     archive_path = data_dir / "search_archive.db"
     detail_dir = data_dir / "details"
@@ -376,10 +506,15 @@ def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: i
     log(f"待抓详情 {total} 条" + (f"，本次抓 {len(todo)} 条（上限 {limit}）" if limit and len(todo) < total else ""))
 
     ok = fail = 0
+    stopped_early = 0
     for idx, (title, slug) in enumerate(todo, 1):
+        if deadline is not None and deadline.expired():
+            stopped_early = len(todo) - idx + 1
+            log(f"详情时间预算已用完，本次剩余 {stopped_early} 条留到下次（增量队列）")
+            break
         url = API_BASE + "/" + urllib.parse.quote(slug, safe="")
         permit = lambda: detail_permit(archive_path, title, slug)
-        data = api_get_retry(url, slug[:40], permit=permit)
+        data = api_get_retry(url, slug[:40], permit=permit, deadline=stop_at or deadline)
         if not data or not data.get("item"):
             fail += 1
         else:
@@ -402,7 +537,10 @@ def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: i
                 log(f"  写盘失败（{type(exc).__name__}）：{slug[:30]}")
         if idx % 100 == 0 or idx == len(todo):
             log(f"详情进度 {idx}/{len(todo)}  成功 {ok} 失败 {fail}")
-        time.sleep(sleep)
+        wait = _backoff(sleep, deadline)
+        if wait <= 0:
+            continue
+        time.sleep(wait)
     return total, resolved
 
 
@@ -415,7 +553,24 @@ def main() -> int:
     parser.add_argument("--reuse-items", action="store_true", help="复用 data-dir 里已有的 items.json，不重新拉列表")
     parser.add_argument("--full", action="store_true", help="全量：完整翻列表、清理已下架词条、不限详情条数")
     parser.add_argument("--max-pages", type=int, default=0, help="增量模式下最多翻多少页（0 = 不限制）")
+    parser.add_argument(
+        "--budget",
+        type=float,
+        default=DEFAULT_BUDGET,
+        help=(
+            f"列表+详情的协作时间预算（秒），夹在 {BUDGET_MIN:.0f}–{BUDGET_MAX:.0f} 之间。"
+            "到点就停止抓取、把没抓的留进重试队列，剩余时间用来重建词库"
+        ),
+    )
     args = parser.parse_args()
+
+    budget = min(BUDGET_MAX, max(BUDGET_MIN, float(args.budget)))
+    if abs(budget - float(args.budget)) > 0.5:
+        log(f"时间预算 {args.budget:.0f}s 超出允许范围，按 {budget:.0f}s 执行")
+    # 外层硬超时与内部抓取预算共享同一 monotonic 起点，pack 预留才是准的。
+    outer = Deadline(OUTER_TIMEOUT)
+    crawl = Deadline(budget, origin=outer.started)
+    log(f"本次时间预算：抓取 {budget:.0f}s，其余留给重建词库与收尾（外层上限 {OUTER_TIMEOUT:.0f}s）")
 
     data_dir = Path(args.data_dir).expanduser()
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -442,7 +597,7 @@ def main() -> int:
         log(f"复用已有列表：{len(items)} 条")
         stats: dict = {}
     else:
-        items, stats = fetch_list(args.sleep, prev, incremental, args.max_pages)
+        items, stats = fetch_list(args.sleep, prev, incremental, args.max_pages, crawl)
         if not items:
             log("没取到完整列表，保留现有数据并退出")
             return 1
@@ -455,6 +610,18 @@ def main() -> int:
 
     titles = write_index(data_dir, items)
     if args.list_only:
+        _emit_summary(
+            list_pages=int(stats.get("pages") or 0),
+            list_fetched=int(stats.get("fetched") or 0),
+            new=int(stats.get("new") or 0),
+            changed=int(stats.get("changed") or 0),
+            list_complete=bool(stats.get("complete", False)),
+            budget=int(round(budget)),
+            detail_pending=0,
+            detail_total=0,
+            pack="list-only",
+            complete=bool(stats.get("complete", False)),
+        )
         return 0
 
     # updated_at 变过的词条要重新抓详情；上次抓失败/没抓完的也并进重试队列，
@@ -470,46 +637,91 @@ def main() -> int:
     if refresh:
         log(f"需刷新详情 {len(refresh)} 条（updated_at 已变更 {len(changed)} 条，上次待重试 {len(pending)} 条）")
         _save_pending(data_dir, refresh)
-    remaining, resolved = fetch_details(data_dir, titles, args.sleep, args.limit, refresh)
+    remaining, resolved = fetch_details(
+        data_dir, titles, args.sleep, args.limit, refresh, crawl, crawl
+    )
     _save_pending(data_dir, refresh - resolved)
-    if remaining and args.limit and remaining > args.limit:
-        log(f"还剩 {remaining - args.limit} 条详情未抓，下次继续（增量队列）")
+    left = len(refresh - resolved)
+    if left:
+        log(f"还剩 {left} 条详情未抓，下次继续（增量队列）")
     write_index(data_dir, items)
 
-    # 重建 SQLite（插件优先读它）
+    # 重建 SQLite（插件优先读它）。这里的时间来自「外层硬超时剩余 - 收尾余量」，
+    # 和抓取预算共享同一个 monotonic 起点，不会因为两次独立计时而超支。
+    packs = {
+        "list_pages": int(stats.get("pages") or 0),
+        "list_fetched": int(stats.get("fetched") or 0),
+        "new": int(stats.get("new") or 0),
+        "changed": int(stats.get("changed") or 0),
+        "list_complete": bool(stats.get("complete", False)),
+        "budget": int(round(budget)),
+        "crawl_left": int(crawl.remaining()),
+        "detail_pending": left,
+        "detail_total": len(refresh),
+    }
     pack = Path(__file__).with_name("pack_data.py")
-    if pack.exists():
-        log("重建 SQLite 词库…")
-        try:
-            # 6000+ 条全量重建在慢盘上要几分钟，1.7.3 没有超时，卡死就永远挂着。
-            proc = subprocess.run(
-                [sys.executable, str(pack), "--source", str(data_dir), "--out", str(data_dir / "memes.db")],
-                timeout=540,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                # 子进程默认按控制台代码页输出（Windows 是 cp936），父进程按 utf-8 解码
-                # 会变成乱码；这里把两边都钉死成 utf-8。
-                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
-            )
-            rc = proc.returncode
-            for line in (proc.stdout or "").splitlines():
-                log(f"  pack| {line}")
-            for line in (proc.stderr or "").splitlines():
-                log(f"  pack! {line}")
-        except subprocess.TimeoutExpired:
-            log("错误：pack_data 超过 540 秒未完成，旧 memes.db 已保留")
-            return 3
-        if rc != 0:
-            log(f"错误：pack_data 退出码 {rc}，旧 memes.db 已保留")
-            return rc
-    else:
+    if not pack.exists():
         # 1.7.3 是静默跳过：同步「成功」了，但插件读的库根本没更新。
         log(f"错误：找不到 {pack}，无法重建 memes.db")
+        _emit_summary(**packs, ok=False, pack="missing", complete=False, reason="找不到 pack_data.py")
         return 4
 
-    log("同步完成")
+    room = outer.remaining() - FINISH_MARGIN
+    if room <= BUILD_FLOOR:
+        # 时间不够重建：保留旧库（旧库仍然是可用的），把本轮算作部分完成。
+        log(
+            f"剩余时间不足（{max(0.0, room):.0f}s < {BUILD_FLOOR:.0f}s），跳过重建，旧 memes.db 已保留"
+        )
+        _emit_summary(
+            **packs,
+            ok=False,
+            pack="skipped",
+            complete=False,
+            reason=f"剩余时间不足 {BUILD_FLOOR:.0f} 秒，本次未重建词库，旧库继续可用",
+        )
+        return 5
+
+    # pack 自己的上限恒为 PACK_TIMEOUT_MAX，只会因剩余时间更少而缩短，不会被放大。
+    pack_timeout = min(PACK_TIMEOUT_MAX, room)
+    log(f"重建 SQLite 词库…（上限 {pack_timeout:.0f}s）")
+    try:
+        # 6000+ 条全量重建在慢盘上要几分钟，1.7.3 没有超时，卡死就永远挂着。
+        proc = subprocess.run(
+            [sys.executable, str(pack), "--source", str(data_dir), "--out", str(data_dir / "memes.db")],
+            timeout=pack_timeout,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            # 子进程默认按控制台代码页输出（Windows 是 cp936），父进程按 utf-8 解码
+            # 会变成乱码；这里把两边都钉死成 utf-8。
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        )
+        rc = proc.returncode
+        for line in (proc.stdout or "").splitlines():
+            log(f"  pack| {line}")
+        for line in (proc.stderr or "").splitlines():
+            log(f"  pack! {line}")
+    except subprocess.TimeoutExpired:
+        log(f"错误：pack_data 超过 {pack_timeout:.0f} 秒未完成，旧 memes.db 已保留")
+        _emit_summary(**packs, ok=False, pack="timeout", complete=False, reason="重建词库超时，旧库继续可用")
+        return 3
+    if rc != 0:
+        log(f"错误：pack_data 退出码 {rc}，旧 memes.db 已保留")
+        _emit_summary(
+            **packs, ok=False, pack="failed", complete=False, reason=f"重建词库失败（rc={rc}），旧库继续可用"
+        )
+        return rc
+
+    complete = bool(packs["list_complete"]) and not left
+    _emit_summary(**packs, pack="ok", complete=complete)
+    if complete:
+        log("同步完成")
+    else:
+        log(
+            f"本轮同步完成（列表 {'已翻到底' if packs['list_complete'] else '未翻到底'}，"
+            f"详情尚余 {left} 条待下轮续抓）"
+        )
     return 0
 
 

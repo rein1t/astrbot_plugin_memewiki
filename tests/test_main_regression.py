@@ -61,11 +61,14 @@ def _load_main_probes():
         "_scope_label", "_annual_data", "_annual_summary", "_archive_conn",
         "_spec_to_text", "_render_doc", "_render_doc_columns", "_help_spec", "_rich", "_want_image",
         "_archive_page", "_archive_search_summary", "_summarize_search", "_summary_prompt",
+        "_tag_catalog", "_tag_catalog_path", "_archive_hint_usable",
         "_summary_format_rules", "_submit_video", "_api_contrib_video", "_video_status_note", "contribute_video_cmd", "contribute_status_cmd",
         "_schedule_search_summary", "_find", "_local_lookup", "_search_online",
         "_pick_gate_provider", "_group_label", "_set_group_label", "_scope_overview",
         "_worth_search", "_archive_resolve", "_archive_commit", "_archive_preview", "_archive_correction_prompt",
-        "_api_archive_summarize", "_api_archive_detail", "_api_contrib_create", "_api_contrib_request", "_summary_hint_usable",
+        "_api_archive_summarize", "_api_archive_summarize_batch", "_archive_batch_run",
+        "_archive_pending_count", "_archive_pending_terms", "_archive_batch_targets",
+        "_api_archive_detail", "_api_contrib_create", "_api_contrib_request", "_summary_hint_usable",
         "_sync_today_count",
         "_sync_ts",
         "_extras_enabled", "_source_of", "_hit_exact",
@@ -105,6 +108,9 @@ def _load_main_probes():
         "_archive_ttl", "_archive_miss_ttl", "_archive_days", "_split_sections",
         "_detail_file", "_write_detail_cache", "_term_permit", "_detail_cached", "_cand_online_fill", "_astrbot_search", "_gate_llm", "_network_stage",
         "lookup", "_local_detail", "_humanize_search", "_json_pairs", "_one_line", "_search_hint",
+        "_pick_readable_db_path", "_db_count", "_db_body_rows", "_db_signature",
+        "_readable_db_path", "_db_warn_once",
+        "_sync_budget", "_sync_cmd", "_sync_summary_from", "_sync_progress_text",
     }
     wanted_constants = {
         "_EDGE_CHARS", "_AT_MENTION", "_WAKE_WORDS", "_ASK_PATTERN",
@@ -122,6 +128,9 @@ def _load_main_probes():
         "_SOCIAL_PHRASES", "_ARCHIVE_JUNK", "_SUBMIT_LABELS", "SEARCH_CLIP",
         "WIKI_ORIGIN", "INTEGRATION_ENTRY_PATH", "INTEGRATION_REQUEST_PATH", "INTEGRATION_VIDEO_PATH",
         "PUBLIC_MEMES_PATH", "_QUIZ_PROMPT",
+        "ARCHIVE_REFRESH_DIRECTION", "ARCHIVE_BATCH_MAX", "ARCHIVE_BATCH_BUDGET", "ARCHIVE_BATCH_MIN_ROOM",
+        "PLUGIN_DIR", "SYNC_SCRIPT", "SYNC_HARD_TIMEOUT", "SYNC_TIMEOUT_MSG",
+        "SYNC_BUDGET_DEFAULT", "SYNC_BUDGET_MIN", "SYNC_BUDGET_MAX", "SYNC_SUMMARY_PREFIX",
     }
     helpers = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted_methods]
     module_classes = [
@@ -168,7 +177,8 @@ def _load_main_probes():
     package.__path__ = [str(ROOT)]
     sys.modules[package.__name__] = package
     draft = importlib.import_module(package.__name__ + ".archive_draft")
-    ns = {"parse_summary":draft.parse_summary, "metadata_values":draft.metadata_values, "SourceReadError":source.SourceReadError, "correction_urls":source.correction_urls, "fetch_correction_sources":source.fetch_correction_sources,"recycle_key": guard.recycle_key, "recycle_lock": guard.recycle_lock, "os": os, "Path": Path, "contextlib": contextlib, "time": time,
+    catalog = importlib.import_module(package.__name__ + ".tag_catalog")
+    ns = {"__file__": str(MAIN_PATH), "sys": sys, "parse_summary":draft.parse_summary, "tag_catalog": catalog, "metadata_values":draft.metadata_values, "SourceReadError":source.SourceReadError, "correction_urls":source.correction_urls, "fetch_correction_sources":source.fetch_correction_sources,"recycle_key": guard.recycle_key, "recycle_lock": guard.recycle_lock, "os": os, "Path": Path, "contextlib": contextlib, "time": time,
           "re": re, "urllib": urllib, "threading": threading, "unicodedata": unicodedata, "sqlite3": sqlite3, "asyncio": asyncio, "json": json,
           "hashlib": hashlib, "datetime": datetime, "deque": deque, "logger": mock.Mock(),
           "htmllib": htmllib,

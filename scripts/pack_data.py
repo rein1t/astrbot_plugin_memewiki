@@ -31,6 +31,22 @@ from pathlib import Path
 # 同步时就被有意跳过（不缓存），打包时应视为「没有详情」而不是损坏。
 MAX_NAME_BYTES = 240
 
+# 详情缺失时的正文保护：从「可信基线」补已知正文，而不是把已有词条退化成
+# 只有列表摘要。基线优先级：本次要覆盖的旧运行库 > 随包兜底库。
+# 注意只在「详情确实没有」时补；详情存在（哪怕内容被上游真实清空）一律用新值。
+_BODY_COLUMNS = ("slug", "tags", "usage", "origin", "other", "summary")
+_EXTRAS_COLUMNS = ("bvid", "video_title", "creator", "published", "updated_at", "aliases", "keywords")
+
+# 回收站墓碑与同步脚本共用同一份键规则；单独跑 pack 时导入失败就退化成
+# 「不判回收」（基线只补当前列表内的词条，不会凭空增条）。
+try:  # noqa: SIM105
+    if str(Path(__file__).resolve().parent.parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from recycle_guard import recycle_key  # type: ignore
+except Exception:  # noqa: BLE001
+    def recycle_key(value):  # type: ignore[misc]
+        return str(value or "").strip().casefold()
+
 
 def _fs_path(path) -> str:
     r"""Windows 长路径加 `\\?\` 前缀；POSIX 原样返回。
@@ -185,10 +201,183 @@ def split_sections(text: str) -> dict[str, str]:
     }
 
 
+def _baseline_row(title: str, slug: str, bodies: dict[str, dict], tombstones: set[str]) -> dict:
+    """取某个词条可用于补正文的基线行；拿不到就返回空字典。
+
+    三道门缺一不可：①当前列表里还有这个词条（调用方已按 titles 过滤）；
+    ②基线行的 slug 与当前 slug 完全一致——站方改过 slug 就是换了一条内容，
+    不能把旧正文搬过去；③该词条没有被管理员回收——列表可能还没跟上删除。
+    """
+    row = bodies.get(title)
+    if not row:
+        return {}
+    base_slug = str(row.get("slug") or "").strip()
+    if base_slug and base_slug != slug:
+        return {}
+    if tombstones and (recycle_key(title) in tombstones or recycle_key(slug) in tombstones):
+        return {}
+    return row
+
+
+def _entry_unedited(it: dict, base_extras: dict) -> bool:
+    """站方这条词条本身有没有被改过（updated_at 是否仍与基线一致）。
+
+    用来决定「本轮没拿到的标签/摘要/出处字段」能不能沿用基线：
+    - 两次 updated_at 一致 → 内容没变，基线里的值仍然有效，补上就是保住信息；
+    - 明显变过 → 上游可能真的清空了，只信本轮数据，不拿旧值硬塞回去；
+    - 任一侧没有 updated_at（老库/老缓存）→ 无法证明变过，按未变处理，
+      否则最早的随包库永远保护不了。
+    """
+    current = str(it.get("updated_at") or "").strip()
+    previous = str(base_extras.get("updated_at") or "").strip()
+    if not current or not previous:
+        return True
+    return current == previous
+
+
+def baseline_sections(row: dict) -> dict[str, str]:
+    """基线行里已经拆好的三段正文；整条都空就返回空字典（让列表摘要兜底）。"""
+    if not row:
+        return {}
+    sec = {
+        "usage": str(row.get("usage") or "").strip(),
+        "origin": str(row.get("origin") or "").strip(),
+        "other": str(row.get("other") or "").strip(),
+    }
+    return sec if any(sec.values()) else {}
+
+
+def _merge_extras(fresh: tuple, base: dict) -> tuple:
+    """extras 逐字段合并：本轮详情/列表有值就优先，空字段才用基线补。
+
+    这样「详情缺失但出处/别名/关键词已知」不会丢；上游真实清空的字段
+    如果本轮确实拿到了新值（哪怕新值也是空）不会被旧值硬塞回来。
+    """
+    if not base:
+        return fresh
+    out = []
+    for name, value in zip(_EXTRAS_COLUMNS, fresh):
+        text = str(value or "")
+        # aliases/keywords 空值在库里就是 `[]`（见 _json_list），不能当成「本轮有值」，
+        # 否则冷缓存下别名和关键词会被这个空数组顶掉。
+        if text.strip() and text.strip() != "[]":
+            out.append(text)
+            continue
+        fallback = str(base.get(name) or "")
+        out.append(fallback if fallback.strip() and fallback.strip() != "[]" else text)
+    return tuple(out)
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    try:
+        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    except sqlite3.Error:
+        return set()
+    return {str(row[1]) for row in rows}
+
+
+def _read_baseline(path, titles: set[str]) -> dict:
+    """只读、健康校验后读出某个基线库里这些标题的正文与 extras。
+
+    返回 {"bodies": {title: {...}}, "extras": {title: {...}}}。
+    读不出来就抛异常，由调用方决定是拒绝替换还是跳过这个候选——
+    绝不能把「读失败」当成「基线里没有正文」，那正是静默降级的老毛病。
+    """
+    conn = sqlite3.connect(_ro_uri(path), uri=True)
+    try:
+        # 只读健康校验：坏库（截断/非 SQLite/页损坏）在这里就暴露，而不是读出空字典。
+        check = conn.execute("PRAGMA quick_check").fetchone()
+        if not check or check[0] != "ok":
+            raise sqlite3.DatabaseError(f"quick_check={check!r}")
+        memes_cols = _table_columns(conn, "memes")
+        if "title" not in memes_cols:
+            raise sqlite3.DatabaseError("基线库没有 memes 表")
+        # 老库可能只有 title 一列：能读多少读多少，缺的列当空。
+        body_cols = [c for c in _BODY_COLUMNS if c in memes_cols]
+        bodies: dict[str, dict] = {}
+        sql = "SELECT title" + "".join(", " + c for c in body_cols) + " FROM memes"
+        for row in conn.execute(sql):
+            title = str(row[0] or "").strip()
+            if not title or title not in titles or title in bodies:
+                continue
+            bodies[title] = {c: (row[i + 1] if row[i + 1] is not None else "") for i, c in enumerate(body_cols)}
+
+        extras: dict[str, dict] = {}
+        extra_cols = [c for c in _EXTRAS_COLUMNS if c in _table_columns(conn, "extras")]
+        if extra_cols:
+            sql = "SELECT title" + "".join(", " + c for c in extra_cols) + " FROM extras"
+            try:
+                rows = conn.execute(sql).fetchall()
+            except sqlite3.Error:
+                rows = []
+            for row in rows:
+                title = str(row[0] or "").strip()
+                if not title or title not in titles or title in extras:
+                    continue
+                extras[title] = {c: (row[i + 1] if row[i + 1] is not None else "") for i, c in enumerate(extra_cols)}
+        return {"bodies": bodies, "extras": extras}
+    finally:
+        conn.close()
+
+
+def _read_tombstones(archive_path: Path) -> set[str]:
+    """读出本地档案库里的回收集合（只读）；没有表/没有库都当作「没有墓碑」。
+
+    基线补正文时必须先过这一关：站方列表可能还留着刚被管理员删掉的词条，
+    不能让重建过程把它们连正文一起复活。
+    """
+    path = Path(archive_path)
+    try:
+        if not path.exists():
+            return set()
+    except OSError:
+        return set()
+    keys: set[str] = set()
+    try:
+        conn = sqlite3.connect(_ro_uri(path), uri=True)
+    except sqlite3.Error:
+        return set()
+    try:
+        if not _table_columns(conn, "archive_recycle_keys"):
+            return set()
+        for row in conn.execute("SELECT key, term FROM archive_recycle_keys"):
+            for value in row:
+                text = str(value or "").strip()
+                if text:
+                    keys.add(recycle_key(text))
+    except sqlite3.Error:
+        return set()
+    finally:
+        conn.close()
+    return keys
+
+
+def _baseline_candidates(src: Path, out: Path, extra: list[str]) -> list[Path]:
+    """基线候选，按可信度排序：显式给定的 > 本次要覆盖的旧运行库 > 随包兜底库。"""
+    seen: set[str] = set()
+    paths: list[Path] = []
+    for raw in list(extra) + [str(out), str(Path(__file__).resolve().parent.parent / "data" / "memes.db")]:
+        if not raw:
+            continue
+        path = Path(raw).expanduser()
+        key = str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        paths.append(path)
+    return paths
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--source", required=True, help="抓取数据目录（含 items.json 与 details/）")
     ap.add_argument("--out", required=True, help="输出 db 路径")
+    ap.add_argument(
+        "--baseline",
+        action="append",
+        default=[],
+        help="额外可信基线库（可重复）。详情缺失时从这里补已知正文；缺省的旧运行库与随包库始终参与",
+    )
     args = ap.parse_args()
 
     src = Path(args.source).expanduser()
@@ -217,6 +406,47 @@ def main() -> int:
         return 1
     print(f"列表 {len(items)} 条，详情目录 {detail_dir}")
 
+    # 详情缺失时的正文基线：只补「当前列表里仍有效、title 与 slug 都对得上」的词条，
+    # 且只在详情确实没抓到/没有时补，不会覆盖上游真实的清空。
+    titles = {(it.get("title") or "").strip() for it in items if isinstance(it, dict)}
+    titles.discard("")
+    archive_path = src / "search_archive.db"
+    baseline_bodies: dict[str, dict] = {}
+    baseline_extras: dict[str, dict] = {}
+    baseline_names: list[str] = []
+    primary_broken = False
+    for cand in _baseline_candidates(src, out, args.baseline):
+        try:
+            exists = cand.exists()
+        except OSError:
+            exists = False
+        if not exists:
+            continue
+        try:
+            loaded = _read_baseline(cand, titles)
+        except Exception as exc:  # noqa: BLE001
+            # 基线读不出来 ≠ 基线里没有正文。正在被替换的旧库读不了时，最后一道
+            # COUNT 护栏同样会失败并保留旧库；其余候选只记一笔、不当作保护来源。
+            print(f"基线不可用 {cand}：{type(exc).__name__} {exc}")
+            if cand == out:
+                primary_broken = True
+            continue
+        baseline_names.append(f"{cand}（正文 {len(loaded['bodies'])} 条）")
+        for title, row in loaded["bodies"].items():
+            baseline_bodies.setdefault(title, row)
+        for title, row in loaded["extras"].items():
+            baseline_extras.setdefault(title, row)
+    if baseline_names:
+        print("正文基线：" + "；".join(baseline_names))
+    if primary_broken:
+        # 旧库读不出来就没法判断新库是否缩水/退化；此时宁可什么都不换。
+        tmp_out.unlink(missing_ok=True)
+        print("旧 memes.db 读不出来，无法确认基线健康；本次拒绝覆盖旧库（请先排查/恢复）")
+        return 2
+    tombstones = _read_tombstones(archive_path)
+    if tombstones:
+        print(f"回收站墓碑 {len(tombstones)} 条：这些词条不会从基线补正文")
+
     conn = sqlite3.connect(tmp_out)
     conn.execute(
         "CREATE TABLE memes ("
@@ -235,7 +465,7 @@ def main() -> int:
     conn.execute("CREATE INDEX idx_extras_creator ON extras(creator) WHERE creator != ''")
     conn.execute("CREATE INDEX idx_extras_pub ON extras(published)")
 
-    written = missing = corrupt = 0
+    written = missing = corrupt = baseline_filled = 0
     for idx, it in enumerate(items, 1):
         title = (it.get("title") or "").strip()
         slug = (it.get("slug") or "").strip()
@@ -264,18 +494,32 @@ def main() -> int:
                 if corrupt <= 5:
                     print(f"  详情读取失败 {slug[:40]}：{type(exc).__name__} {exc}")
                 item = {}
+        base = _baseline_row(title, slug, baseline_bodies, tombstones)
         if item:
+            # 详情在：一律用新值。上游真实清空（正文空了）也要照写，不能被旧正文顶回去。
             body = html_to_text(item.get("content_html") or "") or (item.get("summary") or "")
             sec = split_sections(body)
             tags = item.get("tags") or it.get("tags") or []
             summary = item.get("summary") or it.get("summary") or ""
+            # 详情取到了就完全按新值落库，包括站方真实清空（正文变空）——
+            # 这里绝不能拿旧正文顶回去，否则管理员改不动内容。
         else:
-            # 详情还没抓到/坏了：先用列表里的标题/标签/摘要兜底，
-            # 保证增量同步不必等详情全部抓完也能重建出完整词库。
+            # 详情还没抓到/坏了：有可信基线就沿用它已知的正文，
+            # 没有才退回列表摘要——这样冷缓存/部分批次不会把正文整片抹掉。
             missing += 1
-            sec = {"usage": "", "origin": "", "other": ""}
-            tags = it.get("tags") or []
-            summary = it.get("summary") or ""
+            sec = baseline_sections(base)
+            if sec:
+                baseline_filled += 1
+            else:
+                sec = {"usage": "", "origin": "", "other": ""}
+            keep_known = bool(base) and _entry_unedited(it, baseline_extras.get(title) or {})
+            if keep_known:
+                # 站方这条没动过：基线里的标签/摘要仍然是最完整的已知值。
+                tags = base.get("tags") or it.get("tags") or []
+                summary = base.get("summary") or it.get("summary") or ""
+            else:
+                tags = it.get("tags") or []
+                summary = it.get("summary") or ""
         conn.execute(
             "INSERT OR REPLACE INTO memes VALUES (?,?,?,?,?,?,?)",
             (
@@ -289,9 +533,20 @@ def main() -> int:
             ),
         )
         # 没有详情的词条也要写一行空 extras：行数与 memes 对齐，覆盖率才算得准。
+        # 只有在「本轮根本没拿到详情」时才用基线补空字段；拿到详情就以新值为准，
+        # 站方真实清空某个出处字段时不会被旧值顶回来。
         conn.execute(
             "INSERT OR REPLACE INTO extras VALUES (?,?,?,?,?,?,?,?)",
-            (title, *_extras_row(item, it)),
+            (
+                title,
+                *_merge_extras(
+                    _extras_row(item, it),
+                    # 基线 extras 必须和正文同源：只有过完「slug 一致 + 不在回收站」
+                    # 两道门的 base 才能拿来补空字段。以前这里只按 title 取基线，
+                    # 改过 slug 或已被回收的词条会把旧出处/别名搬过来，等于窜标题。
+                    (baseline_extras.get(title) or {}) if (not item and base) else {},
+                ),
+            ),
         )
         written += 1
         if idx % 1000 == 0:
@@ -350,8 +605,8 @@ def main() -> int:
     _replace_with_retry(tmp_out, out)
     size_mb = out.stat().st_size / 1048576
     print(
-        f"写入 {new_count} 条（其中 {missing} 条无详情，已用列表摘要兜底；"
-        f"详情损坏 {corrupt} 条），db {size_mb:.1f} MB → {out}"
+        f"写入 {new_count} 条（其中 {missing} 条无详情，{baseline_filled} 条用可信基线保住已知正文，"
+        f"其余用列表摘要兜底；详情损坏 {corrupt} 条），db {size_mb:.1f} MB → {out}"
     )
     return 0
 
