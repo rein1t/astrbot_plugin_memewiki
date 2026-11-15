@@ -155,7 +155,10 @@ def _load_main_probes():
     probe = ast.ClassDef(name="Probe", bases=[], keywords=[], body=body, decorator_list=[])
     ast.fix_missing_locations(probe)
     from PIL import Image, ImageDraw, ImageFont
-    ns = {"os": os, "Path": Path, "contextlib": contextlib, "time": time,
+    guard_spec = importlib.util.spec_from_file_location("mw_recycle_guard_test", ROOT / "recycle_guard.py")
+    guard = importlib.util.module_from_spec(guard_spec)
+    guard_spec.loader.exec_module(guard)
+    ns = {"recycle_key": guard.recycle_key, "recycle_lock": guard.recycle_lock, "os": os, "Path": Path, "contextlib": contextlib, "time": time,
           "re": re, "threading": threading, "unicodedata": unicodedata, "sqlite3": sqlite3, "asyncio": asyncio, "json": json,
           "hashlib": hashlib, "datetime": datetime, "deque": deque, "logger": mock.Mock(),
           "htmllib": htmllib,
@@ -311,7 +314,7 @@ class SyncRefreshRegressionTests(unittest.TestCase):
             detail_path.write_text(json.dumps({"item": {"title": "梗", "summary": "stale"}}), encoding="utf-8")
             changed = {"slug": slug, "title": "梗", "updated_at": "new", "summary": "new"}
             attempts = []
-            def failed_get(url, what):
+            def failed_get(url, what, **kw):
                 attempts.append((url, what))
                 return None
             argv = ["sync_memes.py", "--data-dir", str(data), "--sleep", "0"]

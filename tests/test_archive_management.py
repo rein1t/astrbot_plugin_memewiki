@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
-from test_main_regression import Probe
+from test_main_regression import Probe, load_sync_module
 from test_ranking import _new_probe
 
 SUMMARY = "## 来源\n来自讨论区的谐音玩笑，后来在群聊和视频评论中扩散。\n## 用法\n遇到离谱操作时用来调侃，适合熟人之间接梗，不应将无关资讯当成梗义。"
@@ -178,6 +178,69 @@ class ArchiveManagementTests(unittest.IsolatedAsyncioTestCase):
         result = await self.command("/梗档案 重整 测试词 | 排除无关资讯")
         self.assertIn("已按提示词",result[0][1])
         self.assertIn("排除无关资讯",calls[0]["prompt"])
+    async def test_sync_legacy_db_and_normal_term_refresh_compatibility(self):
+        sync = load_sync_module()
+        data = Path(self.tmp.name)
+        with sqlite3.connect(data/"search_archive.db") as conn:
+            conn.execute("CREATE TABLE archive(term TEXT PRIMARY KEY,hint TEXT)")
+        with mock.patch.object(sync,"api_get",return_value={"item":{"title":"普通词","usage":"新正文"}}) as get:
+            sync.fetch_details(data,{"普通词":"normal"},0,refresh={"normal"})
+        self.assertEqual(get.call_count,1)
+        self.assertTrue((data/"details/normal.json").exists())
+    async def test_sync_recycled_term_skips_force_refresh_and_keeps_local_cache(self):
+        sync = load_sync_module(); data = Path(self.tmp.name)
+        self.p._archive_path = data/"search_archive.db"
+        self.put("测试词"); self.p._archive_delete(["测试词"],by_name=True)
+        (data/"details").mkdir()
+        old=data/"details/old.json"; old.write_text("旧词库正文",encoding="utf-8")
+        with mock.patch.object(sync,"api_get",side_effect=AssertionError("must not request")):
+            _,resolved=sync.fetch_details(data,{"测试词":"old"},0,refresh={"old"})
+        self.assertIn("old",resolved)
+        self.assertEqual(old.read_text(encoding="utf-8"),"旧词库正文")
+    async def test_sync_lock_busy_delete_is_fast_and_does_not_hold_sqlite(self):
+        sync = load_sync_module(); data=Path(self.tmp.name)
+        self.p._archive_path=data/"search_archive.db"; self.put("测试词")
+        def response(url):
+            started=time.monotonic()
+            with self.assertRaisesRegex(ValueError,"本次未删除"):
+                self.p._archive_delete(["测试词"],by_name=True)
+            self.assertLess(time.monotonic()-started,0.5)
+            self.assertTrue(self.p._archive_put("其它词",SUMMARY,"search"))
+            return {"item":{"title":"测试词","usage":"详情"}}
+        with mock.patch.object(sync,"api_get",side_effect=response):
+            sync.fetch_details(data,{"测试词":"test"},0,refresh={"test"})
+        self.assertIsNotNone(self.p._archive_material("测试词"))
+        self.p._archive_delete(["测试词"],by_name=True)
+        self.assertTrue(self.p._recycled("测试词"))
+    async def test_sync_delete_between_response_and_write_discards_result(self):
+        sync=load_sync_module(); data=Path(self.tmp.name)
+        self.p._archive_path=data/"search_archive.db"; self.put("测试词")
+        original=sync.api_get_retry
+        def response_then_delete(*args,**kwargs):
+            result=original(*args,**kwargs)
+            self.p._archive_delete(["测试词"],by_name=True)
+            return result
+        with mock.patch.object(sync,"api_get",return_value={"item":{"title":"测试词"}}), mock.patch.object(sync,"api_get_retry",side_effect=response_then_delete):
+            sync.fetch_details(data,{"测试词":"test"},0,refresh={"test"})
+        self.assertFalse((data/"details/test.json").exists())
+    async def test_sync_retry_rechecks_after_deletion_during_backoff(self):
+        sync=load_sync_module(); data=Path(self.tmp.name)
+        self.p._archive_path=data/"search_archive.db"; self.put("测试词")
+        error=sync.urllib.error.HTTPError("https://source.invalid",429,"rate",{},None)
+        with mock.patch.object(sync,"api_get",side_effect=error) as get, mock.patch.object(sync.time,"sleep",side_effect=lambda _:self.p._archive_delete(["测试词"],by_name=True)):
+            sync.fetch_details(data,{"测试词":"test"},0,refresh={"test"})
+        self.assertEqual(get.call_count,1)
+    async def test_sync_permit_is_exclusive_across_real_processes(self):
+        import subprocess
+        guard_path=Path(__file__).resolve().parents[1]
+        code="import sys; sys.path.insert(0,sys.argv[1]); from recycle_guard import recycle_lock,RecycleBusy; from pathlib import Path\ntry:\n with recycle_lock(Path(sys.argv[2])): pass\nexcept RecycleBusy: sys.exit(7)"
+        sync=load_sync_module()
+        with sync.detail_permit(self.p._archive_path,"测试词","test") as allowed:
+            self.assertTrue(allowed)
+            result=subprocess.run([sys.executable,"-B","-c",code,str(guard_path),str(self.p._archive_path)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=5)
+            self.assertEqual(result.returncode,7)
+        result=subprocess.run([sys.executable,"-B","-c",code,str(guard_path),str(self.p._archive_path)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=5)
+        self.assertEqual(result.returncode,0)
     async def test_empty_prompt_timeout_invalid_response_preserve_old(self):
         self.put("测试词","旧档案内容不可覆盖")
         calls = []

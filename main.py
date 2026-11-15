@@ -33,6 +33,8 @@ import aiohttp
 from PIL import Image, ImageDraw, ImageFont
 from quart import jsonify, request
 
+from .recycle_guard import recycle_key, recycle_lock
+
 from astrbot.api import llm_tool, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, register
@@ -7838,12 +7840,7 @@ class MemeWiki(Star):
 
     @staticmethod
     def _recycle_key(value: str) -> str:
-        text = unicodedata.normalize("NFKC", str(value or "")).casefold()
-        text = "".join(c for c in text if c.isalnum())
-        for width in range(1, len(text) // 2 + 1):
-            if len(text) % width == 0 and text == text[:width] * (len(text) // width):
-                return text[:width]
-        return text
+        return recycle_key(value)
 
     def _recycle_keys(self, query: str) -> set[str]:
         # 同一标题的规范化形式、全局/各群别名与旧索引共用去重词键。
@@ -7911,7 +7908,7 @@ class MemeWiki(Star):
         if not selectors:
             raise ValueError("请选择档案")
         # 必须在同一写事务内先解析所有编号再删除，不能边删边重编号。
-        with contextlib.closing(self._archive_conn()) as conn, conn:
+        with recycle_lock(self._archive_path), contextlib.closing(self._archive_conn()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             if request_id:
                 prior = conn.execute("SELECT result FROM archive_delete_requests WHERE request_id=?", (request_id,)).fetchone()

@@ -12,6 +12,8 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import sqlite3
 import json
 import os
 import subprocess
@@ -23,6 +25,11 @@ import urllib.request
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+
+# 独立脚本和插件主进程必须使用同一把跨进程锁/去重规范。
+if str(Path(__file__).resolve().parent.parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from recycle_guard import RecycleBusy, detail_permit, recycled_in_db
 
 API_BASE = "https://cnmeme.wiki/api/v1/public/memes"
 UA = "AstrBot-memewiki/1.0 (+https://github.com/in1t1a1/astrbot_plugin_memewiki)"
@@ -126,10 +133,14 @@ def api_get(url: str, timeout: int = 20) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def api_get_retry(url: str, what: str) -> dict | None:
+def api_get_retry(url: str, what: str, permit=None) -> dict | None:
     for attempt in range(MAX_RETRY):
         try:
-            return api_get(url)
+            with permit() if permit is not None else contextlib.nullcontext(True) as allowed:
+                return api_get(url) if allowed else None
+        except (RecycleBusy, sqlite3.Error) as exc:
+            log(f"  回收站守卫未放行，保留旧缓存（{what}）：{exc}")
+            return None
         except urllib.error.HTTPError as exc:
             if exc.code == 429:
                 # 服务端可能给 HTTP-date，也可能给一个离谱的大数；都夹到 2 分钟以内。
@@ -331,6 +342,7 @@ def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: i
     返回 (待抓总数（含本次因 limit 没抓的）, 本次已了结、不用再重试的 slug 集合)。
     文件名超限的词条永远抓不了，也算「已了结」，免得重试队列里越积越多。
     """
+    archive_path = data_dir / "search_archive.db"
     detail_dir = data_dir / "details"
     detail_dir.mkdir(parents=True, exist_ok=True)
     refresh = refresh or set()
@@ -339,6 +351,9 @@ def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: i
     pending: list[tuple[str, str]] = []
     too_long = 0
     for title, slug in titles.items():
+        if recycled_in_db(archive_path, (title, slug)):
+            resolved.add(slug)
+            continue
         name = _detail_name(slug)
         if name is None:
             too_long += 1
@@ -363,7 +378,8 @@ def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: i
     ok = fail = 0
     for idx, (title, slug) in enumerate(todo, 1):
         url = API_BASE + "/" + urllib.parse.quote(slug, safe="")
-        data = api_get_retry(url, slug[:40])
+        permit = lambda: detail_permit(archive_path, title, slug)
+        data = api_get_retry(url, slug[:40], permit=permit)
         if not data or not data.get("item"):
             fail += 1
         else:
@@ -373,10 +389,15 @@ def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: i
                     raise OSError("文件名超限")
                 # 1.7.3 直接 write_text 覆盖：写到一半被杀会留下半截 JSON，而 pack_data
                 # 会把解析失败当成「这条没详情」，词条内容就静默丢了。
-                _write_text(detail_dir / name, json.dumps(data, ensure_ascii=False))
-                ok += 1
-                resolved.add(slug)
-            except OSError as exc:
+                # 请求后再次持锁复查；删除已提交时绝不把在途结果写入详情。
+                with permit() as allowed:
+                    if not allowed:
+                        resolved.add(slug)
+                        continue
+                    _write_text(detail_dir / name, json.dumps(data, ensure_ascii=False))
+                    ok += 1
+                    resolved.add(slug)
+            except (OSError, RecycleBusy, sqlite3.Error) as exc:
                 fail += 1
                 log(f"  写盘失败（{type(exc).__name__}）：{slug[:30]}")
         if idx % 100 == 0 or idx == len(todo):
