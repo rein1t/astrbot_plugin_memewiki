@@ -72,7 +72,12 @@ async function main() {
   for(const suffix of ["","Bottom"]) for(const id of ["arcPrev","arcNext","arcPageInfo","arcJump","arcJumpGo"]) assert.equal(html.split('id="'+id+suffix+'"').length-1,1);
   assert.ok(html.indexOf('id="arcPrev"')<html.indexOf('id="arcBody"'));
   assert.ok(html.indexOf('id="arcBody"')<html.indexOf('id="arcPrevBottom"'));
-  resetRows(21); await context.loadArchive(); synced(1,3,21);
+  resetRows(21); rows[0].status="miss"; await context.loadArchive(); synced(1,3,21);
+  const firstRow=element("arcBody").innerHTML.split("</tr>")[0];
+  assert.equal((firstRow.match(/<td(?:\s|>)/g)||[]).length,8);
+  assert.ok(!firstRow.includes("badge")&&!firstRow.includes("管理 / 纠错"));
+  assert.match(firstRow,/>管理<\/button>/);
+  assert.equal(context.window.__arcItems[0].status,"miss");
   // 2. Both directions share state and disable both bars while fetching.
   pauseNext=true;
   const navigating=fire("arcNextBottom"); await settle();

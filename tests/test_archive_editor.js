@@ -63,7 +63,9 @@ async function main(){
   // 2. Empty direction does not call provider, save, or remote submission.
   await fire("arcEditRewrite");assert.equal(count("archive/summarize"),0);assert.equal(count("archive/save"),0);assert.equal(count("contrib/create"),0);
   // 3. Preview only updates editable draft. Save is a separate explicit action with version.
-  await input("arcEditDirection","移除景点资讯");await fire("arcEditRewrite");
+  const directionWithUrl="按这个网页纠错 https://source.example/article";
+  await input("arcEditDirection",directionWithUrl);await fire("arcEditRewrite");
+  assert.equal(calls.find(c=>c.endpoint==="archive/summarize").data.direction,directionWithUrl);
   assert.equal(element("arcEditBody").value,corrected);assert.equal(rows[0].hint,original);assert.equal(count("archive/save"),0);
   await input("arcEditBody",corrected+"手工补充");await fire("arcEditSave");
   assert.equal(rows[0].hint,corrected+"手工补充");assert.equal(calls.find(c=>c.endpoint==="archive/save").data.version,"v1");assert.equal(count("contrib/create"),0);
@@ -82,7 +84,8 @@ async function main(){
   await open();await input("arcEditDirection","纠错");pause("archive/summarize");const oldGeneration=fire("arcEditRewrite");await settle();await open("乙词");pendingRelease();await oldGeneration;
   assert.equal(element("arcEditBody").value,rows[1].hint);assert.equal(element("arcEditRewrite").disabled,false);
   // 7. Failed generation and CAS conflict preserve typed content and the saved archive.
-  await input("arcEditDirection","修正");const draft=element("arcEditBody").value;failure="archive/summarize";await fire("arcEditRewrite");assert.equal(element("arcEditBody").value,draft);
+  await input("arcEditDirection",directionWithUrl);const draft=element("arcEditBody").value;failure="archive/summarize";await fire("arcEditRewrite");assert.equal(element("arcEditBody").value,draft);
+  assert.equal(element("arcEditDirection").value,directionWithUrl);assert.match(element("arcEditStatus").textContent,/当前编辑与原档案均保留/);
   rows[1].version="other-admin";await input("arcEditBody","未保存的人工稿");await fire("arcEditSave");
   assert.equal(rows[1].hint,draft);assert.equal(element("arcEditBody").value,"未保存的人工稿");assert.match(element("arcEditStatus").textContent,/保存失败/);
   // 8. Once save was explicitly sent, cancel is disabled until response; deletion cannot revive it.

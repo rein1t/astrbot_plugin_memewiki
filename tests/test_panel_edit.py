@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shutil
 import subprocess
 import tempfile
@@ -89,6 +90,23 @@ class PanelEditMarkupTests(unittest.TestCase):
         self.assertLess(html.index('<tbody id="arcBody"'), html.index('id="arcPrevBottom"'))
         self.assertNotIn('data-tab="settings"', html)
         self.assertNotIn('id="view-settings"', html)
+
+    def test_archive_eight_columns_and_separate_time_content_cells(self):
+        html = (Path(__file__).resolve().parents[1] / "views/slang/index.html").read_text(encoding="utf-8")
+        markup = html[html.index('  <!-- 档案 -->'):html.index('  <!-- 同步 -->')]
+        header = markup[markup.index("<thead>"):markup.index("</thead>")]
+        self.assertEqual(len(re.findall(r"<th\b", header)), 8)
+        self.assertNotIn(">状态</th>", header)
+        self.assertIn('colspan="8"', markup)
+        script = html[html.index("/* ---------------- 档案 ---------------- */"):html.index("/* ---------------- 同步 ---------------- */")]
+        self.assertNotIn('colspan="9"', script)
+        self.assertNotIn("管理 / 纠错", script)
+        self.assertIn('>管理</button>', script)
+        self.assertIn('class="meta arc-time"', script)
+        self.assertIn('class="arc-preview"', script)
+        self.assertIn("#view-archive td.arc-time { white-space: normal; }", html)
+        self.assertIn("padding-right: 22px", html)
+        self.assertIn("padding-left: 22px; overflow-wrap: anywhere", html)
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for offline panel interaction tests")
     def test_archive_pager_javascript_interactions(self):

@@ -218,11 +218,14 @@
   #view-archive .arc-search { flex-wrap: nowrap; gap: 8px; align-items: flex-end; }
   #view-archive .arc-search .field { flex: 0 0 auto; margin-bottom: 0; }
   #view-archive .arc-search input { width: 340px; }
-  #view-archive table { table-layout: fixed; min-width: 900px; }
+  #view-archive table { table-layout: fixed; min-width: 1040px; }
   #view-archive td { line-height: 1.6; }
   #view-archive td.meta { white-space: nowrap; }
-  #view-archive th:nth-child(5), #view-archive td:nth-child(5) { padding-right: 14px; }
-  #view-archive th:nth-child(6), #view-archive td:nth-child(6) { padding-left: 14px; }
+  #view-archive td.name, #view-archive td.arc-source { overflow-wrap: anywhere; }
+  #view-archive td.arc-source, #view-archive td.arc-time { white-space: normal; }
+  #view-archive th.arc-time, #view-archive td.arc-time { padding-right: 22px; font-variant-numeric: tabular-nums; }
+  #view-archive th.arc-preview, #view-archive td.arc-preview { padding-left: 22px; overflow-wrap: anywhere; }
+  #view-archive td.arc-actions { white-space: nowrap; }
   #view-archive .pager { flex-wrap: wrap; }
   /* ── 统一控件尺寸：普通 34px，表格/分页内 mini 28px ───────── */
   button, select, input:not([type]), input[type="text"], input[type="number"],
@@ -262,7 +265,7 @@
     align-items: stretch;
   }
   #view-dashboard .dash-grid > .panel { margin: 0; min-width: 0; }
-  @media (max-width: 760px) {
+  @media (max-width: 900px) {
     #view-archive .arc-search { flex-wrap: wrap; }
     #view-archive .arc-search .field { flex: 1 1 220px; }
     #view-archive .arc-search input { width: 100%; }
@@ -426,7 +429,7 @@
       <div class="hint">最早入库编号为 1；同时间按词键排序，删除后剩余编号连续重排，搜索与倒序不改变编号。详情 /梗档案 2；翻页 /梗档案 翻页 2。删除进入独立回收站，保留原文与来源，永久停止该词的联网和 LLM 整理；本地词库查阅不受影响。数字词名可用 /梗档案 删除 按名 666。</div>
       <div class="row" style="margin-top:10px;">
         <div class="field" style="flex:0 0 auto;"><button class="del" id="arcDeleteSelected">删除选中档案</button></div>
-        <div class="field" style="flex:1 1 320px;"><div class="hint">单条管理可编辑正文、填写重整方向并预览纠错结果；保存后才更新本地档案。只使用已存材料，不重新抓网。</div></div>
+        <div class="field" style="flex:1 1 320px;"><div class="hint">单条管理可编辑正文、填写重整方向并预览纠错结果；保存后才更新本地档案。方向含公开网页 URL 时读取指定页作为纠错证据；未提供 URL 时只用已存材料。</div></div>
       </div>
       <div class="status" id="arcStatus"></div>
     </div>
@@ -441,8 +444,8 @@
         <button id="arcJumpGo" class="mini">跳转</button>
       </div>
       <div class="tableWrap">
-        <table><thead><tr><th style="width:40px"><input type="checkbox" id="arcSelectAll" aria-label="选择本页全部档案" /></th><th style="width:56px">编号</th><th style="width:150px">词</th><th style="width:70px">状态</th><th style="width:84px">来源</th><th style="width:84px">命中/想问</th><th style="width:105px">更新时间</th><th>内容</th><th style="width:180px"></th></tr></thead>
-        <tbody id="arcBody"><tr><td colspan="9" class="empty">加载中…</td></tr></tbody></table>
+        <table><thead><tr><th style="width:40px"><input type="checkbox" id="arcSelectAll" aria-label="选择本页全部档案" /></th><th style="width:56px">编号</th><th style="width:150px">词</th><th style="width:90px">来源</th><th style="width:92px">命中/想问</th><th class="arc-time" style="width:158px">更新时间</th><th class="arc-preview">内容</th><th style="width:138px"></th></tr></thead>
+        <tbody id="arcBody"><tr><td colspan="8" class="empty">加载中…</td></tr></tbody></table>
       </div>
       <div class="pager" style="margin:10px 0 0;">
         <button id="arcPrevBottom" class="mini" disabled>上一页</button>
@@ -604,7 +607,7 @@
       <div class="hint" id="arcEditMeta">加载档案…</div>
       <div class="field"><label for="arcEditBody">档案正文（本地保存最多 2000 字）</label><textarea id="arcEditBody" maxlength="4000" style="min-height:190px;" placeholder="来源：…&#10;用法：…"></textarea></div>
       <div class="field"><label for="arcEditDirection">重整方向（1–2000 字，仅纠正这一条）</label><textarea id="arcEditDirection" maxlength="2000" rows="3" style="min-height:76px;" placeholder="例如：这里混入了同名旅游景点，请剔除无关内容；保留谐音梗的可靠来源和用法。"></textarea></div>
-      <div class="hint">插件会组织完整纠错任务，只用已存材料和当前正文。重新整理仅回填预览，可继续编辑；点击保存编辑内容才落库。</div>
+      <div class="hint">插件会组织完整纠错任务。可在方向中附上公开网页 HTTP(S) 链接（最多 3 个），插件将读取正文作证据；无链接时只用已存材料和当前正文。取材失败保留原稿。重新整理仅回填预览，点击保存编辑内容才落库。</div>
       <details style="margin-top:12px;">
         <summary>提交站方审核（独立操作）</summary>
         <div class="hint" style="margin:8px 0;">本地保存不会上传。此处保留原投稿功能，明确提交后进入 cnmeme.wiki 审核队列；正文使用上方当前编辑内容，要求 30–4000 字。</div>
@@ -1148,7 +1151,7 @@
     archiveLoading = true;
     syncArchivePager();
     try {
-      $("arcBody").innerHTML = '<tr><td colspan="9" class="empty">加载中…</td></tr>';
+      $("arcBody").innerHTML = '<tr><td colspan="8" class="empty">加载中…</td></tr>';
       var path = "archive?page=" + archivePage + "&size=10&order=" + archiveOrder;
       if (archiveQuery) path += "&q=" + encodeURIComponent(archiveQuery);
       var payload = unwrap(await api("GET", path));
@@ -1162,19 +1165,18 @@
       archivePage = currentPage;
       syncArchivePager();
       $("arcBody").innerHTML = items.length ? items.map(function (it, idx) {
-        var badge = it.status === "ok" ? '<span class="badge ok">ok</span>' : '<span class="badge miss">miss</span>';
         var preview = it.hint ? esc(mdPreview(String(it.hint)).slice(0, 120)) : '<span class="hint">（空）</span>';
         var srcLabel = it.source === "manual" ? "人工" : (it.source === "llm" ? "LLM 整理" : (it.source === "search" ? "联网" : (it.source || "–")));
-        return '<tr data-idx="' + idx + '"><td><input class="arc-select" type="checkbox" data-idx="' + idx + '" aria-label="选择档案" /></td><td class="meta">' + it.number + '</td><td class="name">' + esc(it.term) + '</td><td>' + badge + '</td>' +
-          '<td class="meta">' + esc(srcLabel) + '</td><td class="meta">' + (it.hits || 0) + " / " + (it.searches || 0) + '</td>' +
-          '<td class="meta">' + esc(fmtTime(it.updated_at)) + '</td><td>' + preview + '</td>' +
-          '<td><button class="mini arc-manage" data-idx="' + idx + '">管理 / 纠错</button> ' +
+        return '<tr data-idx="' + idx + '"><td><input class="arc-select" type="checkbox" data-idx="' + idx + '" aria-label="选择档案" /></td><td class="meta">' + it.number + '</td><td class="name">' + esc(it.term) + '</td>' +
+          '<td class="meta arc-source">' + esc(srcLabel) + '</td><td class="meta">' + (it.hits || 0) + " / " + (it.searches || 0) + '</td>' +
+          '<td class="meta arc-time">' + esc(fmtTime(it.updated_at)) + '</td><td class="arc-preview">' + preview + '</td>' +
+          '<td class="arc-actions"><button class="mini arc-manage" data-idx="' + idx + '">管理</button> ' +
           '<button class="mini del arc-del" data-term="' + esc(it.term) + '">删除</button></td></tr>';
-      }).join("") : '<tr><td colspan="9" class="empty">没有匹配的档案</td></tr>';
+      }).join("") : '<tr><td colspan="8" class="empty">没有匹配的档案</td></tr>';
       window.__arcItems = items;
     } catch (e) {
       if (seq !== archiveLoadSeq) return;
-      $("arcBody").innerHTML = '<tr><td colspan="9" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
+      $("arcBody").innerHTML = '<tr><td colspan="8" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
     } finally {
       if (seq === archiveLoadSeq) { archiveLoading = false; syncArchivePager(); }
     }

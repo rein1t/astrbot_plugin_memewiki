@@ -159,7 +159,10 @@ def _load_main_probes():
     guard_spec = importlib.util.spec_from_file_location("mw_recycle_guard_test", ROOT / "recycle_guard.py")
     guard = importlib.util.module_from_spec(guard_spec)
     guard_spec.loader.exec_module(guard)
-    ns = {"recycle_key": guard.recycle_key, "recycle_lock": guard.recycle_lock, "os": os, "Path": Path, "contextlib": contextlib, "time": time,
+    source_spec = importlib.util.spec_from_file_location("mw_correction_source_test", ROOT / "correction_source.py")
+    source = importlib.util.module_from_spec(source_spec)
+    source_spec.loader.exec_module(source)
+    ns = {"SourceReadError":source.SourceReadError, "correction_urls":source.correction_urls, "fetch_correction_sources":source.fetch_correction_sources,"recycle_key": guard.recycle_key, "recycle_lock": guard.recycle_lock, "os": os, "Path": Path, "contextlib": contextlib, "time": time,
           "re": re, "urllib": urllib, "threading": threading, "unicodedata": unicodedata, "sqlite3": sqlite3, "asyncio": asyncio, "json": json,
           "hashlib": hashlib, "datetime": datetime, "deque": deque, "logger": mock.Mock(),
           "htmllib": htmllib,
