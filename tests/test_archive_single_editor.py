@@ -69,7 +69,8 @@ class SingleArchiveEditorTests(unittest.IsolatedAsyncioTestCase):
     async def test_server_order_paginates_full_set_preserves_original_numbers(self):
         for n in range(23): self.put(f"条目{n:02}", SUMMARY + ("命中" if n % 2 else ""))
         self.sql("UPDATE archive SET created_at=42, updated_at=999")
-        ascending = self.p._archive_page("", 1, 100)["items"]
+        ascending = self.p._archive_page("", 1, 100, "asc")["items"]
+        self.assertEqual(self.p._archive_page("", 1, 10)["order"], "desc")
         descending = sum((self.p._archive_page("", page, 10, "desc")["items"] for page in (1,2,3)), [])
         self.assertEqual([(r["number"],r["term"]) for r in descending],
                          [(r["number"],r["term"]) for r in reversed(ascending)])
@@ -84,7 +85,7 @@ class SingleArchiveEditorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_real_list_and_detail_api_order_validation(self):
         for term in ("甲词", "乙词", "丙词"): self.put(term)
-        result = await self.invoke("_api_archive", args={"order":"desc", "size":"2", "page":"1"})
+        result = await self.invoke("_api_archive", args={"size":"2", "page":"1"})
         self.assertEqual([r["number"] for r in result["items"]], [3,2])
         self.assertEqual(result["order"], "desc")
         for args in ({"order":"DESC"},{"order":"random"},{"page":"0"},{"page":"1.5"},{"page":"9"*40}):

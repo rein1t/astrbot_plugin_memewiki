@@ -422,7 +422,7 @@
       <h2>梗档案</h2>
       <div class="row arc-search">
         <div class="field" style="flex:0 0 340px;"><label for="arcQ">搜索词或内容</label><input id="arcQ" type="text" placeholder="留空看全部" /></div>
-        <div class="field" style="flex:0 0 230px;"><label for="arcOrder">入库顺序</label><select id="arcOrder"><option value="asc">入库正序（最早在前）</option><option value="desc">入库倒序（最新在前）</option></select></div>
+        <div class="field" style="flex:0 0 230px;"><label for="arcOrder">入库顺序</label><select id="arcOrder"><option value="desc">入库倒序（最新在前）</option><option value="asc">入库正序（最早在前）</option></select></div>
         <div class="field" style="flex:0 0 auto;"><button class="primary" id="arcSearch">搜索</button></div>
         <div class="field" style="flex:0 0 auto;"><button id="arcReset">清空搜索</button></div>
       </div>
@@ -526,6 +526,13 @@
         <button class="mini" id="newSubmit">补一条</button>
       </div>
       <div class="status" id="newStatus"></div>
+      <div class="row" style="gap:6px;margin-top:10px;flex-wrap:wrap;">
+        <input id="videoInput" placeholder="BV号或B站视频链接" aria-label="视频BV号" style="width:300px" maxlength="500" />
+        <input id="videoReason" placeholder="提交理由（1–2000字）" aria-label="视频投稿理由" style="width:360px" maxlength="2000" />
+        <button class="mini" id="videoSubmit">交梗Wiki解析BV</button>
+      </div>
+      <div class="status" id="videoStatus" role="status" aria-live="polite"></div>
+      <div class="hint">仅显式提交给站方异步解析，不调用本地视频理解。受理、解析结束均不等于发布；通过上表查询各候选审核结果。同BV重试保留原理由与幂等键，不强制重跑。</div>
       <div class="hint">「查询」会去站方拉一次最新状态，同一条 10 秒内只能查一次；「需人工补充」的审核意见会写进「审核意见」列。「补一条」直接进审核队列，来源记 panel。</div>
     </div>
 
@@ -605,12 +612,15 @@
     <div class="modalBox">
       <h3 id="arcEditHeading">管理梗档案</h3>
       <div class="hint" id="arcEditMeta">加载档案…</div>
+      <div class="field"><label for="arcEditTags">分类标签（英文逗号分隔，最多 10 项）</label><input id="arcEditTags" maxlength="309" placeholder="有据才填，可留空" /></div>
+      <div class="field"><label for="arcEditKeywords">关键词（英文逗号分隔，最多 10 项）</label><input id="arcEditKeywords" maxlength="309" placeholder="有据才填，可留空" /></div>
       <div class="field"><label for="arcEditBody">档案正文（本地保存最多 2000 字）</label><textarea id="arcEditBody" maxlength="4000" style="min-height:190px;" placeholder="来源：…&#10;用法：…"></textarea></div>
+      <div class="hint" id="arcEditReferences" aria-label="正文参考链接"></div>
       <div class="field"><label for="arcEditDirection">重整方向（1–2000 字，仅纠正这一条）</label><textarea id="arcEditDirection" maxlength="2000" rows="3" style="min-height:76px;" placeholder="例如：这里混入了同名旅游景点，请剔除无关内容；保留谐音梗的可靠来源和用法。"></textarea></div>
       <div class="hint">插件会组织完整纠错任务。可在方向中附上公开网页 HTTP(S) 链接（最多 3 个），插件将读取正文作证据；无链接时只用已存材料和当前正文。取材失败保留原稿。重新整理仅回填预览，点击保存编辑内容才落库。</div>
       <details style="margin-top:12px;">
         <summary>提交站方审核（独立操作）</summary>
-        <div class="hint" style="margin:8px 0;">本地保存不会上传。此处保留原投稿功能，明确提交后进入 cnmeme.wiki 审核队列；正文使用上方当前编辑内容，要求 30–4000 字。</div>
+        <div class="hint" style="margin:8px 0;">本地保存不会上传。此处保留原投稿功能，明确提交后进入 cnmeme.wiki 审核队列；正文、标签和关键词使用上方当前编辑内容，要求正文 30–4000 字。</div>
         <div class="field"><label for="arcSubmitTitle">投稿标题（2–40 字，不更改本地词名）</label><input id="arcSubmitTitle" maxlength="40" /></div>
         <button id="arcEditSubmit">提交站方审核</button>
       </details>
@@ -645,7 +655,7 @@
     if (qScope !== null) scope = qScope;
   } catch (e) { /* 老浏览器忽略 */ }
   var activeTab = "dashboard";
-  var archiveOrder = "asc";
+  var archiveOrder = "desc";
   var archivePage = 1;
   var archiveQuery = "";
   var archivePages = 1;
@@ -1225,10 +1235,33 @@
   syncArchivePager();
 
   var arcEditor = null;
+  function syncArchiveReferences() {
+    var body = $("arcEditBody").value.split(/^##\s*参考链接\s*$/m)[1] || "";
+    var links = [], match, pattern = /\[[^\]\r\n]*\]\(<(https?:\/\/[^<>\r\n]+)>\)/g;
+    while ((match = pattern.exec(body)) && links.length < 3) {
+      try {
+        var url = new URL(match[1]);
+        if (!/^https?:$/.test(url.protocol) || url.username || url.password) continue;
+        links.push('<a href="' + esc(url.href) + '" target="_blank" rel="noopener noreferrer">参考 ' + (links.length + 1) + '</a>');
+      } catch (e) { /* Invalid edited URLs remain plain text in the draft. */ }
+    }
+    $("arcEditReferences").innerHTML = links.length ? "正文参考：" + links.join(" · ") : "";
+  }
+  function archiveEditorMetadata() {
+    function values(id) {
+      var raw = $(id).value.trim();
+      if (!raw) return [];
+      var items = raw.split(/[,，]/).map(function (v) { return v.trim(); });
+      if (items.length > 10 || items.some(function (v) { return !v || v.length > 30 || /[<>\r\n]/.test(v); })) throw new Error("标签和关键词各最多 10 项，每项 1–30 字");
+      return items.filter(function (v, i) { return items.indexOf(v) === i; });
+    }
+    return {tags:values("arcEditTags"), keywords:values("arcEditKeywords")};
+  }
   function syncArchiveEditor() {
+    syncArchiveReferences();
     var item = arcEditor;
     var unavailable = !item || item.loading;
-    $("arcEditBody").disabled = unavailable || !!(item && item.saving);
+    ["arcEditBody", "arcEditTags", "arcEditKeywords"].forEach(function (id) { $(id).disabled = unavailable || !!(item && (item.saving || item.submitting)); });
     $("arcEditDirection").disabled = unavailable || !!(item && item.saving);
     $("arcSubmitTitle").disabled = unavailable || !!(item && item.saving);
     ["arcEditSave", "arcEditRewrite", "arcEditSubmit"].forEach(function (id) {
@@ -1244,6 +1277,8 @@
     $("arcEditHeading").textContent = "管理梗档案 · " + item.term;
     $("arcEditMeta").textContent = "加载实际档案与版本…";
     $("arcEditBody").value = "";
+    $("arcEditTags").value = "";
+    $("arcEditKeywords").value = "";
     $("arcEditDirection").value = "";
     $("arcSubmitTitle").value = item.term;
     $("arcEditSubmit").textContent = "提交站方审核";
@@ -1258,6 +1293,8 @@
       editor.version = payload.version;
       editor.loading = false;
       $("arcEditBody").value = payload.hint || "";
+      $("arcEditTags").value = (payload.tags || []).join(", ");
+      $("arcEditKeywords").value = (payload.keywords || []).join(", ");
       $("arcEditMeta").textContent = "编号 " + payload.number + " · 本地词名：" + payload.term + " · 原始渠道：" + (payload.original_source || payload.source || "–") + (payload.legacy ? " · 旧材料仅为历史摘要" : " · 已保留原始材料");
       syncArchiveEditor();
       $("arcEditBody").focus();
@@ -1276,8 +1313,8 @@
   document.addEventListener("keydown", function (ev) {
     if (ev.key === "Escape" && $("arcEditModal").classList.contains("show")) closeArchiveEditor();
   });
-  ["arcEditBody", "arcEditDirection", "arcSubmitTitle"].forEach(function (id) {
-    $(id).addEventListener("input", function () { if (arcEditor) arcEditor.revision += 1; });
+  ["arcEditBody", "arcEditDirection", "arcSubmitTitle", "arcEditTags", "arcEditKeywords"].forEach(function (id) {
+    $(id).addEventListener("input", function () { if (arcEditor) arcEditor.revision += 1; if (id === "arcEditBody") syncArchiveReferences(); });
   });
   $("arcEditRewrite").addEventListener("click", async function () {
     var editor = arcEditor;
@@ -1298,6 +1335,8 @@
         return;
       }
       $("arcEditBody").value = result.hint;
+      $("arcEditTags").value = (result.tags || []).join(", ");
+      $("arcEditKeywords").value = (result.keywords || []).join(", ");
       editor.revision += 1;
       setStatus($("arcEditStatus"), "预览已回填，可继续编辑；尚未保存。", "ok");
     } catch (e) {
@@ -1315,7 +1354,7 @@
     syncArchiveEditor();
     setStatus($("arcEditStatus"), "正在保存你明确确认的编辑内容，请稍候…");
     try {
-      var result = unwrap(await api("POST", "archive/save", {term:editor.term, hint:hint, version:editor.version}));
+      var result = unwrap(await api("POST", "archive/save", Object.assign({term:editor.term, hint:hint, version:editor.version}, archiveEditorMetadata())));
       if (arcEditor !== editor) return;
       if (!result || result.status !== "ok") throw new Error(result && result.message || "保存失败");
       editor.version = result.version;
@@ -1340,7 +1379,7 @@
       editor.submitting = true;
       syncArchiveEditor();
       try {
-        var result = unwrap(await api("POST", "contrib/create", {scope:scope, title:title, content_md:body, archive_term:editor.term, version:editor.version}));
+        var result = unwrap(await api("POST", "contrib/create", Object.assign({scope:scope, title:title, content_md:body, archive_term:editor.term, version:editor.version}, archiveEditorMetadata())));
         if (arcEditor !== editor) return;
         if (!result || result.status === "error") throw new Error(result && result.message || "提交失败");
         setStatus($("arcEditStatus"), "已提交站方审核（编号 " + (result.short_id || result.request_id) + "）；本地正文未因此修改。", "ok");
@@ -1500,7 +1539,7 @@
       var p = unwrap(await api("GET", path));
       subItems = (p && p.items) || [];
       $("subCount").textContent = subItems.length;
-      var kindLabel = { create: "新词条", alias: "别名", keyword: "关键词" };
+      var kindLabel = { create: "新词条", alias: "别名", keyword: "关键词", video: "BV解析" };
       $("subBody").innerHTML = subItems.length ? subItems.map(function (it) {
         return '<tr><td class="meta">' + esc(it.short_id || it.request_id || "") + '</td>' +
           '<td>' + esc(it.title || "") + '</td>' +
@@ -1668,6 +1707,23 @@
     } catch (e) {
       setStatus($("newStatus"), "提交失败：" + (e.message || e), "err");
     } finally { btn.disabled = false; }
+  });
+
+  $("videoSubmit").addEventListener("click", function () {
+    var btn = this;
+    if (btn.disabled) return;
+    var video = $("videoInput").value.trim(), reason = $("videoReason").value.trim();
+    if (!video || video.length > 500 || !reason || reason.length > 2000) { setStatus($("videoStatus"), "请填写BV号和1–2000字提交理由", "err"); return; }
+    confirmInline(btn, async function () {
+      btn.disabled = true;
+      try {
+        var result = unwrap(await api("POST", "contrib/video", {scope:scope, video:video, reason:reason}));
+        if (!result || result.status !== "ok") throw new Error(result && result.message || "提交失败");
+        setStatus($("videoStatus"), result.message, "ok");
+        await loadSubmissions();
+      } catch (e) { setStatus($("videoStatus"), e.message || String(e), "err"); }
+      finally { btn.disabled = false; btn.textContent = "交梗Wiki解析BV"; }
+    }, "确认交站方解析");
   });
 
   $("contribRotate").addEventListener("click", function () {

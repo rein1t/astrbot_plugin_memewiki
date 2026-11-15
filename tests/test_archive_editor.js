@@ -17,7 +17,7 @@ function element(id){
 let rows=[], calls=[], clock=10000, pauseRule=null, pendingRelease=null, failure=null;
 const original="## 来源\n已有可靠来源与渠道。\n## 用法\n原始梗义与用法，需要纠正混入的同名事物。";
 const corrected="## 来源\n保留的可靠来源。\n## 用法\n纠正后的梗义，不含同名景点资讯。";
-function reset(){rows=[{term:"甲词",number:1,hint:original,version:"v1",source:"search"},{term:"乙词",number:2,hint:original+"乙",version:"v2",source:"llm"}];}
+function reset(){rows=[{term:"甲词",number:1,hint:original,version:"v1",source:"search",tags:["已有标签"],keywords:["已有关键词"]},{term:"乙词",number:2,hint:original+"乙",version:"v2",source:"llm"}];}
 function pause(endpoint){pauseRule=endpoint;}
 async function api(method,endpoint,data){
   calls.push({method,endpoint,data});
@@ -28,7 +28,7 @@ async function api(method,endpoint,data){
     const item=rows.find(r=>r.term===term);
     result=item?{...item,status:"ok",original_source:"web_search",legacy:false}:{status:"error",message:"已回收"};
   }else if(endpoint.startsWith("archive?"))result={page:1,pages:1,total:rows.length,items:rows.map(r=>({...r}))};
-  else if(endpoint==="archive/summarize")result={status:"ok",term:data.term,version:data.version,hint:corrected};
+  else if(endpoint==="archive/summarize")result={status:"ok",term:data.term,version:data.version,hint:corrected+"\n\n## 参考链接\n- [参考 1](<https://source.example/article>)",tags:["生成标签"],keywords:["生成关键词"]};
   else if(endpoint==="archive/save")result=null;
   else if(endpoint==="contrib/create")result={status:"ok",short_id:"offline-id"};
   else throw new Error("Unexpected API "+endpoint);
@@ -36,14 +36,14 @@ async function api(method,endpoint,data){
   if(failure===endpoint){failure=null; throw new Error("offline request failure");}
   if(endpoint==="archive/save"){
     if(!row||!rows.includes(row)||row.version!==data.version)return {status:"error",message:"已回收或版本冲突"};
-    row.hint=data.hint; row.version+="+"; return {status:"ok",version:row.version};
+    row.hint=data.hint; row.tags=data.tags; row.keywords=data.keywords; row.version+="+"; return {status:"ok",version:row.version};
   }
   return result;
 }
 const document={getElementById:element,querySelectorAll(){return [];},addEventListener(type,fn){(documentHandlers[type] ||= []).push(fn);}};
 const context=vm.createContext({document,window:{},api,unwrap:x=>x,esc:String,mdPreview:String,fmtTime:()=>"now",setStatus:(n,text)=>{n.textContent=text;},flash(){},
   loadSubmissions:async()=>{},setTimeout:(...args)=>{const t=setTimeout(...args); t.unref();return t;},clearTimeout,
-  Date:{now:()=>clock},WeakMap,console});
+  Date:{now:()=>clock},WeakMap,URL,console});
 vm.runInContext('var scope="", archivePage=1,archivePages=1,archiveQuery="",archiveOrder="asc",archiveTotal=0,archiveLoading=false,archiveLoadSeq=0; function $(id){return document.getElementById(id);}',context);
 vm.runInContext(confirm+archive,context,{filename:"production-single-archive-editor.js"});
 async function settle(){for(let i=0;i<6;i++)await new Promise(resolve=>setImmediate(resolve));}
@@ -66,9 +66,10 @@ async function main(){
   const directionWithUrl="按这个网页纠错 https://source.example/article";
   await input("arcEditDirection",directionWithUrl);await fire("arcEditRewrite");
   assert.equal(calls.find(c=>c.endpoint==="archive/summarize").data.direction,directionWithUrl);
-  assert.equal(element("arcEditBody").value,corrected);assert.equal(rows[0].hint,original);assert.equal(count("archive/save"),0);
-  await input("arcEditBody",corrected+"手工补充");await fire("arcEditSave");
+  assert.ok(element("arcEditBody").value.startsWith(corrected));assert.equal(element("arcEditTags").value,"生成标签");assert.equal(element("arcEditKeywords").value,"生成关键词");assert.ok(element("arcEditReferences").innerHTML.includes('href="https://source.example/article"'));assert.equal(rows[0].hint,original);assert.equal(count("archive/save"),0);
+  await input("arcEditBody",corrected+"手工补充");await input("arcEditTags","手工标签, 第二标签");await input("arcEditKeywords","手工关键词");await fire("arcEditSave");
   assert.equal(rows[0].hint,corrected+"手工补充");assert.equal(calls.find(c=>c.endpoint==="archive/save").data.version,"v1");assert.equal(count("contrib/create"),0);
+  assert.deepEqual(Array.from(rows[0].tags),["手工标签","第二标签"]);assert.deepEqual(Array.from(rows[0].keywords),["手工关键词"]);
   // 4. Manual edits during generation survive a late response; all action buttons guard concurrent work.
   await open();await input("arcEditDirection","修正来源");pause("archive/summarize");
   const generating=fire("arcEditRewrite");await settle();assert.equal(element("arcEditSave").disabled,true);assert.equal(element("arcEditRewrite").disabled,true);
@@ -96,10 +97,13 @@ async function main(){
   reset();await open();await input("arcSubmitTitle","自定投稿标题");await input("arcEditBody",original+"用于独立审核的补充正文。");
   const beforeSave=count("archive/save");await fire("arcEditSubmit");assert.equal(count("contrib/create"),0);assert.equal(element("arcEditSubmit").textContent,"确认提交审核");
   clock+=400;await fire("arcEditSubmit");assert.equal(count("contrib/create"),1);assert.equal(count("archive/save"),beforeSave);
-  const submitted=calls.find(c=>c.endpoint==="contrib/create").data;assert.equal(submitted.title,"自定投稿标题");assert.equal(submitted.archive_term,"甲词");assert.equal(submitted.version,"v1");assert.equal(rows[0].hint,original);
+  const submitted=calls.find(c=>c.endpoint==="contrib/create").data;assert.deepEqual(Array.from(submitted.tags),["已有标签"]);assert.deepEqual(Array.from(submitted.keywords),["已有关键词"]);assert.equal(submitted.title,"自定投稿标题");assert.equal(submitted.archive_term,"甲词");assert.equal(submitted.version,"v1");assert.equal(rows[0].hint,original);
   // 10. Closing an armed submission and switching term disarms it; new term also needs two clicks.
   await fire("arcEditSubmit");await fire("arcEditCancel");await open("乙词");clock+=400;await fire("arcEditSubmit");assert.equal(count("contrib/create"),1);
   await fire("arcEditCancel");assert.equal(element("arcEditModal").classList.contains("show"),false);
-  console.log("archive editor: 10 scenarios passed");
+  await open();await input("arcEditDirection","整理");pause("archive/summarize");const metadataRace=fire("arcEditRewrite");await settle();await input("arcEditTags","生成中手工标签");pendingRelease();await metadataRace;assert.equal(element("arcEditTags").value,"生成中手工标签");assert.match(element("arcEditStatus").textContent,/未覆盖/);
+  const oldSaves=count("archive/save");await input("arcEditTags","坏,,标签");await fire("arcEditSave");assert.equal(count("archive/save"),oldSaves);assert.match(element("arcEditStatus").textContent,/标签/);
+  await input("arcEditBody","## 参考链接\n- [危险](<javascript:alert(1)>)\n- [安全](<https://source.example/?q=%22>)");assert.ok(!element("arcEditReferences").innerHTML.includes("javascript:"));
+  console.log("archive editor: 13 scenarios passed");
 }
 main().catch(error=>{console.error(error);process.exitCode=1;});

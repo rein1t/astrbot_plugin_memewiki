@@ -61,10 +61,11 @@ def _load_main_probes():
         "_scope_label", "_annual_data", "_annual_summary", "_archive_conn",
         "_spec_to_text", "_render_doc", "_render_doc_columns", "_help_spec", "_rich", "_want_image",
         "_archive_page", "_archive_search_summary", "_summarize_search", "_summary_prompt",
+        "_summary_format_rules", "_submit_video", "_api_contrib_video", "_video_status_note", "contribute_video_cmd", "contribute_status_cmd",
         "_schedule_search_summary", "_find", "_local_lookup", "_search_online",
         "_pick_gate_provider", "_group_label", "_set_group_label", "_scope_overview",
         "_worth_search", "_archive_resolve", "_archive_commit", "_archive_preview", "_archive_correction_prompt",
-        "_api_archive_summarize", "_api_archive_detail", "_api_contrib_create", "_summary_hint_usable",
+        "_api_archive_summarize", "_api_archive_detail", "_api_contrib_create", "_api_contrib_request", "_summary_hint_usable",
         "_sync_today_count",
         "_sync_ts",
         "_extras_enabled", "_source_of", "_hit_exact",
@@ -119,7 +120,7 @@ def _load_main_probes():
         "_CANDIDATE_PUNCT",
         "_STYLE_LABELS", "_HELP_SECTIONS", "_LEGACY_CONFIG", "_LEGACY_MISSING",
         "_SOCIAL_PHRASES", "_ARCHIVE_JUNK", "_SUBMIT_LABELS", "SEARCH_CLIP",
-        "WIKI_ORIGIN", "INTEGRATION_ENTRY_PATH", "INTEGRATION_REQUEST_PATH",
+        "WIKI_ORIGIN", "INTEGRATION_ENTRY_PATH", "INTEGRATION_REQUEST_PATH", "INTEGRATION_VIDEO_PATH",
         "PUBLIC_MEMES_PATH", "_QUIZ_PROMPT",
     }
     helpers = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted_methods]
@@ -162,7 +163,12 @@ def _load_main_probes():
     source_spec = importlib.util.spec_from_file_location("mw_correction_source_test", ROOT / "correction_source.py")
     source = importlib.util.module_from_spec(source_spec)
     source_spec.loader.exec_module(source)
-    ns = {"SourceReadError":source.SourceReadError, "correction_urls":source.correction_urls, "fetch_correction_sources":source.fetch_correction_sources,"recycle_key": guard.recycle_key, "recycle_lock": guard.recycle_lock, "os": os, "Path": Path, "contextlib": contextlib, "time": time,
+    import sys
+    package = type(sys)("mw_archive_draft_test")
+    package.__path__ = [str(ROOT)]
+    sys.modules[package.__name__] = package
+    draft = importlib.import_module(package.__name__ + ".archive_draft")
+    ns = {"parse_summary":draft.parse_summary, "metadata_values":draft.metadata_values, "SourceReadError":source.SourceReadError, "correction_urls":source.correction_urls, "fetch_correction_sources":source.fetch_correction_sources,"recycle_key": guard.recycle_key, "recycle_lock": guard.recycle_lock, "os": os, "Path": Path, "contextlib": contextlib, "time": time,
           "re": re, "urllib": urllib, "threading": threading, "unicodedata": unicodedata, "sqlite3": sqlite3, "asyncio": asyncio, "json": json,
           "hashlib": hashlib, "datetime": datetime, "deque": deque, "logger": mock.Mock(),
           "htmllib": htmllib,

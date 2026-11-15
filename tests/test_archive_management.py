@@ -71,12 +71,12 @@ class ArchiveManagementTests(unittest.IsolatedAsyncioTestCase):
     async def test_numbering_page_tail_search_and_batch_snapshot(self):
         for n in range(21): self.put(f"词{n:02}")
         self.sql("UPDATE archive SET created_at=10,updated_at=99")
-        first,tail = self.p._archive_page("",1,10),self.p._archive_page("",3,10)
+        first,tail = self.p._archive_page("",1,10,"asc"),self.p._archive_page("",3,10,"asc")
         self.assertEqual((first["pages"],len(first["items"]),tail["items"][0]["number"]),(3,10,21))
         self.assertTrue(self.p._archive_page("",4,10)["out_of_range"])
         self.assertEqual(self.p._archive_page("词10",1,10)["items"][0]["number"],11)
         self.assertEqual(self.p._archive_delete(["1","3"]),["词00","词02"])
-        left = self.p._archive_page("",1,10)["items"]
+        left = self.p._archive_page("",1,10,"asc")["items"]
         self.assertEqual([(r["number"],r["term"]) for r in left[:2]],[(1,"词01"),(2,"词03")])
     async def test_number_delete_replayed_message_remains_idempotent_after_restart(self):
         self.put("甲词"); self.put("乙词")
@@ -138,7 +138,8 @@ class ArchiveManagementTests(unittest.IsolatedAsyncioTestCase):
         for text in ("去掉旅游内容","https://source.invalid/example","web_search"):
             self.assertIn(text,calls[0]["prompt"])
         row = self.p._archive_material("测试词")
-        self.assertEqual((row["hint"],row["source"],row["legacy"]),(SUMMARY,"web_search",False))
+        self.assertTrue(row["hint"].startswith(SUMMARY+"\n\n## 参考链接"))
+        self.assertEqual((row["source"],row["legacy"]),("web_search",False))
         self.assertIn("https://source.invalid/example",row["raw"])
     async def test_search_tool_raw_material_survives_initial_summary(self):
         raw = "测试词是群聊中的谐音梗。资料证据与语境。" * 8 + " https://source.invalid/original"
@@ -160,7 +161,7 @@ class ArchiveManagementTests(unittest.IsolatedAsyncioTestCase):
         stored = self.p._archive_material("测试词")
         self.assertEqual(stored["raw"],raw)
         self.assertFalse(stored["legacy"])
-        self.assertEqual(stored["hint"],SUMMARY)
+        self.assertTrue(stored["hint"].startswith(SUMMARY+"\n\n## 参考链接"))
         self.p._archive_delete(["测试词"],by_name=True)
         payload = json.loads(self.sql("SELECT payload FROM archive_recycle")[0][0])
         self.assertEqual(payload["raw_hint"],raw)

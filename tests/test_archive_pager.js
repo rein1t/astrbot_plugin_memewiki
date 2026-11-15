@@ -45,7 +45,9 @@ async function api(method,endpoint,data) {
 }
 const document = {getElementById:element,addEventListener(){},querySelectorAll(){return [];}};
 const context = vm.createContext({document,window:{},api,unwrap:x=>x,esc:String,mdPreview:String,fmtTime:()=>"now",setStatus:(n,text)=>{n.textContent=text;},flash(){},confirmInline:(button,fn)=>{fn();return true;},setTimeout(){},setInterval(){return 1;},clearInterval(){},disarm(){},console});
-vm.runInContext('var archivePage=1, archivePages=1, archiveQuery="", archiveOrder="asc", archiveTotal=0, archiveLoading=false, archiveLoadSeq=0; function $(id){return document.getElementById(id);}',context);
+const initialOrder=html.match(/var archiveOrder = "(asc|desc)"/)[1];
+assert.equal(initialOrder,"desc");
+vm.runInContext('var archivePage=1, archivePages=1, archiveQuery="", archiveOrder="'+initialOrder+'", archiveTotal=0, archiveLoading=false, archiveLoadSeq=0; function $(id){return document.getElementById(id);}',context);
 vm.runInContext(archive,context,{filename:"production-archive-tab.js"});
 async function settle() { for(let i=0;i<5;i++) await new Promise(resolve=>setImmediate(resolve)); }
 async function fire(id,type="click",extra={}) {
@@ -73,6 +75,8 @@ async function main() {
   assert.ok(html.indexOf('id="arcPrev"')<html.indexOf('id="arcBody"'));
   assert.ok(html.indexOf('id="arcBody"')<html.indexOf('id="arcPrevBottom"'));
   resetRows(21); rows[0].status="miss"; await context.loadArchive(); synced(1,3,21);
+  assert.match(calls.at(-1).endpoint,/order=desc/);assert.equal(context.window.__arcItems[0].number,21);
+  element("arcOrder").value="asc";await fire("arcOrder","change");synced(1,3,21);assert.match(calls.at(-1).endpoint,/order=asc/);
   const firstRow=element("arcBody").innerHTML.split("</tr>")[0];
   assert.equal((firstRow.match(/<td(?:\s|>)/g)||[]).length,8);
   assert.ok(!firstRow.includes("badge")&&!firstRow.includes("管理 / 纠错"));

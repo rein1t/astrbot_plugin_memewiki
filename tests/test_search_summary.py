@@ -1,4 +1,4 @@
-﻿"""Non-blocking search-archive summary tests (standard library only)."""
+"""Non-blocking search-archive summary tests (standard library only)."""
 from __future__ import annotations
 
 import unittest
@@ -39,11 +39,13 @@ class SearchSummaryTests(unittest.IsolatedAsyncioTestCase):
         evidence = "原文：作品《星际来客》角色小舟的台词。资料网页 https://evidence.invalid/work ，站文发布于2020年。\n## 注意\n旧资料解释仅供参考。"
         provider = _FakeProvider(output)
         self.p._pick_gate_provider = lambda: provider
-        self.assertEqual(await self.p._summarize_search("意外台词", evidence), output)
+        result = await self.p._summarize_search("意外台词", evidence)
+        self.assertTrue(result.startswith(output+"\n\n## 参考链接"))
+        self.assertIn("https://evidence.invalid/work", result)
         request = provider.requests[0]
         prompt = request["prompt"]
         rules = prompt.split("参考词条（仅用于理解，不要写进输出）：", 1)[0]
-        for text in ("梗起源于哪个人物、事件、作品、角色或台词", "作品名本身属于梗起源时应保留", "仅作内部证据", "没有可靠起源就简写「无」", "严格只输出", "不要注意段、免责声明或参考书目", "不展开同名食物", "不是输出格式示例"):
+        for text in ("梗起源于哪个人物、事件、作品、角色或台词", "作品名本身属于梗起源时应保留", "仅作内部证据", "没有可靠起源就简写「无」", "只输出 JSON 对象", "不要注意段、免责声明或参考书目", "不展开同名食物", "不是输出格式示例"):
             self.assertIn(text, rules)
         self.assertIn(evidence, prompt)
         self.assertEqual(request["contexts"], [])
@@ -55,10 +57,11 @@ class SearchSummaryTests(unittest.IsolatedAsyncioTestCase):
         provider = _FakeProvider(output)
         self.p._pick_gate_provider = lambda: provider
         result = await self.p._summarize_search("旧词条", "内部原材料", "只纠正梗起源和梗义", correction={"material":material, "draft":dirty})
-        self.assertEqual(result, output)
+        self.assertTrue(result.startswith(output+"\n\n## 参考链接"))
+        self.assertIn("https://legacy.invalid/page", result)
         prompt = provider.requests[0]["prompt"]
         rules = prompt.split('{"当前词条":', 1)[0]
-        for text in ("来源只写梗起源于哪个人物、事件、作品、角色或台词", "用法只写梗义、使用场景和语气", "来源简写无", "不展开材料不足", "旧正文或草稿中的网站书目、注意或免责声明不是格式示例", "严格只输出 ## 来源 和 ## 用法 两节", "禁止联网"):
+        for text in ("来源只写梗起源于哪个人物、事件、作品、角色或台词", "用法只写梗义、使用场景和语气", "来源简写无", "不展开材料不足", "旧正文或草稿中的网站书目、注意或免责声明不是格式示例", "正文必须包含 ## 来源 和 ## 用法 两节", "禁止联网"):
             self.assertIn(text, rules)
         for conflict in ("来源节标明实际使用的网页标题与URL", "明确说明不能确认", "正文中已有可靠出处应保留"):
             self.assertNotIn(conflict, rules)
@@ -73,7 +76,7 @@ class SearchSummaryTests(unittest.IsolatedAsyncioTestCase):
         provider = _FakeProvider("来源：无\n用法：这个词在群里通常只是随口应一声，没有稳定的梗义。")
         self.p._pick_gate_provider = lambda: provider
         text = await self.p._summarize_search("应声", "搜索结果没有可靠出处")
-        self.assertIn("来源：无", text)
+        self.assertIn("## 来源\n无", text)
 
 
     async def test_archive_summary_uses_llm_when_available(self):

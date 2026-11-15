@@ -120,7 +120,7 @@ class PanelEditMarkupTests(unittest.TestCase):
         script = Path(__file__).with_name("test_archive_editor.js")
         result = subprocess.run([shutil.which("node"), str(script)], capture_output=True, text=True, encoding="utf-8", timeout=20)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("archive editor: 10 scenarios passed", result.stdout)
+        self.assertIn("archive editor: 13 scenarios passed", result.stdout)
 
 
 if __name__ == "__main__":

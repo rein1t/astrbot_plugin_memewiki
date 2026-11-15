@@ -1,0 +1,91 @@
+"""Evidence-bound summary metadata; no network or persistence here."""
+from __future__ import annotations
+import json
+import re
+from .correction_source import public_url, SourceReadError
+
+
+class SummaryDraft(str):
+    def __new__(cls, body, tags=None, keywords=None):
+        obj = super().__new__(cls, body)
+        obj.tags = tags or []
+        obj.keywords = keywords or []
+        return obj
+
+
+def metadata_values(value, label):
+    if not isinstance(value, list) or len(value) > 10:
+        raise ValueError(f"{label}须为最多 10 项的列表")
+    result = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip() or len(item.strip()) > 30 or re.search(r"[\r\n,，<>]", item):
+            raise ValueError(f"{label}每项须为 1–30 字，不含逗号、换行或尖括号")
+        if item.strip() not in result:
+            result.append(item.strip())
+    return result
+
+
+def evidence_links(evidence):
+    result = []
+    for value in re.findall(r"https?://[^\s<>\"'，。；！？、【】「」]+", evidence):
+        try:
+            url = public_url(value.rstrip(").,;!]}）〉》"))
+        except SourceReadError:
+            continue
+        if url not in result:
+            result.append(url)
+    return result[:3]
+
+
+def parse_summary(text, evidence, *, strict=False, allow_legacy=False):
+    tags, keywords, optional_evidence = [], [], {}
+    if text.startswith("{"):
+        try:
+            payload = json.loads(text)
+            text = payload["content_md"]
+            tags = metadata_values(payload.get("tags", []), "标签")
+            keywords = metadata_values(payload.get("keywords", []), "关键词")
+            optional_evidence = payload.get("optional_evidence", {})
+            if not isinstance(optional_evidence, dict):
+                return ""
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return ""
+        if not isinstance(text, str):
+            return ""
+    # Accept the former two-label output, then apply the same section validation.
+    legacy = re.fullmatch(r"来源[：:]([^\n]+)\n用法[：:]([^\n]+)", text.strip())
+    if legacy and allow_legacy:
+        text = "## 来源\n" + legacy[1].strip() + "\n## 用法\n" + legacy[2].strip()
+    # Labels must be grounded in the supplied evidence, never invented to fill slots.
+    tags = [t for t in tags if t.casefold() in evidence.casefold()]
+    keywords = [k for k in keywords if k.casefold() in evidence.casefold()]
+    text = text.strip()
+    if strict:
+        heads = re.findall(r"^##\s*([^\n]+?)\s*$", text, re.M)
+        if heads[:2] != ["来源", "用法"] or len(set(heads)) != len(heads) or any(h not in ("来源", "用法", "常见搭配", "演化") for h in heads):
+            return ""
+        sections = re.split(r"^##\s*([^\n]+?)\s*$", text, flags=re.M)
+        if sections[0].strip():
+            return ""
+        for i in range(1, len(sections), 2):
+            if not sections[i+1].strip():
+                return ""
+        # Optional sections without facts are omitted, not replaced with placeholders.
+        text = "\n".join("## " + sections[i] + "\n" + sections[i+1].strip()
+                         for i in range(1, len(sections), 2)
+                         if sections[i] in ("来源", "用法") or (sections[i+1].strip() not in ("无", "暂无", "未知", "材料不足", "未找到")
+                             and isinstance(optional_evidence.get(sections[i]), str)
+                             and len(optional_evidence[sections[i]].strip()) >= 4
+                             and optional_evidence[sections[i]].strip() in evidence))
+    if len(text) > 1200 or chr(96) * 3 in text:
+        return ""
+    # The model cannot create URLs, even when embedded in a link label or origin.
+    if re.search(r"[a-zA-Z][a-zA-Z0-9+.-]*://|www\.", text):
+        return ""
+    links = evidence_links(evidence)
+    if links:
+        footer = "\n\n## 参考链接\n" + "\n".join(f"- [参考 {i+1}](<{url}>)" for i, url in enumerate(links))
+        if len(text + footer) > 2000:
+            return ""
+        text += footer
+    return SummaryDraft(text, tags, keywords)

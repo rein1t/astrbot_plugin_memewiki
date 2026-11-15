@@ -170,13 +170,13 @@ class ArchiveSourceIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(text,prompt)
         for text in ("导航干扰","推荐干扰","禁止联网或编造来源","仅用已存材料","来源节标明实际使用的网页标题与URL","明确说明不能确认"):
             self.assertNotIn(text,prompt)
-        for text in ("梗起源于哪个人物、事件、作品、角色或台词", "作品名本身属于梗起源时应保留", "网页标题、URL、站名和发布日期仅供内部核验", "严格只输出 ## 来源 和 ## 用法 两节", "不要注意段、免责声明"):
+        for text in ("梗起源于哪个人物、事件、作品、角色或台词", "作品名本身属于梗起源时应保留", "网页标题、URL、站名和发布日期仅供内部核验", "正文必须包含 ## 来源 和 ## 用法 两节", "不要注意段、免责声明"):
             self.assertIn(text,prompt)
         self.assertEqual(len(network.calls),1)
         saved=await self.invoke("_api_archive_save",{"term":"韭菜盒子","hint":result["hint"],"version":result["version"]})
         self.assertEqual(saved["status"],"ok")
-        self.assertEqual(self.p._archive_get("韭菜盒子")["hint"],OUTPUT)
-        self.assertNotIn(URL,self.p._archive_get("韭菜盒子")["hint"])
+        self.assertEqual(self.p._archive_get("韭菜盒子")["hint"],OUTPUT+"\n\n## 参考链接\n- [参考 1](<"+URL+">)")
+        self.assertNotIn(URL,self.p._archive_get("韭菜盒子")["hint"].split("## 参考链接")[0])
         self.assertEqual(self.p._archive_material("韭菜盒子")["raw"],before["raw"])
 
     async def test_command_and_panel_share_same_fetched_prompt_and_permissions(self):
@@ -188,7 +188,7 @@ class ArchiveSourceIntegrationTests(unittest.IsolatedAsyncioTestCase):
             result=await self.command("/梗档案 重整 1 | "+body["direction"])
         self.assertIn("已按纠错方向",result[0][1])
         self.assertEqual(calls[0]["prompt"],calls[1]["prompt"])
-        self.assertEqual(self.p._archive_get("韭菜盒子")["hint"],OUTPUT)
+        self.assertEqual(self.p._archive_get("韭菜盒子")["hint"],OUTPUT+"\n\n## 参考链接\n- [参考 1](<"+URL+">)")
 
     async def test_no_explicit_url_never_reads_page_and_preserves_old_prompt_rules(self):
         self.put("韭菜盒子"); calls=self.provider()
