@@ -8758,6 +8758,56 @@ class MemeWiki(Star):
         text = re.sub(r"\[CQ:[^\]]*\]", " ", text, flags=re.I)
         return re.sub(r"@[^\s@]+", " ", text).strip()
 
+    @staticmethod
+    def _ranking_message_text(event) -> str:
+        """梗榜只信 OneBot 原始群消息的顶层正文，缺失/损坏时不回退。"""
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        if not isinstance(raw, dict) or raw.get("post_type") != "message" or raw.get("message_type") != "group":
+            return ""
+
+        def qq_id(value):
+            if isinstance(value, bool) or not isinstance(value, (int, str)):
+                return ""
+            text = str(value)
+            return str(int(text)) if 0 < len(text) <= 20 and text.isascii() and text.isdecimal() and int(text) > 0 else ""
+
+        uid, sid, gid = (qq_id(raw.get(key)) for key in ("user_id", "self_id", "group_id"))
+        if not uid or not sid or not gid or uid == sid:
+            return ""
+        try:
+            if qq_id(event.get_group_id()) != gid:
+                return ""
+        except Exception:
+            return ""
+        segments = raw.get("message")
+        if not isinstance(segments, list):
+            return ""
+        parts, previous = [], ""
+        for segment in segments:
+            if not isinstance(segment, dict):
+                return ""
+            kind, data = segment.get("type"), segment.get("data")
+            if not isinstance(kind, str) or not kind or not isinstance(data, dict):
+                return ""
+            if kind == "text":
+                value = data.get("text")
+            elif kind == "markdown":
+                # 只收原始段的明确字符串正文，不递归模板、引用或其它元数据。
+                value = data.get("markdown") if "markdown" in data else data.get("content")
+            else:
+                parts.append(" ")
+                previous = ""
+                continue
+            if not isinstance(value, str):
+                return ""
+            # 相邻同类正文延续原文；跨非正文段/正文类型加边界，防拼出新词或数字。
+            if previous != kind:
+                parts.append(" ")
+            parts.append(value)
+            previous = kind
+        text = re.sub(r"\[CQ:[^\]]*\]", " ", "".join(parts), flags=re.I)
+        return re.sub(r"@[^\s@]+", " ", text).strip()
+
     def _ranking_lock(self):
         lock = getattr(self, "_rank_write_lock", None)
         if lock is None:
@@ -9623,7 +9673,7 @@ class MemeWiki(Star):
             # 猜梗局内：群里其它消息一律不统计、不接话，避免插卡和泄题。
             if getattr(self, "_guess", {}).get(scope):
                 return
-            text = self._message_text(event)
+            text = self._ranking_message_text(event)
             if not text or text.startswith("/"):
                 return
             try:

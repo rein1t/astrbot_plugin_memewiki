@@ -96,7 +96,7 @@ def _load_main_probes():
         "_guess_result_spec", "_guess_names", "_guess_top", "_guess_score_save",
         "_guess_entry", "_pick_judge_provider", "_guess_on_message",
         "_quiz_prompt", "_judge_round", "_guess_finish", "_guess_send", "guess_cmd", "_is_self",
-        "prefetch_meme", "_watch_group_message", "_message_text", "_ranking_term_allowed",
+        "prefetch_meme", "_watch_group_message", "_message_text", "_ranking_message_text", "_ranking_term_allowed",
         "_ranking_lock", "_ranking_delete", "_flush_stats_locked", "rank_cmd", "_api_ranking_delete",
         "_recycle_key", "_recycle_keys", "_recycled", "_external_for_term", "_archive_delete",
         "_archive_material", "_archive_summary_commit", "_archive_rewrite", "_archive_save_material",
