@@ -77,7 +77,7 @@ class RankingBufferTests(unittest.TestCase):
         self.assertEqual(hits.get("飞八分钱"), 1)
         self.assertEqual(hits.get("早八"), 2)   # 老八 → 早八，同一词只算一次
 
-    def test_single_alnum_counts_only_when_alone(self):
+    def test_single_digit_and_hanzi_never_count(self):
         self.p._titles = {"6": "a", "飞八分钱": "b", "梗": "c"}
         self.p._titles_cache = None
         self.p._titles_lower_cache = None
@@ -94,13 +94,13 @@ class RankingBufferTests(unittest.TestCase):
         self.p._buffer_ranking("g1", "这个梗我懂")
         self.p._buffer_ranking("g1", "给 批 飞八分钱")
         hits = {term: n for (_scope, term, _day), n in self.p._rank_buffer.items()}
-        self.assertEqual(hits.get("6"), 1)   # 单独发才算
+        self.assertNotIn("6", hits)   # 单数字无论是否独发均不入榜
         self.assertNotIn("梗", hits)
         self.assertNotIn("给", hits)
         self.assertNotIn("批", hits)
         self.assertEqual(hits.get("飞八分钱"), 1)
 
-    def test_ranking_rows_hide_non_wiki_terms_keep_single_alnum(self):
+    def test_ranking_rows_hide_single_digit_and_hanzi_old_data(self):
         self.p._titles = {"6": "a", "飞八分钱": "b", "梗": "c"}
         self.p._titles_cache = None
         self.p._titles_lower_cache = None
@@ -121,9 +121,9 @@ class RankingBufferTests(unittest.TestCase):
         finally:
             conn.close()
         rows, total, terms = self.p._ranking_rows("g1", 7)
-        self.assertEqual([row["term"] for row in rows], ["6", "飞八分钱"])
-        self.assertEqual(total, 103)
-        self.assertEqual(terms, 2)
+        self.assertEqual([row["term"] for row in rows], ["飞八分钱"])
+        self.assertEqual(total, 3)
+        self.assertEqual(terms, 1)
 
     def test_flush_writes_daily_meta_and_group_seen(self):
         self.p._note_group_seen("g1", FakeGroupEvent())

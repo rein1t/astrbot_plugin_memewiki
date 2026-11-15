@@ -122,15 +122,14 @@ class BatchArchiveSummaryTests(unittest.IsolatedAsyncioTestCase):
     async def test_batch_summary_writes_llm_source_and_progress(self):
         captured = []
 
-        async def fake_summary(term, ref):
-            return "来源：贴吧、B 站\n用法：群里用来接梗，遇到离谱操作时发，语气偏调侃。"
+        async def rewrite(term, prompt):
+            captured.append((term, prompt))
+            return True
 
         self.p._archive_summary_rows = lambda: [("词一", "原始搜索摘要")]
-        self.p._summarize_search = fake_summary
-        self.p._archive_put = lambda q, h, s: captured.append((q, h, s)) or True
-        await self.p._run_archive_summary()
-        self.assertEqual(len(captured), 1)
-        self.assertEqual(captured[0][2], "llm")
+        self.p._archive_rewrite = rewrite
+        await self.p._run_archive_summary("仅保留梗义")
+        self.assertEqual(captured, [("词一", "仅保留梗义")])
         self.assertEqual(self.p._archive_summary_state["done"], 1)
         self.assertFalse(self.p._archive_summary_state["running"])
 
@@ -153,13 +152,12 @@ class BatchArchiveSummaryTests(unittest.IsolatedAsyncioTestCase):
     async def test_batch_summary_keeps_original_on_failure(self):
         captured = []
 
-        async def empty_summary(term, ref):
-            return ""
+        async def failed_rewrite(term, prompt):
+            return False
 
         self.p._archive_summary_rows = lambda: [("词二", "原始搜索摘要")]
-        self.p._summarize_search = empty_summary
-        self.p._archive_put = lambda q, h, s: captured.append((q, h, s)) or True
-        await self.p._run_archive_summary()
+        self.p._archive_rewrite = failed_rewrite
+        await self.p._run_archive_summary("仅保留梗义")
         self.assertEqual(captured, [])
         self.assertEqual(self.p._archive_summary_state["failed"], 1)
 

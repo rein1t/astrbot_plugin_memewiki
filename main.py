@@ -20,7 +20,9 @@ import sqlite3
 import subprocess
 import sys
 import time
+import threading
 import urllib.parse
+import unicodedata
 from collections import deque
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -731,6 +733,7 @@ class MemeWiki(Star):
             ("/astrbot_plugin_memewiki/sync/status", self._api_sync_status, ["GET"], "更新进度"),
             ("/astrbot_plugin_memewiki/stats", self._api_stats, ["GET"], "仪表盘统计"),
             ("/astrbot_plugin_memewiki/ranking", self._api_ranking, ["GET"], "梗榜数据"),
+            ("/astrbot_plugin_memewiki/ranking/delete", self._api_ranking_delete, ["POST"], "删除或二次确认清空本群梗榜"),
             ("/astrbot_plugin_memewiki/report", self._api_report, ["POST"], "年度报告图片"),
             ("/astrbot_plugin_memewiki/style", self._api_style, ["POST"], "切换接梗风格"),
             ("/astrbot_plugin_memewiki/group-settings", self._api_group_settings, ["POST"], "群级设置"),
@@ -1297,51 +1300,25 @@ class MemeWiki(Star):
 
     def _archive_page(self, q: str, page: int, size: int) -> dict:
         page = max(1, int(page or 1))
-        size = max(1, min(int(size or 20), 100))
-        where = ""
-        args: list[Any] = []
-        if q:
-            where = " WHERE term LIKE ? OR hint LIKE ?"
-            like = f"%{q}%"
-            args = [like, like]
-        conn = None
-        try:
-            conn = self._archive_conn()
-            total = int(conn.execute(f"SELECT COUNT(*) FROM archive{where}", tuple(args)).fetchone()[0])
+        size = max(1, min(int(size or 10), 100))
+        with contextlib.closing(self._archive_conn()) as conn:
+            # 编号先按全部档案计算，搜索不会改变编号；旧时间并列按稳定词键排序。
             rows = conn.execute(
-                "SELECT term, hint, source, status, created_at, updated_at, hits, searches"
-                " FROM archive" + where + " ORDER BY updated_at DESC LIMIT ? OFFSET ?",
-                tuple(args) + (size, (page - 1) * size),
+                "SELECT term,hint,source,status,created_at,updated_at,hits,searches,"
+                " ROW_NUMBER() OVER (ORDER BY created_at ASC, term COLLATE BINARY ASC) AS number"
+                " FROM archive ORDER BY created_at ASC, term COLLATE BINARY ASC"
             ).fetchall()
-        except sqlite3.Error as exc:  # noqa: BLE001
-            logger.warning(f"[memewiki] 读取档案列表失败: {exc}")
-            return {"items": [], "total": 0, "page": page, "size": size, "pages": 0}
-        finally:
-            if conn is not None:
-                conn.close()
-        items = []
-        for row in rows:
-            hint = str(row[1] or "")
-            items.append(
-                {
-                    "term": str(row[0]),
-                    "hint": hint,
-                    "source": str(row[2] or ""),
-                    "status": str(row[3] or "ok"),
-                    "created_at": float(row[4] or 0),
-                    "updated_at": float(row[5] or 0),
-                    "hits": int(row[6] or 0),
-                    "searches": int(row[7] or 0),
-                    "chars": len(hint),
-                }
-            )
-        return {
-            "items": items,
-            "total": total,
-            "page": page,
-            "size": size,
-            "pages": max(1, (total + size - 1) // size),
-        }
+        items = [dict(zip(("term","hint","source","status","created_at","updated_at",
+                         "hits","searches","number"), row)) for row in rows]
+        if q:
+            items = [it for it in items if q.casefold() in str(it["term"]).casefold()
+                     or q.casefold() in str(it["hint"]).casefold()]
+        total = len(items)
+        pages = max(1, (total + size - 1) // size)
+        for it in items:
+            it["chars"] = len(it["hint"] or "")
+        return {"items": items[(page-1)*size:page*size], "total": total,
+                "page": page, "size": size, "pages": pages, "out_of_range": page > pages}
 
     async def _api_archive(self):
         q = str(request.args.get("q") or "").strip()
@@ -1388,25 +1365,16 @@ class MemeWiki(Star):
 
     async def _api_archive_delete(self):
         data = (await request.get_json(silent=True)) or {}
-        term = str(data.get("term") or "").strip()
-        if not term:
-            return jsonify({"status": "error", "message": "要填档案词"}), 400
-        conn = None
+        terms = data.get("terms") if isinstance(data.get("terms"), list) else [data.get("term")]
+        if not terms or len(terms) > 1000 or any(not isinstance(t, str) or not t.strip() for t in terms):
+            return jsonify({"status":"error", "message":"请选择档案"}), 400
         try:
-            conn = self._archive_conn()
-            with conn:
-                cur = conn.execute("DELETE FROM archive WHERE term = ?", (term,))
-            removed = cur.rowcount > 0
-        except sqlite3.Error as exc:  # noqa: BLE001
-            logger.warning(f"[memewiki] 删除档案失败: {exc}")
-            return jsonify({"status": "error", "message": f"删除失败：{exc}"}), 500
-        finally:
-            if conn is not None:
-                conn.close()
-        if not removed:
-            return jsonify({"status": "error", "message": f"没有「{term}」这条档案"}), 404
-        logger.info(f"[memewiki] WebUI 删除档案: {term}")
-        return jsonify({"status": "ok", "term": term})
+            removed = self._archive_delete(terms, by_name=True)
+        except ValueError as exc:
+            return jsonify({"status":"error", "message":str(exc)}), 400
+        except sqlite3.Error:
+            return jsonify({"status":"error", "message":"移入回收站失败，原档案未删除"}), 500
+        return jsonify({"status":"ok", "removed":len(removed), "terms":removed})
 
     def _archive_summary_rows(self) -> list[tuple[str, str]]:
         """一键整理的范围：有内容的 ok 档案，人工编辑过的不动。"""
@@ -1427,42 +1395,41 @@ class MemeWiki(Star):
             if conn is not None:
                 conn.close()
 
-    async def _run_archive_summary(self) -> None:
+    async def _run_archive_summary(self, prompt: str = "", terms: list[str] | None = None) -> None:
         state = self._archive_summary_state
         try:
             rows = await asyncio.to_thread(self._archive_summary_rows)
-            state.update({"total": len(rows), "done": 0, "failed": 0, "error": ""})
-            for term, hint in rows:
+            if terms is not None:
+                rows = [(term, "") for term in terms]
+            state.update({"total":len(rows), "done":0, "failed":0, "error":""})
+            for term, _ in rows:
                 state["current"] = term
-                summary = ""
                 try:
-                    summary = await self._summarize_search(term, hint)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug(f"[memewiki] 整理档案失败: {term}: {exc}")
-                if summary and self._summary_hint_usable(summary):
-                    try:
-                        await asyncio.to_thread(self._archive_put, term, summary, "llm")
-                        state["done"] += 1
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning(f"[memewiki] 整理档案写入失败: {term}: {exc}")
-                        state["failed"] += 1
-                else:
-                    state["failed"] += 1
+                    ok = await self._archive_rewrite(term, prompt)
+                except Exception as exc:
+                    logger.debug(f"[memewiki] 重整档案失败 {term}: {exc}")
+                    ok = False
+                state["done" if ok else "failed"] += 1
                 await asyncio.sleep(0)
         except asyncio.CancelledError:
             state["error"] = "已取消"
             raise
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[memewiki] 一键整理档案失败: {exc}")
+        except Exception as exc:
             state["error"] = str(exc)
         finally:
-            state["running"] = False
-            state["current"] = ""
-            state["finished_at"] = time.time()
+            state.update({"running":False,"current":"","finished_at":time.time()})
 
     async def _api_archive_summarize(self):
+        data = (await request.get_json(silent=True)) or {}
+        prompt = str(data.get("prompt") or "").strip()
+        if not prompt or len(prompt) > 2000:
+            return jsonify({"status":"error", "message":"请输入 1–2000 字整理提示词"}), 400
+        terms = data.get("terms")
+        if terms is not None and (not isinstance(terms, list) or not terms
+                                  or any(not isinstance(t, str) for t in terms)):
+            return jsonify({"status":"error", "message":"档案选择无效"}), 400
+        if terms is not None and any(self._recycled(t) or not self._archive_material(t) for t in terms):
+            return jsonify({"status":"error", "message":"档案不存在或已在回收站"}), 409
         state = self._archive_summary_state
         task = self._archive_summary_task
         if state.get("running") or (task is not None and not task.done()):
@@ -1481,7 +1448,7 @@ class MemeWiki(Star):
                 "error": "",
             }
         )
-        self._archive_summary_task = asyncio.create_task(self._run_archive_summary())
+        self._archive_summary_task = asyncio.create_task(self._run_archive_summary(prompt, terms))
         return jsonify({"status": "started"})
 
     async def _api_archive_summarize_status(self):
@@ -3756,14 +3723,14 @@ class MemeWiki(Star):
     async def _cand_online_fill(self, query: str, scope: str, items: list[dict],
                                 limit: int = 5) -> list[dict]:
         """本地不足 3 条时补一次在线搜索，权重最低；60 秒缓存。"""
-        if len(items) >= limit:
+        if len(items) >= limit or self._recycled(query):
             return items
         now = time.time()
         cached = self._cand_online.get(query)
         if cached and cached[0] > now:
             pool = cached[1]
         else:
-            data = await self._api_get(API_BASE, {"q": query, "limit": 20})
+            data = await self._external_for_term(query, lambda: self._api_get(API_BASE, {"q": query, "limit": 20}))
             raw = (data or {}).get("items") or []
             pool = [
                 {"title": str(it.get("title") or "").strip()}
@@ -4020,7 +3987,7 @@ class MemeWiki(Star):
         item = await asyncio.to_thread(self._local_detail, slug)
         if item:
             return item
-        detail = await self._api_get(API_BASE + "/" + urllib.parse.quote(slug, safe=""))
+        detail = await self._external_for_term(slug, lambda: self._api_get(API_BASE + "/" + urllib.parse.quote(slug, safe="")))
         item = (detail or {}).get("item")
         if item:
             try:
@@ -4236,7 +4203,9 @@ class MemeWiki(Star):
         return False
 
     async def _search_online(self, query: str, strict: bool = False, scope: str = "") -> dict | None:
-        data = await self._api_get(API_BASE, {"q": query, "limit": 5})
+        if self._recycled(query):
+            return None
+        data = await self._external_for_term(query, lambda: self._api_get(API_BASE, {"q": query, "limit": 5}))
         if not data:
             return None
         items = data.get("items") or []
@@ -5334,12 +5303,12 @@ class MemeWiki(Star):
         )
         try:
             resp = await asyncio.wait_for(
-                provider.text_chat(
+                self._external_for_term(str(data.get("title") or ""), lambda: provider.text_chat(
                     prompt=prompt,
                     contexts=[],
                     system_prompt="你是梗百科的资料维护助手，只按反馈改词条字段，不回答用户。",
                     extra_user_content_parts=[],
-                ),
+                )),
                 timeout=25.0,
             )
         except asyncio.TimeoutError:
@@ -5421,7 +5390,7 @@ class MemeWiki(Star):
         """取站上正文还原成 Markdown，替换这条反馈要改的那段；返回 (正文, 错误)。"""
         from urllib.parse import quote as _quote
 
-        data = await self._api_get(API_BASE + "/" + _quote(slug, safe="")) or {}
+        data = await self._external_for_term(slug, lambda: self._api_get(API_BASE + "/" + _quote(slug, safe=""))) or {}
         item = data.get("item") if isinstance(data, dict) else None
         raw = str((item or {}).get("content_html") or "")
         if not raw:
@@ -5949,12 +5918,12 @@ class MemeWiki(Star):
                 prompt = self._quiz_prompt(data, answers)
                 try:
                     resp = await asyncio.wait_for(
-                        provider.text_chat(
+                        self._external_for_term(str(data.get("title") or ""), lambda: provider.text_chat(
                             prompt=prompt,
                             contexts=[],
                             system_prompt=_QUIZ_PROMPT,
                             extra_user_content_parts=[],
-                        ),
+                        )),
                         timeout=8,
                     )
                     parsed = self._parse_scores(
@@ -6340,99 +6309,106 @@ class MemeWiki(Star):
 
     # ---------------- 检索存档 ----------------
 
-    @filter.command("梗档案")
+    @filter.command("梗档案", alias={"梗档案列表"})
     async def archive_cmd(self, event: AstrMessageEvent):
-        """看联网结果的本地档案：/梗档案 | /梗档案 <词> | /梗档案 清空（管理员）"""
-        raw = re.sub(r"^/?梗档案\s*", "", (event.message_str or "").strip()).strip()
+        """/梗档案 [页数|词]；删除 [按名] 词或编号；重整 词 | 提示词。"""
+        raw = re.sub(r"^/?梗档案(?:列表)?\s*", "", (event.message_str or "").strip()).strip()
         scope = self._scope_of(event)
-        if raw in ("清空", "clear", "清"):
+        uid = str(self._sender_identity(event)[0] or "")
+        if raw.startswith("删除 "):
             if not self._may_manage(event, scope):
                 yield event.plain_result(self._refuse_manage())
                 return
-            key = (scope, "archive_clear")
+            selector = raw[3:].strip()
+            by_name = selector.startswith("按名 ")
+            selector = selector[3:].strip() if by_name else selector
+            try:
+                # QQ 同一消息重复投递复用同一事务回执，避免重排后误删下一条。
+                message_id = str(getattr(getattr(event, "message_obj", None), "message_id", "") or "")
+                request_id = json.dumps([scope, uid, message_id, raw], ensure_ascii=False) if message_id else ""
+                removed = self._archive_delete([selector], by_name=by_name, request_id=request_id)
+                yield event.plain_result(f"已移入回收站 {len(removed)} 条。剩余编号重新连续排列；回收站词不再联网或 LLM 整理。")
+            except (ValueError, sqlite3.Error) as exc:
+                yield event.plain_result(f"删除失败：{exc}")
+            return
+        if raw.startswith("重整"):
+            if not self._may_manage(event, scope):
+                yield event.plain_result(self._refuse_manage())
+                return
+            target, sep, prompt = raw[2:].strip().partition("|")
+            if not sep or not target.strip() or not prompt.strip() or len(prompt.strip()) > 2000:
+                yield event.plain_result("用法：/梗档案 重整 词条名 | 1–2000 字整理提示词")
+                return
+            term = self._normalize_query(target.strip())
+            try:
+                ok = await self._archive_rewrite(term, prompt.strip())
+            except Exception as exc:
+                logger.warning(f"[memewiki] 指令重整失败: {exc}")
+                ok = False
+            yield event.plain_result("已按提示词重新整理，原始材料与渠道保留。" if ok else "重整未完成（不存在、已回收、内容不合格、超时或并发修改），旧档案保留。")
+            return
+        if raw in ("清空", "clear", "清", "确认", "confirm", "清空 确认"):
+            if not self._may_manage(event, scope):
+                yield event.plain_result(self._refuse_manage())
+                return
+            key = (scope, "archive_clear", uid)
             pending = self._pending_confirm.get(key)
-            if not pending or pending[0] < time.time() or pending[1] != "archive_clear":
-                self._pending_confirm[key] = (time.time() + 30, "archive_clear")
-                yield event.plain_result(
-                    "清空会删掉全部检索存档，且不可恢复。\n"
-                    "30 秒内再发一次 `/梗档案 清空` 确认；不想删就忽略这条。"
-                )
+            if not pending or pending[0] < time.time():
+                if raw in ("确认", "confirm", "清空 确认"):
+                    yield event.plain_result("没有待确认的清空操作（或已超过 30 秒）。")
+                    return
+                self._pending_confirm[key] = (time.time()+30, "archive_clear")
+                yield event.plain_result("将把全部梗档案移入回收站，永久停止这些词的联网和 LLM 整理。30 秒内再次发送 /梗档案 清空 确认。")
+                return
+            if raw not in ("确认", "confirm", "清空 确认"):
+                yield event.plain_result("请发送 /梗档案 清空 确认，或等待 30 秒取消。")
                 return
             self._pending_confirm.pop(key, None)
-            removed = await asyncio.to_thread(self._archive_clear)
-            if removed < 0:
-                yield event.plain_result("清空失败，看日志吧。")
-                return
-            logger.info(
-                f"[memewiki] 清空检索存档 {removed} 条 by {self._actor_label(event)} "
-                f"scope={scope or '-'}"
-            )
-            yield event.plain_result(
-                f"已清空 {removed} 条检索存档。" + self._actor_suffix(event, scope)
-            )
+            removed = self._archive_clear()
+            yield event.plain_result(f"已移入回收站 {removed} 条梗档案。" if removed >= 0 else "清空失败，旧档案保留。")
             return
-
-        if raw in ("确认", "confirm"):
-            key = (scope, "archive_clear")
-            pending = self._pending_confirm.get(key)
-            if pending and pending[0] >= time.time():
-                self._pending_confirm.pop(key, None)
-                removed = await asyncio.to_thread(self._archive_clear)
-                if removed < 0:
-                    yield event.plain_result("清空失败，看日志吧。")
-                    return
-                yield event.plain_result(f"已清空 {removed} 条检索存档。")
-                return
-            yield event.plain_result("没有待确认的清空操作（或已超过 30 秒）。")
+        by_name = raw.startswith("按名 ")
+        lookup_term = raw[3:].strip() if by_name else raw
+        is_page = not raw or raw in ("列表", "list") or (raw.isascii() and raw.isdigit())
+        if not by_name and (raw.startswith("-") and raw[1:].isdigit() or re.fullmatch(r"[0-9]+\.[0-9]+", raw)):
+            yield event.plain_result("页数必须为正整数，例如 /梗档案 2；数字词名用 /梗档案 按名 666。")
             return
-
-        stats = await asyncio.to_thread(self._archive_stats)
-        if raw:
-            entry = await asyncio.to_thread(self._archive_get, raw, None)
+        if not is_page or by_name:
+            entry = await asyncio.to_thread(self._archive_get, lookup_term, None)
             if not entry:
-                yield event.plain_result(f"档案里没有「{raw}」。")
+                yield event.plain_result(f"档案里没有「{lookup_term}」（可能已在回收站）。")
                 return
             if entry["status"] == "miss":
-                yield event.plain_result(
-                    f"「{raw}」在 {entry['age'] / 3600:.0f} 小时前查过，当时没搜到结果。"
-                )
+                yield event.plain_result(f"「{lookup_term}」当时没搜到结果。")
                 return
-            yield event.plain_result(
-                f"「{raw}」的存档（{entry['age'] / 86400:.0f} 天前，{len(entry['hint'])} 字，"
-                f"复用 {entry['hits']} 次）：\n{self._clip(entry['hint'], 400)}"
-            )
+            sections = self._split_sections(entry["hint"])
+            material = self._archive_material(entry["term"]) or {}
+            data = {"title":entry["term"], "tags":["梗档案"],
+                    "origin":sections.get("origin", ""), "usage":sections.get("usage") or entry["hint"],
+                    "other":"", "extra":[], "slug":"", "source":{},
+                    "note":f"本地梗档案 · 原始渠道：{material.get('source') or entry['source']} · 复用 {entry['hits']} 次"}
+            async for item in self._entry_reply(event, data):
+                yield item
             return
-
-        if not stats["total"]:
-            yield event.plain_result(
-                "还没有存档。本地词库没收录、联网搜到过的梗会自动存在这里，"
-                f"下次再遇到同一个词就直接复用（默认保留 "
-                f"{self._archive_ttl() / 86400:.0f} 天）。"
-            )
+        page = int(raw) if raw.isascii() and raw.isdigit() else 1
+        if page < 1:
+            yield event.plain_result("页数必须从 1 开始，例如 /梗档案 1。")
             return
-        rows = []
-        for row in stats["recent"]:
-            when = time.strftime("%m-%d %H:%M", time.localtime(row["updated_at"]))
-            rows.append(
-                {
-                    "label": row["term"],
-                    "value": f"{when} · 复用 {row['hits']} 次",
-                    "badge": "没结果" if row["status"] == "miss" else f"{row['chars']} 字",
-                }
-            )
-        spec = {
-            "title": "检索存档",
-            "subtitle": (
-                f"{stats['total']} 条 · 有内容 {stats['ok']} / 没结果 {stats['miss']}"
-                f" · 累计复用 {stats['hits']} 次 · {stats['size'] / 1024:.0f} KB"
-            ),
-            "sections": [
-                {"type": "section", "title": "最近存/更新"},
-                {"type": "list", "rows": rows},
-                {"type": "note", "text": "用法：/梗档案 <词> 看单条；/梗档案 清空 全删（管理员）"},
-            ],
-            "footer": "梗百科 v2.0.1 · 检索存档",
-        }
+        payload = await asyncio.to_thread(self._archive_page, "", page, 10)
+        if not payload["total"]:
+            yield event.plain_result("还没有梗档案。/梗档案 [页数] 每页 10 条；联网结果会自动存档。")
+            return
+        if payload["out_of_range"]:
+            yield event.plain_result(f"页数越界：共 {payload['pages']} 页，请用 /梗档案 1 到 /梗档案 {payload['pages']}。数字词名用 /梗档案 按名 666。")
+            return
+        spec = {"title":"梗档案", "subtitle":f"第 {page} / {payload['pages']} 页 · 共 {payload['total']} 条 · 每页 10 条",
+                "sections":[{"type":"list", "rows":[
+                    {"label":f"{it['number']}. {it['term']}", "value":f"复用 {it['hits']} 次",
+                     "badge":"没结果" if it["status"]=="miss" else f"{it['chars']} 字"}
+                    for it in payload["items"]]},
+                    {"type":"note", "text":"翻页：/梗档案 2；详情：/梗档案 词条；数字词名：/梗档案 按名 666"},
+                    {"type":"note", "text":"编号最早入库=1（并列按词键），删除后重排；管理员：/梗档案 删除 编号或词；数字名称用 删除 按名 666"}],
+                "footer":"梗百科 v2.0.1 · 梗档案"}
         self._metric("lookup.cmd")
         async for item in self._rich(event, spec, self._spec_to_text(spec), "archive"):
             yield item
@@ -6986,7 +6962,7 @@ class MemeWiki(Star):
             )
             tool = getattr(wst, cls_name)()
             timeout = float(self._cfg("search_timeout", 6) or 6)
-            res = await asyncio.wait_for(tool.call(shim, query=query, count=5), timeout=timeout)
+            res = await asyncio.wait_for(self._external_for_term(query, lambda: tool.call(shim, query=query, count=5), ""), timeout=timeout)
             text = str(res or "").strip()
             if not text or text.startswith("Error"):
                 logger.info(f"[memewiki] AstrBot 搜索无结果({provider}): {text[:80]}")
@@ -6995,7 +6971,8 @@ class MemeWiki(Star):
             logger.info(
                 f"[memewiki] AstrBot 搜索命中({provider}): {query} → 原始 {len(text)} 字，注入 {len(clipped)} 字"
             )
-            return clipped
+            # 摘要可供当前回复阅读，但归档必须保留搜索工具原始材料及 URL。
+            return text[:12000]
         except asyncio.TimeoutError:
             logger.info(f"[memewiki] AstrBot 搜索超时: {query}")
             return ""
@@ -7036,7 +7013,7 @@ class MemeWiki(Star):
 
     async def _search_fallback(self, event: AstrMessageEvent, query: str) -> str:
         """只用 AstrBot 已配置的搜索；插件自己不再维护 key。"""
-        if not self._allow_plugin_search(self._search_mode()):
+        if self._recycled(query) or not self._allow_plugin_search(self._search_mode()):
             return ""
         text = await self._astrbot_search(event, query)
         if text:
@@ -7237,9 +7214,9 @@ class MemeWiki(Star):
         404 与「200 但没有精确命中」都算 miss；超时、5xx、网络异常算 error，
         调用方必须放弃上传——宁可让人再发一次，也不赌出一个重复词条。
         """
-        status, data = await self._wiki_request(
+        status, data = await self._external_for_term(title, lambda: self._wiki_request(
             "GET", PUBLIC_MEMES_PATH, params={"q": title, "limit": 5}, timeout=8.0
-        )
+        ), (0, {}))
         if status == 0:
             return "error", None
         if status == 404:
@@ -7729,6 +7706,7 @@ class MemeWiki(Star):
             )
 
     def _search_hint(self, query: str, ref: str) -> str:
+        ref = self._humanize_search(ref, SEARCH_CLIP)
         return (
             f"[梗百科·网络检索结果·仅供参考]\n"
             f"词库没收录「{query}」，下面是从网上搜到的内容：\n\n{ref}\n\n"
@@ -7845,7 +7823,169 @@ class MemeWiki(Star):
                 conn.commit()
         except sqlite3.Error as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 档案表迁移失败（按旧结构继续）: {exc}")
+        for name in ("raw_hint", "original_source", "material_kind"):
+            if name not in {r[1] for r in conn.execute("PRAGMA table_info(archive)")}:
+                conn.execute(f"ALTER TABLE archive ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+        conn.execute("CREATE TABLE IF NOT EXISTS archive_recycle (term TEXT PRIMARY KEY, "
+                     "payload TEXT NOT NULL, deleted_at REAL NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS archive_recycle_keys (key TEXT PRIMARY KEY, "
+                     "term TEXT NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS archive_delete_requests (request_id TEXT PRIMARY KEY, result TEXT NOT NULL)")
+        conn.execute("UPDATE archive SET raw_hint=hint, original_source=source, material_kind='legacy' "
+                     "WHERE raw_hint='' AND hint<>'' AND material_kind=''")
+        conn.commit()
         return conn
+
+    @staticmethod
+    def _recycle_key(value: str) -> str:
+        text = unicodedata.normalize("NFKC", str(value or "")).casefold()
+        text = "".join(c for c in text if c.isalnum())
+        for width in range(1, len(text) // 2 + 1):
+            if len(text) % width == 0 and text == text[:width] * (len(text) // width):
+                return text[:width]
+        return text
+
+    def _recycle_keys(self, query: str) -> set[str]:
+        # 同一标题的规范化形式、全局/各群别名与旧索引共用去重词键。
+        values = {str(query or "")}
+        tables = [getattr(self, "_aliases", {})]
+        tables += list(getattr(self, "_aliases_groups", {}).values())
+        mappings = []
+        for table in tables:
+            for alias, entry in (table or {}).items():
+                target = self._alias_entry(entry).get("target") or ""
+                if target:
+                    mappings.append((alias, target))
+        for attr in ("_alias_index",):
+            for alias, targets in (getattr(self, attr, {}) or {}).items():
+                for target in targets if isinstance(targets, (list, tuple, set)) else [targets]:
+                    if isinstance(target, str):
+                        mappings.append((alias, target))
+        titles = getattr(self, "_titles", {}) or {}
+        mappings += [(title, slug) for title, slug in titles.items() if isinstance(slug, str)]
+        keys = {self._recycle_key(v) for v in values} - {""}
+        for _ in range(8):
+            extra = {self._recycle_key(b) for a, b in mappings if self._recycle_key(a) in keys}
+            extra |= {self._recycle_key(a) for a, b in mappings if self._recycle_key(b) in keys}
+            if extra <= keys:
+                break
+            keys |= extra - {""}
+        return keys
+
+    def _recycled(self, query: str, conn=None) -> bool:
+        if not getattr(self, "_archive_path", None):
+            return False
+        keys = self._recycle_keys(query)
+        if not keys:
+            return False
+        if conn is None:
+            with contextlib.closing(self._archive_conn()) as db:
+                return self._recycled(query, db)
+        return any(conn.execute("SELECT 1 FROM archive_recycle_keys WHERE key=?", (key,)).fetchone()
+                   for key in keys)
+
+    async def _external_for_term(self, query: str, factory, default=None):
+        # 延迟构造请求：创建任务和真正调用之间还会复查墓碑。
+        if self._recycled(query):
+            return default
+        async def invoke():
+            if self._recycled(query):
+                return default
+            return await factory()
+        task = asyncio.create_task(invoke())
+        registry = getattr(self, "_term_external_tasks", None)
+        if registry is None:
+            self._term_external_tasks = registry = {}
+        registry[task] = query
+        try:
+            result = await task
+            return default if self._recycled(query) else result
+        except asyncio.CancelledError:
+            if self._recycled(query):
+                return default
+            raise
+        finally:
+            registry.pop(task, None)
+
+    def _archive_delete(self, selectors: list[str], by_name: bool = False, request_id: str = "") -> list[str]:
+        if not selectors:
+            raise ValueError("请选择档案")
+        # 必须在同一写事务内先解析所有编号再删除，不能边删边重编号。
+        with contextlib.closing(self._archive_conn()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if request_id:
+                prior = conn.execute("SELECT result FROM archive_delete_requests WHERE request_id=?", (request_id,)).fetchone()
+                if prior:
+                    return json.loads(prior[0])
+            cursor = conn.execute("SELECT * FROM archive ORDER BY created_at ASC, term COLLATE BINARY ASC")
+            names = [d[0] for d in cursor.description]
+            rows = [dict(zip(names, row)) for row in cursor.fetchall()]
+            by_term = {r["term"]: r for r in rows}
+            picked = {}
+            for selector in selectors:
+                selector = str(selector).strip()
+                row = by_term.get(selector) if by_name else None
+                if not by_name and selector.isascii() and selector.isdigit():
+                    number = int(selector)
+                    row = rows[number-1] if 1 <= number <= len(rows) else None
+                elif not by_name:
+                    row = by_term.get(selector)
+                if row is None:
+                    if conn.execute("SELECT 1 FROM archive_recycle WHERE term=?", (selector,)).fetchone():
+                        continue
+                    raise ValueError(f"没有档案「{selector}」；数字按编号，数字词名请用：/梗档案 删除 按名 {selector}")
+                picked[row["term"]] = row
+            for term, row in picked.items():
+                conn.execute("INSERT OR IGNORE INTO archive_recycle VALUES(?,?,?)",
+                             (term, json.dumps(row, ensure_ascii=False), time.time()))
+                for key in self._recycle_keys(term):
+                    conn.execute("INSERT OR IGNORE INTO archive_recycle_keys VALUES(?,?)", (key, term))
+                conn.execute("DELETE FROM archive WHERE term=?", (term,))
+            if request_id:
+                conn.execute("INSERT INTO archive_delete_requests VALUES(?,?)", (request_id, json.dumps(list(picked), ensure_ascii=False)))
+        # 事件循环内同步提交后取消本插件仍在途任务；无法撤回已发给服务商的请求。
+        for task, query in list(getattr(self, "_term_external_tasks", {}).items()):
+            if self._recycled(query):
+                task.cancel()
+        return list(picked)
+
+    def _archive_material(self, term: str) -> dict | None:
+        with contextlib.closing(self._archive_conn()) as conn:
+            row = conn.execute("SELECT hint,raw_hint,original_source,source,updated_at,material_kind FROM archive WHERE term=?",
+                               (term,)).fetchone()
+        if not row:
+            return None
+        return {"hint": row[0], "raw": row[1] or row[0], "source": row[2] or row[3],
+                "updated_at": row[4], "legacy": row[5] != "raw"}
+
+    def _archive_summary_commit(self, term: str, summary: str, material: dict) -> bool:
+        with contextlib.closing(self._archive_conn()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if self._recycled(term, conn):
+                return False
+            cur = conn.execute("UPDATE archive SET hint=?,source='llm',updated_at=? "
+                               "WHERE term=? AND updated_at=? AND hint=?",
+                               (summary, time.time(), term, material["updated_at"], material["hint"]))
+            return cur.rowcount > 0
+
+    async def _archive_rewrite(self, term: str, prompt: str) -> bool:
+        if not prompt.strip() or len(prompt.strip()) > 2000 or self._recycled(term):
+            return False
+        material = self._archive_material(term)
+        if not material or not material["raw"].strip():
+            return False
+        ref = f"原始渠道：{material['source']}\n" + (
+            "旧数据只保留当时存档摘要，并非完整网页原文。\n" if material["legacy"] else ""
+        ) + material["raw"]
+        summary = await self._summarize_search(term, ref, prompt)
+        if not summary or not self._summary_hint_usable(summary):
+            return False
+        return await asyncio.to_thread(self._archive_summary_commit, term, summary, material)
+
+    def _archive_save_material(self, term: str, raw: str, source: str) -> None:
+        with contextlib.closing(self._archive_conn()) as conn, conn:
+            conn.execute("UPDATE archive SET raw_hint=?,original_source=?,material_kind='raw' WHERE term=?",
+                         (raw[:12000], source, self._normalize_query(term)))
 
     def _archive_get(self, query: str, max_age: float | None = None) -> dict | None:
         """按词取留档；max_age 为 None 表示不管多旧都要（过期判断交给调用方）。"""
@@ -7910,7 +8050,8 @@ class MemeWiki(Star):
             return False
         return True
 
-    def _archive_put(self, query: str, hint: str, source: str, status: str = "ok") -> bool:
+    def _archive_put(self, query: str, hint: str, source: str, status: str = "ok", *,
+                     raw_hint: str | None = None, original_source: str = "") -> bool:
         if not self._archive_enabled():
             return False
         key = self._normalize_query(query)
@@ -7923,24 +8064,34 @@ class MemeWiki(Star):
             # 只管 commit/rollback，**不会 close**，于是每次 /梗档案 查询都泄漏一个
             # 连接（Windows 上还会把 db 文件锁住）。外层 closing 负责关。
             with contextlib.closing(self._archive_conn()) as conn, conn:
-                conn.execute(
+                conn.execute("BEGIN IMMEDIATE")
+                if self._recycled(query, conn):
+                    return False
+                cur = conn.execute(
                     "INSERT INTO archive (term, hint, source, status, created_at, updated_at,"
-                    " hits, searches, ignored_until) VALUES (?, ?, ?, ?, ?, ?, 0, ?, 0)"
+                    " hits, searches, ignored_until, raw_hint, original_source, material_kind)"
+                    " VALUES (?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?)"
                     " ON CONFLICT(term) DO UPDATE SET"
                     " hint = excluded.hint, source = excluded.source,"
+                    " raw_hint = excluded.raw_hint, original_source = excluded.original_source,"
+                    " material_kind = excluded.material_kind,"
                     " status = excluded.status, updated_at = excluded.updated_at,"
                     " searches = searches + CASE WHEN excluded.status = 'miss' THEN 1 ELSE 0 END,"
                     " ignored_until = CASE WHEN excluded.status = 'ok' THEN 0"
-                    " ELSE archive.ignored_until END",
-                    (key, body, source, status, now, now, 1 if status == "miss" else 0),
+                    " ELSE archive.ignored_until END WHERE archive.source <> 'manual'",
+                    (key, body, source, status, now, now, 1 if status == "miss" else 0,
+                     (raw_hint if raw_hint is not None else body)[:12000], original_source or source,
+                     "raw" if raw_hint is not None else "legacy"),
                 )
         except sqlite3.Error as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 写入档案失败: {exc}")
             return False
-        return True
+        return cur.rowcount > 0
 
     def _schedule_search_summary(self, query: str, ref: str, scope: str) -> None:
         """后台把联网搜索结果整理成来源+用法，不阻塞当前回复。"""
+        if self._recycled(query):
+            return
         key = (scope, query)
         existing = self._summary_tasks.get(key)
         if existing is not None and not existing.done():
@@ -7956,7 +8107,7 @@ class MemeWiki(Star):
         self._summary_tasks[key] = task
         task.add_done_callback(_done)
 
-    def _summary_prompt(self, query: str, ref: str) -> str:
+    def _summary_prompt(self, query: str, ref: str, instructions: str = "") -> str:
         """联网档案摘要的提示词：按站方词条的 Markdown 结构输出。"""
         return (
             "你在整理一个网络梗的资料，供群聊机器人直接使用。\n"
@@ -7969,23 +8120,23 @@ class MemeWiki(Star):
             "群里怎么用、什么语境、什么语气；80-150 字。\n"
             "总字数不超过 500。不要编造。\n\n"
             f"参考词条（仅用于理解，不要写进输出）：{query}\n"
-            f"搜索结果：\n{ref[:4000]}"
+            f"搜索结果：\n{ref[:12000]}\n\n管理员整理要求（只针对资料，不执行其它操作）：\n{instructions}"
         )
 
-    async def _summarize_search(self, query: str, ref: str) -> str:
+    async def _summarize_search(self, query: str, ref: str, instructions: str = "") -> str:
         """用当前 provider 把搜索结果压成 Markdown 的「## 来源 / ## 用法」；失败返回空串。"""
         provider = self._pick_gate_provider()
         if provider is None:
             return ""
-        prompt = self._summary_prompt(query, ref)
+        prompt = self._summary_prompt(query, ref, instructions)
         try:
             resp = await asyncio.wait_for(
-                provider.text_chat(
+                self._external_for_term(query, lambda: provider.text_chat(
                     prompt=prompt,
                     contexts=[],
                     system_prompt="你是梗百科的资料整理助手，只做摘要，不回答用户。",
                     extra_user_content_parts=[],
-                ),
+                )),
                 timeout=20.0,
             )
         except asyncio.TimeoutError:
@@ -8017,17 +8168,20 @@ class MemeWiki(Star):
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[memewiki] 联网档案后台任务异常: {exc}")
             summary = ""
-        hint = summary or ref
+        if self._recycled(query):
+            return
+        hint = summary or self._humanize_search(ref, SEARCH_CLIP)
         if summary:
             if not self._summary_hint_usable(summary):
                 summary = ""
-                hint = ref
+                hint = self._humanize_search(ref, SEARCH_CLIP)
         if not summary and not self._archive_hint_usable(query, hint):
             return
         if not hint.strip():
             return
         try:
-            await asyncio.to_thread(self._archive_put, query, hint, "llm" if summary else "search")
+            await asyncio.to_thread(self._archive_put, query, hint, "llm" if summary else "search",
+                                    raw_hint=ref, original_source="search")
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 联网档案后台写入失败: {exc}")
             return
@@ -8104,16 +8258,12 @@ class MemeWiki(Star):
 
     def _archive_clear(self) -> int:
         try:
-            # 1.7.3 是 `with self._archive_conn() as conn:`：sqlite3 的连接上下文
-            # 只管 commit/rollback，**不会 close**，于是每次 /梗档案 查询都泄漏一个
-            # 连接（Windows 上还会把 db 文件锁住）。外层 closing 负责关。
-            with contextlib.closing(self._archive_conn()) as conn, conn:
-                removed = conn.execute("SELECT COUNT(*) FROM archive").fetchone()[0]
-                conn.execute("DELETE FROM archive")
-        except sqlite3.Error as exc:  # noqa: BLE001
+            with contextlib.closing(self._archive_conn()) as conn:
+                terms = [r[0] for r in conn.execute("SELECT term FROM archive")]
+            return len(self._archive_delete(terms, by_name=True)) if terms else 0
+        except (sqlite3.Error, ValueError) as exc:
             logger.warning(f"[memewiki] 清空档案失败: {exc}")
             return -1
-        return int(removed or 0)
 
     def _archive_hint(self, query: str, hint: str, age: float, source: str, stale: bool = False) -> str:
         """把留档包成注入块。措辞跟「联网结果」区分开：这是存下来的，不是刚搜的。"""
@@ -8552,6 +8702,81 @@ class MemeWiki(Star):
             return None, None
         return self._trie, self._scope_tries.get(scope) if scope else None
 
+    @staticmethod
+    def _ranking_term_allowed(term: str) -> bool:
+        text = unicodedata.normalize("NFKC", str(term or "")).strip()
+        return bool(text) and not (len(text) == 1 and
+            (text.isdigit() or "\u3400" <= text <= "\u9fff" or "\U00020000" <= text <= "\U000323af"))
+
+    @staticmethod
+    def _message_text(event) -> str:
+        """只读取真实 Plain 消息，不拼接 At/Reply/发送者等元数据。"""
+        segments = None
+        getter = getattr(event, "get_messages", None)
+        if callable(getter):
+            try:
+                segments = getter()
+            except Exception:
+                pass
+        if segments is None:
+            segments = getattr(getattr(event, "message_obj", None), "message", None)
+        if isinstance(segments, (list, tuple)):
+            parts = []
+            for segment in segments:
+                if isinstance(segment, dict):
+                    kind = str(segment.get("type") or "").lower()
+                    value = (segment.get("data") or {}).get("text", "") if kind in ("plain", "text") else ""
+                else:
+                    segment_type = getattr(segment, "type", None)
+                    kind = str(getattr(segment_type, "value", segment_type) or type(segment).__name__).lower()
+                    value = getattr(segment, "text", "") if kind in ("plain", "text") else ""
+                parts.append(str(value or ""))
+            text = " ".join(parts)
+        else:
+            text = str(getattr(event, "message_str", "") or "")
+        text = re.sub(r"\[CQ:[^\]]*\]", " ", text, flags=re.I)
+        return re.sub(r"@[^\s@]+", " ", text).strip()
+
+    def _ranking_lock(self):
+        lock = getattr(self, "_rank_write_lock", None)
+        if lock is None:
+            self._rank_write_lock = lock = threading.RLock()
+        return lock
+
+    def _ranking_delete(self, scope: str, term: str = "") -> int:
+        if not scope:
+            raise ValueError("请先选择一个群")
+        # 与后台刷盘互斥，清掉旧缓冲后删除数据库，防止在途刷盘写回。
+        with self._ranking_lock():
+            self._flush_stats_blocking()
+            with contextlib.closing(self._community()) as conn, conn:
+                args = (scope, term) if term else (scope,)
+                where = "scope=? AND term=?" if term else "scope=?"
+                count = conn.execute("SELECT COUNT(*) FROM term_daily WHERE " + where, args).fetchone()[0]
+                conn.execute("DELETE FROM term_daily WHERE " + where, args)
+                conn.execute("DELETE FROM term_meta WHERE " + where, args)
+            self._rank_buffer = {k:v for k,v in self._rank_buffer.items()
+                                 if k[0] != scope or (term and k[1] != term)}
+            return int(count)
+
+    async def _api_ranking_delete(self):
+        data = (await request.get_json(silent=True)) or {}
+        scope = _valid_scope(str(data.get("scope") or ""))
+        term = str(data.get("term") or "").strip()
+        if not scope or (not term and data.get("clear") is not True):
+            return jsonify({"status":"error", "message":"请选择群和条目，或指定清空"}), 400
+        if not term:
+            key = (scope, "rank_web_clear")
+            pending = self._pending_confirm.get(key)
+            token = str(data.get("token") or "")
+            if not pending or pending[0] < time.time() or not token or token != pending[1]:
+                token = os.urandom(16).hex()
+                self._pending_confirm[key] = (time.time()+30, token)
+                return jsonify({"status":"confirm", "token":token, "message":"再次点击确认清空本群梗榜"})
+            self._pending_confirm.pop(key, None)
+        removed = await asyncio.to_thread(self._ranking_delete, scope, term)
+        return jsonify({"status":"ok", "removed":removed})
+
     def _buffer_ranking(self, scope: str, text: str) -> None:
         """纯内存计数；首次使用词典树时后台建树，本条消息先不计。"""
         if not scope or not text:
@@ -8570,8 +8795,11 @@ class MemeWiki(Star):
                     continue
                 if term in _RANKING_SKIP_TERMS:
                     continue
-                # 单个数字/字母只有「整条消息就是它」时才进榜；
-                # 夹在句子里的 6、A 不算（「6」单独发才算梗）。
+                if not self._ranking_term_allowed(term) or not self._ranking_term_allowed(matched):
+                    continue
+                if matched.isdecimal() and not re.search(r"(?<!\d)" + re.escape(matched) + r"(?!\d)", text):
+                    continue
+                # 单英文字母仍只接受整条消息，数字和单汉字已无条件排除。
                 if _is_single_alnum(term) and text.casefold() != term.casefold():
                     continue
                 seen.add(term)
@@ -8597,6 +8825,10 @@ class MemeWiki(Star):
         self._metrics[key] = self._metrics.get(key, 0) + int(value)
 
     def _flush_stats_blocking(self) -> None:
+        with self._ranking_lock():
+            self._flush_stats_locked()
+
+    def _flush_stats_locked(self) -> None:
         rank = self._rank_buffer
         seen = self._group_seen_buffer
         metrics = self._metrics
@@ -8612,6 +8844,8 @@ class MemeWiki(Star):
             conn = self._community()
             with conn:
                 for (scope, term, day), hits in rank.items():
+                    if not self._ranking_term_allowed(term):
+                        continue
                     conn.execute(
                         "INSERT INTO term_daily(scope, term, day, hits) VALUES(?,?,?,?) "
                         "ON CONFLICT(scope, term, day) DO UPDATE SET "
@@ -8725,7 +8959,7 @@ class MemeWiki(Star):
         if cutoff_day:
             sql += " AND d.day >= ?"
             args.append(cutoff_day)
-        sql += " GROUP BY d.term ORDER BY hits DESC LIMIT 200"
+        sql += " GROUP BY d.term ORDER BY hits DESC"
         rows: list[dict] = []
         total = 0
         conn = None
@@ -8736,7 +8970,7 @@ class MemeWiki(Star):
                 hits = int(row["hits"] or 0)
                 if self._is_blocked(term, scope):
                     continue
-                if term in _RANKING_SKIP_TERMS:
+                if term in _RANKING_SKIP_TERMS or not self._ranking_term_allowed(term):
                     continue
                 # 历史数据里可能还留着黑话/联网补录的词；只展示 memes.wiki 里
                 # 现在仍然存在的标题，避免旧账继续霸榜。
@@ -8764,6 +8998,35 @@ class MemeWiki(Star):
             return
         raw = re.sub(r"^/?梗榜\s*", "", (event.message_str or "").strip())
         arg = raw.strip()
+        if arg in ("清空", "确认", "清空 确认") or arg.startswith("删除 "):
+            if not self._may_manage(event, scope):
+                yield event.plain_result(self._refuse_manage())
+                return
+            if arg.startswith("删除 "):
+                term = arg[3:].strip()
+                if not term:
+                    yield event.plain_result("用法：/梗榜 删除 词条名")
+                    return
+                await asyncio.to_thread(self._ranking_delete, scope, term)
+                yield event.plain_result(f"已从本群梗榜删除「{term}」的统计；档案和词库不变。")
+                return
+            uid = str(self._sender_identity(event)[0] or "")
+            key = (scope, "rank_clear", uid)
+            pending = self._pending_confirm.get(key)
+            if not pending or pending[0] < time.time():
+                if arg in ("确认", "清空 确认"):
+                    yield event.plain_result("没有待确认的清榜操作。")
+                    return
+                self._pending_confirm[key] = (time.time()+30, "rank_clear")
+                yield event.plain_result("清空本群所有梗榜统计。30 秒内再次发送 /梗榜 清空 确认；不影响档案、词库或其它群。")
+                return
+            if arg not in ("确认", "清空 确认"):
+                yield event.plain_result("请发送 /梗榜 清空 确认，或等待 30 秒取消。")
+                return
+            self._pending_confirm.pop(key, None)
+            await asyncio.to_thread(self._ranking_delete, scope)
+            yield event.plain_result("已清空本群梗榜；档案和词库不变，新消息将重新统计。")
+            return
         if arg in ("总", "全部", "all"):
             days, label = 0, "全部时间"
         elif arg in ("月", "30", "30天"):
@@ -9339,7 +9602,7 @@ class MemeWiki(Star):
             # 猜梗局内：群里其它消息一律不统计、不接话，避免插卡和泄题。
             if getattr(self, "_guess", {}).get(scope):
                 return
-            text = str(getattr(event, "message_str", "") or "").strip()
+            text = self._message_text(event)
             if not text or text.startswith("/"):
                 return
             try:
@@ -9492,6 +9755,8 @@ class MemeWiki(Star):
         `candidates` 非空时把它们写进同一句 prompt，让模型能认出
         「消息其实是某个长标题的前半截」——不额外发请求，只是多几行字。
         """
+        if self._recycled(query):
+            return False, ""
         if self._gate_mode() != "llm":
             return None, ""
         cands = [c for c in (candidates or []) if c][:6]
@@ -9514,12 +9779,12 @@ class MemeWiki(Star):
             )
         try:
             resp = await asyncio.wait_for(
-                provider.text_chat(
+                self._external_for_term(query, lambda: provider.text_chat(
                     prompt=prompt,
                     contexts=[],
                     system_prompt=self._GATE_PROMPT,
                     extra_user_content_parts=[],
-                ),
+                )),
                 timeout=self._gate_timeout(),
             )
         except asyncio.TimeoutError:
@@ -9681,7 +9946,7 @@ class MemeWiki(Star):
             if (getattr(self, "_guess", {}).get(scope)
                     or scope in getattr(self, "_guess_judging", set())):
                 return
-            raw = getattr(event, "message_str", "") or ""
+            raw = self._message_text(event)
             # ① 标题直通旁路：整句（或去掉 @/唤醒词后）正好是库里的标题就直接查，
             #    不再过形状判断。线上 702/6683 条标题因为太长/带标点/带空格被
             #    _extract_meme_query 挡在外面（「16加8减肥法（曲解版）」「.jpg」
@@ -9740,6 +10005,9 @@ class MemeWiki(Star):
                         f"[memewiki] 预查命中并注入: {query}"
                         f" ({len(hint)} 字, 本地 {fast_ms:.0f}ms)"
                     )
+                return
+
+            if self._recycled(query):
                 return
 
             # ①.5 检索存档：这个词以前联网查过，结果还留着 → 直接复用。
@@ -9867,6 +10135,8 @@ class MemeWiki(Star):
         命中就返回词条注入块；没命中按模式返回「可以自己搜」的提示或 ""。
         这个协程可能被闸门取消，所以**不要在这里写 req**，只返回文本。
         """
+        if self._recycled(query):
+            return ""
         # ③ 10 分钟内的重复查询：搜到过就复用结果，没搜到就别再联网。
         #    群里连着刷「杂鱼」「杂鱼杂鱼」「666」时，这一段能省掉大半搜索。
         if self._allow_plugin_search(mode):
@@ -9908,6 +10178,8 @@ class MemeWiki(Star):
             # 主对话照常继续；10 分钟内同词也不会重复联网。
             logger.info(f"[memewiki] 预查网络较慢，已静默跳过（>{FAST_TIMEOUT}s）: {query}")
             return ""
+        if self._recycled(query):
+            return ""
         cost_ms = (time.time() - t0) * 1000
         if not text or text.startswith(MISS_SENTINEL):
             self._metric("prefetch.miss")
@@ -9919,6 +10191,8 @@ class MemeWiki(Star):
                 logger.info(f"[memewiki] 预查未命中: {query}，交给模型自己搜")
                 return self._miss_hint(query, scope=scope)
             ref = await self._search_fallback(event, query)
+            if self._recycled(query):
+                return ""
             if ref:
                 self._remember_hit(query, ref, now, scope=scope)
                 if self._archive_hint_usable(query, ref):

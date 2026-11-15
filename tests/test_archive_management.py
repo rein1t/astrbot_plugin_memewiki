@@ -1,0 +1,335 @@
+"""卡30：真实生产函数、临时SQLite和离线provider。"""
+from __future__ import annotations
+import asyncio
+import contextlib
+import enum
+import json
+import sqlite3
+import sys
+import types
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest import mock
+from test_main_regression import Probe
+from test_ranking import _new_probe
+
+SUMMARY = "## 来源\n来自讨论区的谐音玩笑，后来在群聊和视频评论中扩散。\n## 用法\n遇到离谱操作时用来调侃，适合熟人之间接梗，不应将无关资讯当成梗义。"
+class Event:
+    def __init__(self, text, admin=True, uid="u1", scope="g1"):
+        self.message_str, self.admin, self.uid, self.scope = text, admin, uid, scope
+        self.unified_msg_origin = scope
+    def is_admin(self): return self.admin
+    def plain_result(self, text): return ("text", text)
+    def image_result(self, path): return ("image", path)
+class Request:
+    def __init__(self, data=None, args=None): self.data, self.args = data or {}, args or {}
+    async def get_json(self, **kw): return self.data
+def route(method, data=None, args=None):
+    return mock.patch.dict(method.__globals__, {"request":Request(data,args), "jsonify":lambda value:value})
+async def collect(generator): return [item async for item in generator]
+
+class ArchiveManagementTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="mw-card30-")
+        self.p = _new_probe(Path(self.tmp.name))
+        p = self.p
+        p._archive_path = Path(self.tmp.name)/"archive.db"
+        p._archive_summary_state, p._archive_summary_task = {}, None
+        p._summary_tasks, p._pending_confirm = {}, {}
+        p._titles, p._aliases, p._aliases_groups, p._alias_index = {}, {}, {}, {}
+        p._title_exists = lambda word: word in p._titles
+        p._scope_of = lambda event:event.scope
+        p._sender_identity = lambda event:(event.uid,"user")
+        p.config = {"archive_enable":True,"manage_admin_only":True,"reply_mode":"text"}
+        p._setting = lambda scope,key,fallback=None:p.config.get(key,fallback)
+        p._group_setting = lambda scope,key,fallback=None:p.config.get(key,fallback)
+        p._is_blocked = lambda *a,**k:False
+    async def asyncTearDown(self):
+        for task in self.p._summary_tasks.values(): task.cancel()
+        if self.p._archive_summary_task: await self.p._archive_summary_task
+        self.tmp.cleanup()
+    def put(self, term, hint=SUMMARY): self.assertTrue(self.p._archive_put(term,hint,"search"))
+    def sql(self, query, params=()):
+        with contextlib.closing(self.p._archive_conn()) as conn, conn:
+            return conn.execute(query,params).fetchall()
+    async def command(self, text, **kw): return await collect(self.p.archive_cmd(Event(text,**kw)))
+    async def test_legacy_migration_recycle_payload_and_restart(self):
+        with sqlite3.connect(self.p._archive_path) as conn:
+            conn.execute("CREATE TABLE archive(term TEXT PRIMARY KEY,hint TEXT,source TEXT,status TEXT,created_at REAL,updated_at REAL,hits INTEGER)")
+            conn.execute("INSERT INTO archive VALUES(?,?,?,?,?,?,?)",("旧档案",SUMMARY,"search","ok",1,2,8))
+        first = self.p._archive_page("",1,10)["items"][0]
+        self.assertEqual((first["number"],first["hits"],first["created_at"]),(1,8,1))
+        self.assertTrue(self.p._archive_material("旧档案")["legacy"])
+        self.p._archive_delete(["旧档案"],by_name=True)
+        payload = json.loads(self.sql("SELECT payload FROM archive_recycle")[0][0])
+        self.assertEqual((payload["hint"],payload["raw_hint"],payload["original_source"],payload["hits"]),(SUMMARY,SUMMARY,"search",8))
+        other = _new_probe(Path(self.tmp.name))
+        other._archive_path = self.p._archive_path
+        self.assertTrue(other._recycled("旧档案"))
+        self.assertFalse(other._archive_put("旧档案","不能写回","search"))
+    async def test_numbering_page_tail_search_and_batch_snapshot(self):
+        for n in range(21): self.put(f"词{n:02}")
+        self.sql("UPDATE archive SET created_at=10,updated_at=99")
+        first,tail = self.p._archive_page("",1,10),self.p._archive_page("",3,10)
+        self.assertEqual((first["pages"],len(first["items"]),tail["items"][0]["number"]),(3,10,21))
+        self.assertTrue(self.p._archive_page("",4,10)["out_of_range"])
+        self.assertEqual(self.p._archive_page("词10",1,10)["items"][0]["number"],11)
+        self.assertEqual(self.p._archive_delete(["1","3"]),["词00","词02"])
+        left = self.p._archive_page("",1,10)["items"]
+        self.assertEqual([(r["number"],r["term"]) for r in left[:2]],[(1,"词01"),(2,"词03")])
+    async def test_number_delete_replayed_message_remains_idempotent_after_restart(self):
+        self.put("甲词"); self.put("乙词")
+        event = Event("/梗档案 删除 1")
+        event.message_obj = NS(message_id="qq-message-123")
+        await collect(self.p.archive_cmd(event))
+        await collect(self.p.archive_cmd(event))
+        self.assertEqual([r["term"] for r in self.p._archive_page("",1,10)["items"]],["乙词"])
+        restarted = _new_probe(Path(self.tmp.name))
+        restarted._archive_path = self.p._archive_path
+        key = json.dumps(["g1","u1","qq-message-123","删除 1"],ensure_ascii=False)
+        self.assertEqual(restarted._archive_delete(["1"],request_id=key),["甲词"])
+        self.assertEqual(restarted._archive_page("",1,10)["total"],1)
+    async def test_material_and_summary_write_rollback_together(self):
+        self.put("测试词","旧内容")
+        before = self.p._archive_material("测试词")
+        self.sql("CREATE TRIGGER reject_raw BEFORE UPDATE OF raw_hint ON archive BEGIN SELECT RAISE(ABORT,'test raw write failure'); END")
+        self.assertFalse(self.p._archive_put("测试词",SUMMARY,"llm",raw_hint="新材料",original_source="search"))
+        self.assertEqual(self.p._archive_material("测试词"),before)
+    async def test_background_summary_does_not_override_new_manual_edit(self):
+        self.put("测试词")
+        async def chat(**kw):
+            self.sql("UPDATE archive SET hint='人工更新',source='manual',updated_at=updated_at+1 WHERE term='测试词'")
+            return NS(completion_text=SUMMARY)
+        self.p._pick_gate_provider = lambda:NS(text_chat=chat)
+        await self.p._archive_search_summary("测试词","测试词新搜索原文","g1")
+        self.assertEqual(self.p._archive_material("测试词")["hint"],"人工更新")
+    async def test_atomic_invalid_batch_rollback_and_named_idempotence(self):
+        self.put("甲词"); self.put("乙词")
+        with self.assertRaises(ValueError): self.p._archive_delete(["甲词","不存在"],by_name=True)
+        self.assertEqual(self.p._archive_page("",1,10)["total"],2)
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM archive_recycle")[0][0],0)
+        self.assertEqual(self.p._archive_delete(["甲词","甲词"],by_name=True),["甲词"])
+        self.assertEqual(self.p._archive_delete(["甲词"],by_name=True),[])
+    async def test_numeric_name_uses_explicit_name_selector(self):
+        self.put("普通词"); self.put("666")
+        result = await self.command("/梗档案 删除 按名 666")
+        self.assertIn("1 条",result[0][1])
+        self.assertEqual([r["term"] for r in self.p._archive_page("",1,10)["items"]],["普通词"])
+        self.assertTrue(self.p._recycled("６６６"))
+    async def test_alias_case_punctuation_repetition_slug_and_new_alias(self):
+        self.p._aliases = {"叫法":{"target":"Test梗"}}
+        self.p._aliases_groups = {"g1":{"群叫法":"叫法"}}
+        self.p._titles = {"Test梗":"test-slug"}
+        self.put("Test梗"); self.p._archive_delete(["Test梗"],by_name=True)
+        for q in ("ＴＥＳＴ梗","test梗!","Test梗Test梗","叫法","群叫法","test-slug"):
+            self.assertTrue(self.p._recycled(q),q)
+        self.p._aliases["后来别名"] = "Test梗"
+        self.assertTrue(self.p._recycled("后来别名"))
+        self.assertFalse(self.p._recycled("其它词"))
+    async def test_prompt_reaches_provider_and_raw_source_preserved(self):
+        self.put("测试词")
+        self.p._archive_save_material("测试词","搜索原文 https://source.invalid/example 证据","web_search")
+        calls = []
+        async def chat(**kw):
+            calls.append(kw); return NS(completion_text=SUMMARY)
+        self.p._pick_gate_provider = lambda:NS(text_chat=chat)
+        self.assertTrue(await self.p._archive_rewrite("测试词","去掉旅游内容"))
+        for text in ("去掉旅游内容","https://source.invalid/example","web_search"):
+            self.assertIn(text,calls[0]["prompt"])
+        row = self.p._archive_material("测试词")
+        self.assertEqual((row["hint"],row["source"],row["legacy"]),(SUMMARY,"web_search",False))
+        self.assertIn("https://source.invalid/example",row["raw"])
+    async def test_search_tool_raw_material_survives_initial_summary(self):
+        raw = "测试词是群聊中的谐音梗。资料证据与语境。" * 8 + " https://source.invalid/original"
+        calls = []
+        class Tool:
+            async def call(self, shim, **kw): calls.append(kw); return raw
+        module = types.ModuleType("astrbot.core.tools.web_search_tools")
+        module.DeepSeekWebSearchTool = Tool
+        parent = types.ModuleType("astrbot.core.tools")
+        parent.web_search_tools = module
+        self.p.context = NS(get_config=lambda **kw:{"provider_settings":{"web_search":True,"websearch_provider":"deepseek"}})
+        with mock.patch.dict(sys.modules,{"astrbot.core.tools":parent,"astrbot.core.tools.web_search_tools":module}):
+            material = await self.p._astrbot_search(Event("测试词"),"测试词")
+        self.assertEqual(material,raw)
+        self.assertEqual(calls[0]["query"],"测试词")
+        async def chat(**kw): return NS(completion_text=SUMMARY)
+        self.p._pick_gate_provider = lambda:NS(text_chat=chat)
+        await self.p._archive_search_summary("测试词",material,"g1")
+        stored = self.p._archive_material("测试词")
+        self.assertEqual(stored["raw"],raw)
+        self.assertFalse(stored["legacy"])
+        self.assertEqual(stored["hint"],SUMMARY)
+        self.p._archive_delete(["测试词"],by_name=True)
+        payload = json.loads(self.sql("SELECT payload FROM archive_recycle")[0][0])
+        self.assertEqual(payload["raw_hint"],raw)
+    async def test_archive_list_alias_and_command_prompt_request(self):
+        self.put("测试词"); specs = []
+        async def rich(event,spec,text,kind): specs.append(spec); yield ("image","sample")
+        self.p._rich = rich
+        await self.command("/梗档案列表")
+        self.assertEqual(specs[0]["title"],"梗档案")
+        calls = []
+        async def chat(**kw): calls.append(kw); return NS(completion_text=SUMMARY)
+        self.p._pick_gate_provider = lambda:NS(text_chat=chat)
+        result = await self.command("/梗档案 重整 测试词 | 排除无关资讯")
+        self.assertIn("已按提示词",result[0][1])
+        self.assertIn("排除无关资讯",calls[0]["prompt"])
+    async def test_empty_prompt_timeout_invalid_response_preserve_old(self):
+        self.put("测试词","旧档案内容不可覆盖")
+        calls = []
+        async def chat(**kw): calls.append(kw); raise asyncio.TimeoutError()
+        self.p._pick_gate_provider = lambda:NS(text_chat=chat)
+        self.assertFalse(await self.p._archive_rewrite("测试词","  "))
+        self.assertEqual(calls,[])
+        self.assertFalse(await self.p._archive_rewrite("测试词","保留梗义"))
+        async def invalid(**kw): return NS(completion_text="无关短响应")
+        self.p._pick_gate_provider = lambda:NS(text_chat=invalid)
+        self.assertFalse(await self.p._archive_rewrite("测试词","保留梗义"))
+        self.assertEqual(self.p._archive_material("测试词")["hint"],"旧档案内容不可覆盖")
+    async def test_manual_edit_wins_over_inflight_summary(self):
+        self.put("测试词")
+        async def chat(**kw):
+            self.sql("UPDATE archive SET hint='人工新稿',updated_at=updated_at+1 WHERE term='测试词'")
+            return NS(completion_text=SUMMARY)
+        self.p._pick_gate_provider = lambda:NS(text_chat=chat)
+        self.assertFalse(await self.p._archive_rewrite("测试词","精简"))
+        self.assertEqual(self.p._archive_material("测试词")["hint"],"人工新稿")
+    async def test_delete_before_start_prevents_external(self):
+        self.put("测试词"); calls = []
+        async def operation(): calls.append("external"); return "result"
+        task = asyncio.create_task(self.p._external_for_term("测试词",operation,"blocked"))
+        self.p._archive_delete(["测试词"],by_name=True)
+        self.assertEqual(await task,"blocked"); self.assertEqual(calls,[])
+    async def test_delete_inflight_no_writeback_even_if_provider_ignores_cancel(self):
+        self.put("测试词"); started = asyncio.Event()
+        async def chat(**kw):
+            started.set()
+            try: await asyncio.Event().wait()
+            except asyncio.CancelledError: return NS(completion_text=SUMMARY)
+        self.p._pick_gate_provider = lambda:NS(text_chat=chat)
+        task = asyncio.create_task(self.p._archive_rewrite("测试词","整理"))
+        await started.wait(); self.p._archive_delete(["测试词"],by_name=True)
+        self.assertFalse(await task)
+        self.assertIsNone(self.p._archive_material("测试词"))
+        self.assertFalse(self.p._archive_put("测试词",SUMMARY,"llm"))
+    async def test_recycled_network_gate_refresh_routes_are_blocked(self):
+        self.put("测试词"); self.p._archive_delete(["测试词"],by_name=True)
+        self.p._api_get = mock.AsyncMock(side_effect=AssertionError("must not request"))
+        self.p._pick_gate_provider = mock.Mock(side_effect=AssertionError("must not select provider"))
+        self.assertIsNone(await self.p._search_online("测试词"))
+        self.assertEqual(await self.p._cand_online_fill("测试词","g1",[]),[])
+        self.assertEqual(await self.p._gate_llm("测试词","测试词"),(False,""))
+        self.assertEqual(await self.p._network_stage(Event("测试词"),"测试词","model",time.time(),"g1"),"")
+        self.assertFalse(await self.p._archive_rewrite("测试词","强制刷新"))
+        self.p._api_get.assert_not_awaited()
+    async def test_existing_local_dictionary_still_readable(self):
+        self.put("测试词"); self.p._archive_delete(["测试词"],by_name=True)
+        self.p._lookup_slang = lambda *a,**k:"已有本地解释"
+        self.p._cache = {}
+        self.assertIn("已有本地解释",await self.p.lookup("测试词"))
+        self.p._local_detail = lambda slug:{"title":"测试词","usage":"本地正文"}
+        self.assertEqual((await self.p._detail_cached("测试词"))["usage"],"本地正文")
+    async def test_list_empty_tail_invalid_and_out_of_range(self):
+        self.assertIn("还没有",(await self.command("/梗档案"))[0][1])
+        for n in range(11): self.put(f"词{n}")
+        specs = []
+        async def rich(event,spec,text,kind): specs.append(spec); yield ("image","sample")
+        self.p._rich = rich
+        await self.command("/梗档案 2")
+        self.assertEqual(specs[0]["title"],"梗档案")
+        self.assertIn("2 / 2",specs[0]["subtitle"])
+        self.assertEqual(len(specs[0]["sections"][0]["rows"]),1)
+        self.assertIn("翻页",specs[0]["sections"][1]["text"])
+        for arg in ("0","-1","1.5","3"):
+            self.assertIn("页数",(await self.command("/梗档案 "+arg))[0][1])
+    async def test_detail_real_entry_reply_image_text_and_failure(self):
+        self.put("测试词"); self.p._render_card = lambda data:Path(self.tmp.name)/"card.png"
+        self.p.config["reply_mode"] = "image"
+        self.assertEqual((await self.command("/梗档案 测试词"))[0][0],"image")
+        self.p.config["reply_mode"] = "text"
+        self.assertEqual((await self.command("/梗档案 测试词"))[0][0],"text")
+        self.p.config["reply_mode"] = "image"
+        self.p._render_card = mock.Mock(side_effect=RuntimeError("render failed"))
+        self.assertEqual((await self.command("/梗档案 测试词"))[0][0],"text")
+    async def test_permissions_confirmation_actor_and_recheck(self):
+        self.put("测试词"); self.p._archive_rewrite = mock.AsyncMock(return_value=True)
+        for text in ("删除 1","重整 测试词 | 要求","清空","清空 确认"):
+            await self.command("/梗档案 "+text,admin=False)
+        self.p._archive_rewrite.assert_not_awaited()
+        await self.command("/梗档案 清空"); await self.command("/梗档案 清空")
+        await self.command("/梗档案 清空 确认",uid="u2")
+        await self.command("/梗档案 清空 确认",admin=False)
+        self.assertEqual(self.p._archive_page("",1,10)["total"],1)
+        await self.command("/梗档案 清空 确认")
+        self.assertEqual(self.p._archive_page("",1,10)["total"],0)
+        self.assertTrue(self.p._recycled("测试词"))
+    async def test_panel_real_delete_and_summary_routes(self):
+        self.put("测试词"); method = self.p._api_archive_summarize
+        with route(method,{"prompt":"  "}): self.assertEqual((await method())[1],400)
+        calls = []
+        async def chat(**kw): calls.append(kw); return NS(completion_text=SUMMARY)
+        self.p._pick_gate_provider = lambda:NS(text_chat=chat)
+        with route(method,{"prompt":"删掉无关内容","terms":["测试词"]}):
+            self.assertEqual((await method())["status"],"started")
+        await self.p._archive_summary_task
+        self.assertIn("删掉无关内容",calls[0]["prompt"])
+        with route(self.p._api_archive_delete,{"terms":["测试词"]}):
+            self.assertEqual((await self.p._api_archive_delete())["removed"],1)
+        with route(method,{"prompt":"强制刷新","terms":["测试词"]}): self.assertEqual((await method())[1],409)
+        self.assertEqual(len(calls),1)
+
+class RankingManagementTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="mw-rank30-")
+        p = self.p = _new_probe(Path(self.tmp.name))
+        p._pending_confirm = {}
+        p._scope_of = lambda event:event.scope
+        p._sender_identity = lambda event:(event.uid,"user")
+        p._may_manage = lambda event,scope:event.admin
+        p._is_blocked = lambda *a,**k:False
+        p._titles = {"666":"a","正常梗":"b","6":"c","梗":"d"}
+        p._trie = p._trie_terms_for("g1")[0]; p._trie_ready = True
+        p._scope_tries = {"g1":None,"g2":None}
+    def tearDown(self): self.tmp.cleanup()
+    def test_message_components_ignore_at_sender_metadata_and_cq(self):
+        class Kind(str,enum.Enum):
+            Plain="Plain"
+            At="At"
+        event = Event("[CQ:at,qq=666123] 伪造字符串666")
+        event.message_obj = NS(sender={"user_id":"666"},message=[NS(type=Kind.At,qq="666"),NS(type=Kind.Plain,text="正常梗"),{"type":"at","data":{"qq":"666"}},{"type":"text","data":{"text":"666"}}])
+        self.assertEqual(self.p._message_text(event),"正常梗  666")
+        self.assertEqual(self.p._message_text(Event("[CQ:at,qq=666123] 正常梗 @666123")),"正常梗")
+    def test_numeric_qq_substring_rejected_multidigit_kept(self):
+        self.p._buffer_ranking("g1","QQ 1666123456 正常梗")
+        self.p._buffer_ranking("g1","666")
+        self.p._buffer_ranking("g1","6 梗")
+        self.assertEqual({term:n for (_,term,_),n in self.p._rank_buffer.items()},{"正常梗":1,"666":1})
+    async def test_delete_flushes_buffers_preserves_other_group_and_dictionary(self):
+        self.p._buffer_ranking("g1","正常梗 666"); self.p._buffer_ranking("g2","正常梗")
+        self.assertEqual(self.p._ranking_delete("g1","666"),1)
+        self.assertEqual([r["term"] for r in self.p._ranking_rows("g1",0)[0]],["正常梗"])
+        self.p._ranking_delete("g1"); self.p._flush_stats_blocking()
+        self.assertEqual(self.p._ranking_rows("g1",0)[0],[])
+        self.assertEqual(self.p._ranking_rows("g2",0)[1],1)
+        self.assertEqual(self.p._titles["正常梗"],"b")
+    async def test_command_confirmation_and_admin_recheck(self):
+        self.p._buffer_ranking("g1","正常梗")
+        for text,admin,uid in [("清空 确认",True,"u1"),("清空",False,"u1"),("清空",True,"u1"),("清空",True,"u1"),("清空 确认",True,"u2"),("清空 确认",False,"u1")]:
+            await collect(self.p.rank_cmd(Event("/梗榜 "+text,admin,uid)))
+        self.p._flush_stats_blocking()
+        self.assertEqual(self.p._ranking_rows("g1",0)[1],1)
+        await collect(self.p.rank_cmd(Event("/梗榜 清空 确认")))
+        self.assertEqual(self.p._ranking_rows("g1",0)[1],0)
+    async def test_panel_real_delete_and_clear_token(self):
+        self.p._buffer_ranking("g1","正常梗 666"); method = self.p._api_ranking_delete
+        with route(method,{"scope":"g1","term":"666"}): self.assertEqual((await method())["status"],"ok")
+        with route(method,{"scope":"g1","clear":True}): token = (await method())["token"]
+        self.assertEqual(self.p._ranking_rows("g1",0)[1],1)
+        with route(method,{"scope":"g1","clear":True,"token":token}): self.assertEqual((await method())["status"],"ok")
+        self.assertEqual(self.p._ranking_rows("g1",0)[1],0)
+
+if __name__ == "__main__": unittest.main()

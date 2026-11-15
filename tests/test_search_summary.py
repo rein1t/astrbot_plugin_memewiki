@@ -45,7 +45,7 @@ class SearchSummaryTests(unittest.IsolatedAsyncioTestCase):
     async def test_archive_summary_uses_llm_when_available(self):
         captured = []
         self.p._archive_hint_usable = lambda q, h: True
-        self.p._archive_put = lambda q, h, s: captured.append((q, h, s)) or True
+        self.p._archive_put = lambda q, h, s, **kw: captured.append((q, h, s)) or True
 
         async def fake_summary(q, ref):
             return "来源：测试来源\n用法：测试用法，够长够长够长够长。"
@@ -57,7 +57,7 @@ class SearchSummaryTests(unittest.IsolatedAsyncioTestCase):
     async def test_archive_summary_falls_back_to_humanized(self):
         captured = []
         self.p._archive_hint_usable = lambda q, h: True
-        self.p._archive_put = lambda q, h, s: captured.append((q, h, s)) or True
+        self.p._archive_put = lambda q, h, s, **kw: captured.append((q, h, s)) or True
 
         async def empty_summary(q, ref):
             return ""

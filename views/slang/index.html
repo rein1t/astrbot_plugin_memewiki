@@ -387,11 +387,12 @@
           <button class="mini" data-period="week">近 7 天</button>
           <button class="mini" data-period="month">近 30 天</button>
           <button class="mini" data-period="all">全部</button>
+          <button class="mini del" id="rankClear">清空本群梗榜</button>
         </div>
       </div>
       <div class="hint" id="rankHint"></div>
       <div class="tableWrap" style="margin-top:10px;">
-        <table><thead><tr><th style="width:52px">#</th><th style="width:190px">词</th><th>次数</th><th style="width:100px">标记</th></tr></thead>
+        <table><thead><tr><th style="width:52px">#</th><th style="width:190px">词</th><th>次数</th><th style="width:100px">标记</th><th style="width:70px">操作</th></tr></thead>
         <tbody id="rankBody"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody></table>
       </div>
       <div class="status" id="rankStatus"></div>
@@ -414,16 +415,18 @@
   <!-- 档案 -->
   <div class="view" id="view-archive">
     <div class="panel">
-      <h2>检索档案</h2>
+      <h2>梗档案</h2>
       <div class="row arc-search">
         <div class="field" style="flex:0 0 340px;"><label for="arcQ">搜索词或内容</label><input id="arcQ" type="text" placeholder="留空看全部" /></div>
         <div class="field" style="flex:0 0 auto;"><button class="primary" id="arcSearch">搜索</button></div>
         <div class="field" style="flex:0 0 auto;"><button id="arcReset">清空搜索</button></div>
       </div>
-      <div class="hint">档案是联网搜到后留下的内容，可人工修正；改完立即生效，不需要重启。删除只在面板里删这一条。</div>
+      <div class="hint">最早入库编号为 1；同时间按词键排序，删除后剩余编号连续重排，搜索不改变编号。删除进入独立回收站，保留原文与来源，永久停止该词的联网和 LLM 整理；本地词库查阅不受影响。数字词名可用 /梗档案 删除 按名 666。</div>
+      <div class="field" style="margin-top:10px;"><label for="arcPrompt">重新整理提示词（必填，1–2000 字）</label><textarea id="arcPrompt" maxlength="2000" rows="3" placeholder="例如：排除无关新闻，只保留可靠梗义；无法确认则明确写来源无，不要编造。"></textarea></div>
       <div class="row" style="margin-top:10px;">
-        <div class="field" style="flex:0 0 auto;"><button class="primary" id="arcSummarize">一键 LLM 总结</button></div>
-        <div class="field" style="flex:1 1 320px;"><div class="hint" id="arcSummaryStatus">把联网原文整理成 Markdown 的「## 来源」+「## 用法」，不覆盖人工编辑。</div></div>
+        <div class="field" style="flex:0 0 auto;"><button class="primary" id="arcSummarize">按提示词整理选中项 / 全部联网档案</button></div>
+        <div class="field" style="flex:0 0 auto;"><button class="del" id="arcDeleteSelected">删除选中档案</button></div>
+        <div class="field" style="flex:1 1 320px;"><div class="hint" id="arcSummaryStatus">复用保存的材料和来源，不重新抓网；未勾选时整理全部非人工档案。勾选或单条重整可显式重整人工档案。失败保留旧文，旧档案只有历史摘要时会向模型注明。</div></div>
       </div>
       <div class="status" id="arcStatus"></div>
     </div>
@@ -438,7 +441,7 @@
         <button id="arcJumpGo" class="mini">跳转</button>
       </div>
       <div class="tableWrap">
-        <table><thead><tr><th style="width:150px">词</th><th style="width:70px">状态</th><th style="width:84px">来源</th><th style="width:84px">命中/想问</th><th style="width:105px">更新时间</th><th>内容</th><th style="width:180px"></th></tr></thead>
+        <table><thead><tr><th style="width:40px"><input type="checkbox" id="arcSelectAll" aria-label="选择本页全部档案" /></th><th style="width:56px">编号</th><th style="width:150px">词</th><th style="width:70px">状态</th><th style="width:84px">来源</th><th style="width:84px">命中/想问</th><th style="width:105px">更新时间</th><th>内容</th><th style="width:180px"></th></tr></thead>
         <tbody id="arcBody"><tr><td colspan="7" class="empty">加载中…</td></tr></tbody></table>
       </div>
     </div>
@@ -1046,24 +1049,24 @@
 
   async function loadRanking() {
     if (!isGroup()) {
-      $("rankBody").innerHTML = '<tr><td colspan="4" class="empty">请先在顶部选一个群</td></tr>';
+      $("rankBody").innerHTML = '<tr><td colspan="5" class="empty">请先在顶部选一个群</td></tr>';
       return;
     }
     try {
-      $("rankBody").innerHTML = '<tr><td colspan="4" class="empty">加载中…</td></tr>';
+      $("rankBody").innerHTML = '<tr><td colspan="5" class="empty">加载中…</td></tr>';
       var payload = unwrap(await api("GET", withScope("ranking?period=" + encodeURIComponent(rankPeriod))));
       var rows = (payload && payload.items) || [];
       var max = rows.length ? Math.max.apply(null, rows.map(function (r) { return r.hits || 0; })) : 1;
       $("rankBody").innerHTML = rows.length ? rows.map(function (r, i) {
         return '<tr><td class="meta">' + (i + 1) + '</td><td class="name">' + esc(r.term) + '</td>' +
           '<td><div style="display:flex;align-items:center;gap:8px;"><div class="bar" style="flex:1;"><i style="width:' + Math.round((r.hits || 0) / Math.max(1, max) * 100) + '%"></i></div><span>' + (r.hits || 0) + '</span></div></td>' +
-          '<td>' + (r.new ? '<span class="badge ok">新</span>' : '') + '</td></tr>';
-      }).join("") : '<tr><td colspan="4" class="empty">这几天还没捕捉到梗，多聊点带梗的。</td></tr>';
+          '<td>' + (r.new ? '<span class="badge ok">新</span>' : '') + '</td><td><button class="mini del rank-del" data-term="' + esc(r.term) + '">删除</button></td></tr>';
+      }).join("") : '<tr><td colspan="5" class="empty">这几天还没捕捉到梗，多聊点带梗的。</td></tr>';
       var total = payload.total || 0;
       var terms = payload.terms || 0;
       setStatus($("rankStatus"), rows.length ? "共捕捉 " + total + " 次，涉及 " + terms + " 个梗。" : "");
     } catch (e) {
-      $("rankBody").innerHTML = '<tr><td colspan="4" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
+      $("rankBody").innerHTML = '<tr><td colspan="5" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
     }
   }
   Array.prototype.forEach.call(document.querySelectorAll("[data-period]"), function (btn) {
@@ -1076,16 +1079,48 @@
     });
   });
 
+  var rankClearToken = "";
+  $("rankClear").addEventListener("click", async function () {
+    if (!isGroup()) { setStatus($("rankStatus"), "请先选一个群", "err"); return; }
+    var btn = this;
+    try {
+      var result = unwrap(await api("POST", "ranking/delete", { scope: scope, clear: true, token: rankClearToken }));
+      if (result.status === "confirm") {
+        rankClearToken = result.token;
+        btn.textContent = "确认清空本群梗榜";
+        setStatus($("rankStatus"), "30 秒内再次点击确认；不影响其它群、档案或词库。");
+        return;
+      }
+      if (result.status === "error") throw new Error(result.message);
+      rankClearToken = ""; btn.textContent = "清空本群梗榜";
+      await loadRanking();
+      setStatus($("rankStatus"), "本群梗榜已清空", "ok");
+    } catch (e) { setStatus($("rankStatus"), "清空失败：" + (e.message || e), "err"); }
+  });
+  $("rankBody").addEventListener("click", function (ev) {
+    var btn = ev.target.closest("button.rank-del");
+    if (!btn) return;
+    confirmInline(btn, async function () {
+      try {
+        var result = unwrap(await api("POST", "ranking/delete", { scope: scope, term: btn.dataset.term }));
+        if (result.status === "error") throw new Error(result.message);
+        await loadRanking();
+      } catch (e) { setStatus($("rankStatus"), "删除失败：" + (e.message || e), "err"); btn.disabled = false; }
+    });
+  });
+
   /* ---------------- 档案 ---------------- */
 
   async function loadArchive() {
     try {
-      $("arcBody").innerHTML = '<tr><td colspan="7" class="empty">加载中…</td></tr>';
-      var path = "archive?page=" + archivePage + "&size=20";
+      $("arcBody").innerHTML = '<tr><td colspan="9" class="empty">加载中…</td></tr>';
+      var path = "archive?page=" + archivePage + "&size=10";
       if (archiveQuery) path += "&q=" + encodeURIComponent(archiveQuery);
       var payload = unwrap(await api("GET", path));
       var items = (payload && payload.items) || [];
       archivePages = payload.pages || 1;
+      if (payload.out_of_range && archivePage > 1) { archivePage = archivePages; return loadArchive(); }
+      $("arcSelectAll").checked = false;
       var currentPage = payload.page || 1;
       archivePage = currentPage;
       $("arcJump").value = currentPage;
@@ -1096,18 +1131,19 @@
         var badge = it.status === "ok" ? '<span class="badge ok">ok</span>' : '<span class="badge miss">miss</span>';
         var preview = it.hint ? esc(mdPreview(String(it.hint)).slice(0, 120)) : '<span class="hint">（空）</span>';
         var srcLabel = it.source === "manual" ? "人工" : (it.source === "llm" ? "LLM 整理" : (it.source === "search" ? "联网" : (it.source || "–")));
-        return '<tr data-idx="' + idx + '"><td class="name">' + esc(it.term) + '</td><td>' + badge + '</td>' +
+        return '<tr data-idx="' + idx + '"><td><input class="arc-select" type="checkbox" data-idx="' + idx + '" aria-label="选择档案" /></td><td class="meta">' + it.number + '</td><td class="name">' + esc(it.term) + '</td><td>' + badge + '</td>' +
           '<td class="meta">' + esc(srcLabel) + '</td><td class="meta">' + (it.hits || 0) + " / " + (it.searches || 0) + '</td>' +
           '<td class="meta">' + esc(fmtTime(it.updated_at)) + '</td><td>' + preview + '</td>' +
           '<td><button class="mini arc-edit" data-idx="' + idx + '">编辑</button> ' +
+          '<button class="mini arc-rewrite" data-idx="' + idx + '">重整</button> ' +
           '<button class="mini arc-upload" data-idx="' + idx + '">上传</button> ' +
           '<button class="mini del arc-del" data-term="' + esc(it.term) + '">删除</button></td></tr>';
-      }).join("") : '<tr><td colspan="7" class="empty">没有匹配的档案</td></tr>';
+      }).join("") : '<tr><td colspan="9" class="empty">没有匹配的档案</td></tr>';
       window.__arcItems = items;
       $("arcPrev").disabled = currentPage <= 1;
       $("arcNext").disabled = currentPage >= archivePages;
     } catch (e) {
-      $("arcBody").innerHTML = '<tr><td colspan="7" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
+      $("arcBody").innerHTML = '<tr><td colspan="9" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
     }
   }
   $("arcSearch").addEventListener("click", function () {
@@ -1202,26 +1238,56 @@
       $("arcSummaryStatus").textContent = "读取进度失败：" + (e.message || e);
     }
   }
-  $("arcSummarize").addEventListener("click", async function () {
-    this.disabled = true;
+  function selectedArchiveTerms() {
+    return Array.prototype.map.call(document.querySelectorAll(".arc-select:checked"), function (cb) {
+      return (window.__arcItems || [])[Number(cb.dataset.idx)];
+    }).filter(Boolean).map(function (item) { return item.term; });
+  }
+  $("arcSelectAll").addEventListener("change", function () {
+    var checked = this.checked;
+    Array.prototype.forEach.call(document.querySelectorAll(".arc-select"), function (cb) { cb.checked = checked; });
+  });
+  $("arcDeleteSelected").addEventListener("click", function () {
+    var terms = selectedArchiveTerms();
+    if (!terms.length) { setStatus($("arcStatus"), "请先勾选档案", "err"); return; }
+    var btn = this;
+    confirmInline(btn, async function () {
+      try {
+        var p = unwrap(await api("POST", "archive/delete", { terms: terms }));
+        if (p.status === "error") throw new Error(p.message);
+        await loadArchive();
+        setStatus($("arcStatus"), "已移入回收站 " + p.removed + " 条，剩余编号已重排", "ok");
+      } catch (e) { setStatus($("arcStatus"), "删除失败：" + (e.message || e), "err"); }
+      finally { btn.disabled = false; }
+    });
+  });
+  async function startArchiveSummary(terms) {
+    var prompt = $("arcPrompt").value.trim();
+    if (!prompt) { setStatus($("arcStatus"), "请先填写整理提示词", "err"); return; }
+    $("arcSummarize").disabled = true;
     $("arcSummaryStatus").textContent = "启动中…";
     try {
-      var p = unwrap(await api("POST", "archive/summarize", {}));
-      if (p && p.status === "busy") {
-        $("arcSummaryStatus").textContent = "已经在整理中…";
-      } else if (p && p.status === "error") {
-        throw new Error(p.message || "启动失败");
-      }
+      var data = { prompt: prompt };
+      if (terms.length) data.terms = terms;
+      var p = unwrap(await api("POST", "archive/summarize", data));
+      if (p && p.status === "error") throw new Error(p.message || "启动失败");
       stopArcSummaryPoll();
       arcSummaryTimer = setInterval(pollArcSummary, 1500);
       await pollArcSummary();
     } catch (e) {
-      this.disabled = false;
+      $("arcSummarize").disabled = false;
       $("arcSummaryStatus").textContent = "启动失败：" + (e.message || e);
     }
-  });
+  }
+  $("arcSummarize").addEventListener("click", function () { startArchiveSummary(selectedArchiveTerms()); });
 
   $("arcBody").addEventListener("click", function (ev) {
+    var rewrite = ev.target.closest("button.arc-rewrite");
+    if (rewrite) {
+      var item = (window.__arcItems || [])[Number(rewrite.dataset.idx)];
+      if (item) startArchiveSummary([item.term]);
+      return;
+    }
     var edit = ev.target.closest("button.arc-edit");
     var up = ev.target.closest("button.arc-upload");
     var del = ev.target.closest("button.arc-del");
@@ -1240,7 +1306,7 @@
       if (next && next.classList.contains("arc-edit-row")) { next.remove(); return; }
       var row = document.createElement("tr");
       row.className = "arc-edit-row";
-      row.innerHTML = '<td colspan="7"><div style="display:flex;gap:8px;align-items:flex-start;">' +
+      row.innerHTML = '<td colspan="9"><div style="display:flex;gap:8px;align-items:flex-start;">' +
         '<textarea style="flex:1;min-height:90px;" maxlength="2000">' + esc(item.hint || "") + '</textarea>' +
         '<div style="display:flex;flex-direction:column;gap:6px;">' +
         '<button class="mini primary arc-save" data-term="' + esc(item.term) + '">保存</button>' +
@@ -1267,8 +1333,9 @@
       var term = del.getAttribute("data-term");
       var ok = confirmInline(del, async function () {
         try {
-          await api("POST", "archive/delete", { term: term });
-          setStatus($("arcStatus"), "已删除「" + term + "」", "ok");
+          var p = unwrap(await api("POST", "archive/delete", { term: term }));
+          if (p.status === "error") throw new Error(p.message);
+          setStatus($("arcStatus"), "已将「" + term + "」移入回收站", "ok");
           await loadArchive();
         } catch (e) {
           setStatus($("arcStatus"), "删除失败：" + (e.message || e), "err");

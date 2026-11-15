@@ -19,6 +19,8 @@ import re
 import sqlite3
 import tempfile
 import time
+import threading
+import unicodedata
 import unittest
 from collections import deque
 from datetime import datetime
@@ -93,7 +95,14 @@ def _load_main_probes():
         "_guess_result_spec", "_guess_names", "_guess_top", "_guess_score_save",
         "_guess_entry", "_pick_judge_provider", "_guess_on_message",
         "_quiz_prompt", "_judge_round", "_guess_finish", "_guess_send", "guess_cmd", "_is_self",
-        "prefetch_meme",
+        "prefetch_meme", "_watch_group_message", "_message_text", "_ranking_term_allowed",
+        "_ranking_lock", "_ranking_delete", "_flush_stats_locked", "rank_cmd", "_api_ranking_delete",
+        "_recycle_key", "_recycle_keys", "_recycled", "_external_for_term", "_archive_delete",
+        "_archive_material", "_archive_summary_commit", "_archive_rewrite", "_archive_save_material",
+        "_api_archive", "_api_archive_delete", "_api_archive_save", "_archive_clear", "archive_cmd",
+        "_archive_ttl", "_archive_miss_ttl", "_archive_days", "_split_sections",
+        "_detail_cached", "_cand_online_fill", "_astrbot_search", "_gate_llm", "_network_stage",
+        "lookup", "_local_detail", "_humanize_search", "_json_pairs", "_one_line", "_search_hint",
     }
     wanted_constants = {
         "_EDGE_CHARS", "_AT_MENTION", "_WAKE_WORDS", "_ASK_PATTERN",
@@ -147,7 +156,7 @@ def _load_main_probes():
     ast.fix_missing_locations(probe)
     from PIL import Image, ImageDraw, ImageFont
     ns = {"os": os, "Path": Path, "contextlib": contextlib, "time": time,
-          "re": re, "sqlite3": sqlite3, "asyncio": asyncio, "json": json,
+          "re": re, "threading": threading, "unicodedata": unicodedata, "sqlite3": sqlite3, "asyncio": asyncio, "json": json,
           "hashlib": hashlib, "datetime": datetime, "deque": deque, "logger": mock.Mock(),
           "htmllib": htmllib,
           "parsedate_to_datetime": parsedate_to_datetime,
@@ -155,6 +164,7 @@ def _load_main_probes():
           "_font": lambda *a, **k: ImageFont.load_default(),
           "_draw_text": lambda draw, xy, text, font=None, fill=None, bold=False: draw.text(xy, text, font=font, fill=fill)}
     exec(compile(ast.Module(body=module_consts + helpers + module_classes + [probe], type_ignores=[]), str(MAIN_PATH), "exec"), ns)
+    ns["MemeWiki"] = ns["Probe"]
     for helper in helpers:
         setattr(ns["Probe"], helper.name, staticmethod(ns[helper.name]))
     ns["Probe"]._prefix_cache = None
