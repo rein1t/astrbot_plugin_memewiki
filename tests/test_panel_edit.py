@@ -61,14 +61,16 @@ class PanelEditMarkupTests(unittest.TestCase):
             'id="todaySync"',
             'id="todayRate"',
             'id="dashMissTop"',
-            'id="arcSummarize"',
+            'id="arcOrder"',
             'id="arcJump"',
             'id="arcJumpGo"',
             "jumpArchivePage",
-            'class="mini arc-upload"',
-            'id="arcUploadModal"',
-            'id="arcUploadGo"',
-            "openArcUpload",
+            'class="mini arc-manage"',
+            'id="arcEditModal"',
+            'id="arcEditSave"',
+            'id="arcEditRewrite"',
+            'id="arcEditDirection"',
+            "openArchiveEditor",
             "mdPreview",
             "审核意见",
             "review_note",
@@ -93,7 +95,14 @@ class PanelEditMarkupTests(unittest.TestCase):
         script = Path(__file__).with_name("test_archive_pager.js")
         result = subprocess.run([shutil.which("node"), str(script)], capture_output=True, text=True, encoding="utf-8", timeout=20)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("archive pager: 9 scenarios passed", result.stdout)
+        self.assertIn("archive pager: 10 scenarios passed", result.stdout)
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for offline panel interaction tests")
+    def test_archive_editor_javascript_interactions(self):
+        script = Path(__file__).with_name("test_archive_editor.js")
+        result = subprocess.run([shutil.which("node"), str(script)], capture_output=True, text=True, encoding="utf-8", timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("archive editor: 10 scenarios passed", result.stdout)
 
 
 if __name__ == "__main__":
@@ -124,55 +133,14 @@ class GateAndSyncTests(unittest.TestCase):
         )
 
 
-class BatchArchiveSummaryTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        self.p = Probe()
-        self.p._archive_summary_state = {
-            "running": True, "total": 0, "done": 0, "failed": 0,
-            "current": "", "started_at": 0.0, "finished_at": 0.0, "error": "",
-        }
-
-    async def test_batch_summary_writes_llm_source_and_progress(self):
-        captured = []
-
-        async def rewrite(term, prompt):
-            captured.append((term, prompt))
-            return True
-
-        self.p._archive_summary_rows = lambda: [("词一", "原始搜索摘要")]
-        self.p._archive_rewrite = rewrite
-        await self.p._run_archive_summary("仅保留梗义")
-        self.assertEqual(captured, [("词一", "仅保留梗义")])
-        self.assertEqual(self.p._archive_summary_state["done"], 1)
-        self.assertFalse(self.p._archive_summary_state["running"])
-
-    def test_summary_rows_reads_sqlite_tuples(self):
-        with tempfile.TemporaryDirectory() as d:
-            self.p._archive_path = Path(d) / "archive.db"
-            conn = self.p._archive_conn()
-            conn.execute(
-                "INSERT INTO archive(term,hint,source,status,created_at,updated_at,hits,searches)"
-                " VALUES(?,?,?,?,?,?,?,?)",
-                ("词一", "原始搜索摘要" * 4, "search", "ok", 1.0, 1.0, 1, 0),
-            )
-            conn.commit()
-            conn.close()
-            rows = self.p._archive_summary_rows()
-            self.assertEqual(len(rows), 1)
-            self.assertEqual(rows[0][0], "词一")
-            self.assertTrue(rows[0][1].startswith("原始搜索摘要"))
-
-    async def test_batch_summary_keeps_original_on_failure(self):
-        captured = []
-
-        async def failed_rewrite(term, prompt):
-            return False
-
-        self.p._archive_summary_rows = lambda: [("词二", "原始搜索摘要")]
-        self.p._archive_rewrite = failed_rewrite
-        await self.p._run_archive_summary("仅保留梗义")
-        self.assertEqual(captured, [])
-        self.assertEqual(self.p._archive_summary_state["failed"], 1)
+class SingleArchiveEditorMarkupTests(unittest.TestCase):
+    def test_batch_summary_controls_removed(self):
+        html = (Path(__file__).resolve().parents[1] / "views/slang/index.html").read_text(encoding="utf-8")
+        for token in ('id="arcSummarize"', 'id="arcPrompt"', 'pollArcSummary', 'archive/summarize/status'):
+            self.assertNotIn(token, html)
+        self.assertIn('id="arcDeleteSelected"', html)
+        self.assertIn('archive/detail?term=', html)
+        self.assertIn('editor.revision !== revision', html)
 
 
 class GuessProviderSchemaTests(unittest.TestCase):

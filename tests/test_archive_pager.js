@@ -29,6 +29,7 @@ async function api(method,endpoint,data) {
     const page = Number(url.searchParams.get("page"));
     const q = url.searchParams.get("q") || "";
     const items = rows.filter(row=>row.term.includes(q));
+    if(url.searchParams.get("order") === "desc") items.reverse();
     const pages = Math.max(1,Math.ceil(items.length/10));
     const result = {page,pages,total:items.length,out_of_range:page>pages,items:items.slice((page-1)*10,page*10)};
     if (failNext) { failNext=false; throw new Error("offline failure"); }
@@ -40,13 +41,11 @@ async function api(method,endpoint,data) {
     rows=rows.filter(row=>!terms.includes(row.term)).map((row,i)=>({...row,number:i+1}));
     return {status:"ok",removed:terms.length};
   }
-  if (endpoint === "archive/summarize/status") return {running:false,done:1,failed:0};
-  if (endpoint === "archive/summarize") return {status:"ok"};
   throw new Error("Unexpected API: "+method+" "+endpoint);
 }
 const document = {getElementById:element,addEventListener(){},querySelectorAll(){return [];}};
-const context = vm.createContext({document,window:{},api,unwrap:x=>x,esc:String,mdPreview:String,fmtTime:()=>"now",setStatus:(n,text)=>{n.textContent=text;},flash(){},confirmInline:(button,fn)=>{fn();return true;},setTimeout(){},setInterval(){return 1;},clearInterval(){},console});
-vm.runInContext('var archivePage=1, archivePages=1, archiveQuery="", archiveTotal=0, archiveLoading=false, archiveLoadSeq=0; function $(id){return document.getElementById(id);}',context);
+const context = vm.createContext({document,window:{},api,unwrap:x=>x,esc:String,mdPreview:String,fmtTime:()=>"now",setStatus:(n,text)=>{n.textContent=text;},flash(){},confirmInline:(button,fn)=>{fn();return true;},setTimeout(){},setInterval(){return 1;},clearInterval(){},disarm(){},console});
+vm.runInContext('var archivePage=1, archivePages=1, archiveQuery="", archiveOrder="asc", archiveTotal=0, archiveLoading=false, archiveLoadSeq=0; function $(id){return document.getElementById(id);}',context);
 vm.runInContext(archive,context,{filename:"production-archive-tab.js"});
 async function settle() { for(let i=0;i<5;i++) await new Promise(resolve=>setImmediate(resolve)); }
 async function fire(id,type="click",extra={}) {
@@ -99,13 +98,25 @@ async function main() {
   const del={getAttribute:()=>"词21",disabled:false};
   await fire("arcBody","click",{target:{closest:selector=>selector==="button.arc-del"?del:null}});
   synced(2,2,20); assert.ok(!element("arcBody").innerHTML.includes('data-term="词21"'));
-  // 7. Real summary-status completion also refreshes both bars.
-  resetRows(9); await context.pollArcSummary(); synced(1,1,9);
+  // 7. Server sort changes page, preserves global numbers, and synchronizes both bars.
+  element("arcOrder").value="desc"; await fire("arcOrder","change"); synced(1,2,20);
+  assert.match(calls.at(-1).endpoint,/order=desc/);
+  assert.equal(context.window.__arcItems[0].number,20);
+  assert.equal(context.window.__arcItems.at(-1).number,11);
+  await fire("arcNextBottom"); synced(2,2,20);
+  assert.equal(context.window.__arcItems[0].number,10);
+  element("arcOrder").value="asc"; await fire("arcOrder","change"); synced(1,2,20);
   // 8. An older filter response cannot overwrite a newer reset response.
   resetRows(21); pauseNext=true; element("arcQ").value="词1"; await fire("arcSearch");
   await fire("arcReset"); synced(1,3,21); paused(); await settle(); synced(1,3,21);
   // 9. Failed loads leave both bars consistent and re-enable valid actions.
   failNext=true; await context.loadArchive(); synced(1,3,21); assert.match(element("arcBody").innerHTML,/加载失败/);
-  console.log("archive pager: 9 scenarios passed");
+  // 10. A stale ascending response cannot replace a newer descending response.
+  pauseNext=true; const old=context.loadArchive(); await settle();
+  element("arcOrder").value="desc"; await fire("arcOrder","change");
+  assert.equal(context.window.__arcItems[0].number,21);
+  paused(); await old; assert.equal(context.window.__arcItems[0].number,21);
+  synced(1,3,21);
+  console.log("archive pager: 10 scenarios passed");
 }
 main().catch(error=>{console.error(error);process.exitCode=1;});

@@ -37,7 +37,6 @@ class ArchiveManagementTests(unittest.IsolatedAsyncioTestCase):
         self.p = _new_probe(Path(self.tmp.name))
         p = self.p
         p._archive_path = Path(self.tmp.name)/"archive.db"
-        p._archive_summary_state, p._archive_summary_task = {}, None
         p._summary_tasks, p._pending_confirm = {}, {}
         p._titles, p._aliases, p._aliases_groups, p._alias_index = {}, {}, {}, {}
         p._title_exists = lambda word: word in p._titles
@@ -49,7 +48,6 @@ class ArchiveManagementTests(unittest.IsolatedAsyncioTestCase):
         p._is_blocked = lambda *a,**k:False
     async def asyncTearDown(self):
         for task in self.p._summary_tasks.values(): task.cancel()
-        if self.p._archive_summary_task: await self.p._archive_summary_task
         self.tmp.cleanup()
     def put(self, term, hint=SUMMARY): self.assertTrue(self.p._archive_put(term,hint,"search"))
     def sql(self, query, params=()):
@@ -176,7 +174,7 @@ class ArchiveManagementTests(unittest.IsolatedAsyncioTestCase):
         async def chat(**kw): calls.append(kw); return NS(completion_text=SUMMARY)
         self.p._pick_gate_provider = lambda:NS(text_chat=chat)
         result = await self.command("/梗档案 重整 测试词 | 排除无关资讯")
-        self.assertIn("已按提示词",result[0][1])
+        self.assertIn("已按纠错方向",result[0][1])
         self.assertIn("排除无关资讯",calls[0]["prompt"])
     async def test_sync_legacy_db_and_normal_term_refresh_compatibility(self):
         sync = load_sync_module()
@@ -302,13 +300,13 @@ class ArchiveManagementTests(unittest.IsolatedAsyncioTestCase):
         specs = []
         async def rich(event,spec,text,kind): specs.append(spec); yield ("image","sample")
         self.p._rich = rich
-        await self.command("/梗档案 2")
+        await self.command("/梗档案 翻页 2")
         self.assertEqual(specs[0]["title"],"梗档案")
         self.assertIn("2 / 2",specs[0]["subtitle"])
         self.assertEqual(len(specs[0]["sections"][0]["rows"]),1)
         self.assertIn("翻页",specs[0]["sections"][1]["text"])
         for arg in ("0","-1","1.5","3"):
-            self.assertIn("页数",(await self.command("/梗档案 "+arg))[0][1])
+            self.assertIn("页",(await self.command("/梗档案 翻页 "+arg))[0][1])
     async def test_detail_real_entry_reply_image_text_and_failure(self):
         self.put("测试词"); self.p._render_card = lambda data:Path(self.tmp.name)/"card.png"
         self.p.config["reply_mode"] = "image"
@@ -332,17 +330,18 @@ class ArchiveManagementTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.p._recycled("测试词"))
     async def test_panel_real_delete_and_summary_routes(self):
         self.put("测试词"); method = self.p._api_archive_summarize
-        with route(method,{"prompt":"  "}): self.assertEqual((await method())[1],400)
+        with route(method,{"direction":"  "}): self.assertEqual((await method())[1],400)
         calls = []
         async def chat(**kw): calls.append(kw); return NS(completion_text=SUMMARY)
         self.p._pick_gate_provider = lambda:NS(text_chat=chat)
-        with route(method,{"prompt":"删掉无关内容","terms":["测试词"]}):
-            self.assertEqual((await method())["status"],"started")
-        await self.p._archive_summary_task
+        version = self.p._archive_material("测试词")["version"]
+        data = {"term":"测试词","direction":"删掉无关内容","version":version,"draft":SUMMARY}
+        with route(method,data): self.assertEqual((await method())["status"],"ok")
+        self.assertEqual(self.p._archive_material("测试词")["version"],version)
         self.assertIn("删掉无关内容",calls[0]["prompt"])
         with route(self.p._api_archive_delete,{"terms":["测试词"]}):
             self.assertEqual((await self.p._api_archive_delete())["removed"],1)
-        with route(method,{"prompt":"强制刷新","terms":["测试词"]}): self.assertEqual((await method())[1],409)
+        with route(method,data): self.assertEqual((await method())[1],409)
         self.assertEqual(len(calls),1)
 
 class RankingManagementTests(unittest.IsolatedAsyncioTestCase):

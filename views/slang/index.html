@@ -119,6 +119,7 @@
   .modalMask { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; padding: 20px; background: rgba(15,23,42,.45); z-index: 30; }
   .modalMask.show { display: flex; }
   .modalBox { width: min(560px, 100%); background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 18px; box-shadow: 0 18px 48px rgba(0,0,0,.28); }
+  #arcEditModal .modalBox { max-height: calc(100vh - 40px); overflow-y: auto; }
   .modalBox h3 { margin: 0 0 6px; font-size: 16px; }
   .modalBox textarea { min-height: 170px; }
   .modalActions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
@@ -418,15 +419,14 @@
       <h2>梗档案</h2>
       <div class="row arc-search">
         <div class="field" style="flex:0 0 340px;"><label for="arcQ">搜索词或内容</label><input id="arcQ" type="text" placeholder="留空看全部" /></div>
+        <div class="field" style="flex:0 0 230px;"><label for="arcOrder">入库顺序</label><select id="arcOrder"><option value="asc">入库正序（最早在前）</option><option value="desc">入库倒序（最新在前）</option></select></div>
         <div class="field" style="flex:0 0 auto;"><button class="primary" id="arcSearch">搜索</button></div>
         <div class="field" style="flex:0 0 auto;"><button id="arcReset">清空搜索</button></div>
       </div>
-      <div class="hint">最早入库编号为 1；同时间按词键排序，删除后剩余编号连续重排，搜索不改变编号。删除进入独立回收站，保留原文与来源，永久停止该词的联网和 LLM 整理；本地词库查阅不受影响。数字词名可用 /梗档案 删除 按名 666。</div>
-      <div class="field" style="margin-top:10px;"><label for="arcPrompt">重新整理提示词（必填，1–2000 字）</label><textarea id="arcPrompt" maxlength="2000" rows="3" placeholder="例如：排除无关新闻，只保留可靠梗义；无法确认则明确写来源无，不要编造。"></textarea></div>
+      <div class="hint">最早入库编号为 1；同时间按词键排序，删除后剩余编号连续重排，搜索与倒序不改变编号。详情 /梗档案 2；翻页 /梗档案 翻页 2。删除进入独立回收站，保留原文与来源，永久停止该词的联网和 LLM 整理；本地词库查阅不受影响。数字词名可用 /梗档案 删除 按名 666。</div>
       <div class="row" style="margin-top:10px;">
-        <div class="field" style="flex:0 0 auto;"><button class="primary" id="arcSummarize">按提示词整理选中项 / 全部联网档案</button></div>
         <div class="field" style="flex:0 0 auto;"><button class="del" id="arcDeleteSelected">删除选中档案</button></div>
-        <div class="field" style="flex:1 1 320px;"><div class="hint" id="arcSummaryStatus">复用保存的材料和来源，不重新抓网；未勾选时整理全部非人工档案。勾选或单条重整可显式重整人工档案。失败保留旧文，旧档案只有历史摘要时会向模型注明。</div></div>
+        <div class="field" style="flex:1 1 320px;"><div class="hint">单条管理可编辑正文、填写重整方向并预览纠错结果；保存后才更新本地档案。只使用已存材料，不重新抓网。</div></div>
       </div>
       <div class="status" id="arcStatus"></div>
     </div>
@@ -598,16 +598,24 @@
   </div>
 </div>
 
-  <div class="modalMask" id="arcUploadModal">
+  <div class="modalMask" id="arcEditModal" role="dialog" aria-modal="true" aria-labelledby="arcEditHeading">
     <div class="modalBox">
-      <h3>上传梗到 cnmeme.wiki</h3>
-      <div class="hint">确认标题和正文后会提交到站方审核队列，审核通过才会进词库。</div>
-      <div class="field"><label for="arcUploadTitle">标题（2–40 字）</label><input id="arcUploadTitle" maxlength="40" placeholder="比如：哈基米" /></div>
-      <div class="field"><label for="arcUploadBody">正文（30–4000 字，写来源 + 用法）</label><textarea id="arcUploadBody" maxlength="4000" placeholder="来源：…&#10;用法：…"></textarea></div>
-      <div class="status" id="arcUploadStatus"></div>
+      <h3 id="arcEditHeading">管理梗档案</h3>
+      <div class="hint" id="arcEditMeta">加载档案…</div>
+      <div class="field"><label for="arcEditBody">档案正文（本地保存最多 2000 字）</label><textarea id="arcEditBody" maxlength="4000" style="min-height:190px;" placeholder="来源：…&#10;用法：…"></textarea></div>
+      <div class="field"><label for="arcEditDirection">重整方向（1–2000 字，仅纠正这一条）</label><textarea id="arcEditDirection" maxlength="2000" rows="3" style="min-height:76px;" placeholder="例如：这里混入了同名旅游景点，请剔除无关内容；保留谐音梗的可靠来源和用法。"></textarea></div>
+      <div class="hint">插件会组织完整纠错任务，只用已存材料和当前正文。重新整理仅回填预览，可继续编辑；点击保存编辑内容才落库。</div>
+      <details style="margin-top:12px;">
+        <summary>提交站方审核（独立操作）</summary>
+        <div class="hint" style="margin:8px 0;">本地保存不会上传。此处保留原投稿功能，明确提交后进入 cnmeme.wiki 审核队列；正文使用上方当前编辑内容，要求 30–4000 字。</div>
+        <div class="field"><label for="arcSubmitTitle">投稿标题（2–40 字，不更改本地词名）</label><input id="arcSubmitTitle" maxlength="40" /></div>
+        <button id="arcEditSubmit">提交站方审核</button>
+      </details>
+      <div class="status" id="arcEditStatus" role="status" aria-live="polite"></div>
       <div class="modalActions">
-        <button id="arcUploadCancel">取消</button>
-        <button class="primary" id="arcUploadGo">确认上传</button>
+        <button id="arcEditCancel">关闭 / 取消</button>
+        <button class="primary" id="arcEditSave">保存编辑内容</button>
+        <button id="arcEditRewrite">重新整理</button>
       </div>
     </div>
   </div>
@@ -634,6 +642,7 @@
     if (qScope !== null) scope = qScope;
   } catch (e) { /* 老浏览器忽略 */ }
   var activeTab = "dashboard";
+  var archiveOrder = "asc";
   var archivePage = 1;
   var archiveQuery = "";
   var archivePages = 1;
@@ -1140,7 +1149,7 @@
     syncArchivePager();
     try {
       $("arcBody").innerHTML = '<tr><td colspan="9" class="empty">加载中…</td></tr>';
-      var path = "archive?page=" + archivePage + "&size=10";
+      var path = "archive?page=" + archivePage + "&size=10&order=" + archiveOrder;
       if (archiveQuery) path += "&q=" + encodeURIComponent(archiveQuery);
       var payload = unwrap(await api("GET", path));
       if (seq !== archiveLoadSeq) return;
@@ -1159,9 +1168,7 @@
         return '<tr data-idx="' + idx + '"><td><input class="arc-select" type="checkbox" data-idx="' + idx + '" aria-label="选择档案" /></td><td class="meta">' + it.number + '</td><td class="name">' + esc(it.term) + '</td><td>' + badge + '</td>' +
           '<td class="meta">' + esc(srcLabel) + '</td><td class="meta">' + (it.hits || 0) + " / " + (it.searches || 0) + '</td>' +
           '<td class="meta">' + esc(fmtTime(it.updated_at)) + '</td><td>' + preview + '</td>' +
-          '<td><button class="mini arc-edit" data-idx="' + idx + '">编辑</button> ' +
-          '<button class="mini arc-rewrite" data-idx="' + idx + '">重整</button> ' +
-          '<button class="mini arc-upload" data-idx="' + idx + '">上传</button> ' +
+          '<td><button class="mini arc-manage" data-idx="' + idx + '">管理 / 纠错</button> ' +
           '<button class="mini del arc-del" data-term="' + esc(it.term) + '">删除</button></td></tr>';
       }).join("") : '<tr><td colspan="9" class="empty">没有匹配的档案</td></tr>';
       window.__arcItems = items;
@@ -1172,6 +1179,11 @@
       if (seq === archiveLoadSeq) { archiveLoading = false; syncArchivePager(); }
     }
   }
+  $("arcOrder").addEventListener("change", function () {
+    archiveOrder = this.value === "desc" ? "desc" : "asc";
+    archivePage = 1;
+    return loadArchive();
+  });
   $("arcSearch").addEventListener("click", function () {
     archiveQuery = $("arcQ").value.trim();
     archivePage = 1;
@@ -1210,67 +1222,135 @@
   });
   syncArchivePager();
 
-  var arcUploadItem = null;
-  function openArcUpload(item) {
-    arcUploadItem = item;
-    $("arcUploadTitle").value = item.term || "";
-    $("arcUploadBody").value = item.hint || "";
-    setStatus($("arcUploadStatus"), "");
-    $("arcUploadModal").classList.add("show");
-    setTimeout(function () { $("arcUploadTitle").focus(); }, 0);
+  var arcEditor = null;
+  function syncArchiveEditor() {
+    var item = arcEditor;
+    var unavailable = !item || item.loading;
+    $("arcEditBody").disabled = unavailable || !!(item && item.saving);
+    $("arcEditDirection").disabled = unavailable || !!(item && item.saving);
+    $("arcSubmitTitle").disabled = unavailable || !!(item && item.saving);
+    ["arcEditSave", "arcEditRewrite", "arcEditSubmit"].forEach(function (id) {
+      $(id).disabled = unavailable || !!(item && (item.generating || item.saving || item.submitting));
+    });
+    $("arcEditCancel").disabled = !!(item && (item.saving || item.submitting));
+    $("arcEditRewrite").textContent = item && item.generating ? "正在生成预览…" : "重新整理";
+    $("arcEditSave").textContent = item && item.saving ? "保存中…" : "保存编辑内容";
   }
-  function closeArcUpload() {
-    $("arcUploadModal").classList.remove("show");
-    arcUploadItem = null;
-  }
-  $("arcUploadCancel").addEventListener("click", closeArcUpload);
-  $("arcUploadModal").addEventListener("click", function (ev) {
-    if (ev.target === this) closeArcUpload();
-  });
-  document.addEventListener("keydown", function (ev) {
-    if (ev.key === "Escape" && $("arcUploadModal").classList.contains("show")) closeArcUpload();
-  });
-  $("arcUploadGo").addEventListener("click", async function () {
-    var title = ($("arcUploadTitle").value || "").trim();
-    var body = ($("arcUploadBody").value || "").trim();
-    if (title.length < 2 || title.length > 40) { setStatus($("arcUploadStatus"), "标题要 2–40 字", "err"); return; }
-    if (body.length < 30 || body.length > 4000) { setStatus($("arcUploadStatus"), "正文要 30–4000 字", "err"); return; }
-    var btn = this;
-    btn.disabled = true;
-    setStatus($("arcUploadStatus"), "上传中…");
+  async function openArchiveEditor(item) {
+    var editor = { term:item.term, loading:true, version:"", revision:0 };
+    arcEditor = editor;
+    $("arcEditHeading").textContent = "管理梗档案 · " + item.term;
+    $("arcEditMeta").textContent = "加载实际档案与版本…";
+    $("arcEditBody").value = "";
+    $("arcEditDirection").value = "";
+    $("arcSubmitTitle").value = item.term;
+    $("arcEditSubmit").textContent = "提交站方审核";
+    disarm($("arcEditSubmit"));
+    setStatus($("arcEditStatus"), "");
+    $("arcEditModal").classList.add("show");
+    syncArchiveEditor();
     try {
-      var p = unwrap(await api("POST", "contrib/create", { scope: scope, title: title, content_md: body }));
-      if (p && p.status === "error") throw new Error(p.message || "上传失败");
-      closeArcUpload();
-      flash("已提交审核（编号 " + (p.short_id || p.request_id) + "）", "ok");
-      await loadSubmissions();
+      var payload = unwrap(await api("GET", "archive/detail?term=" + encodeURIComponent(item.term)));
+      if (arcEditor !== editor) return;
+      if (!payload || payload.status !== "ok") throw new Error(payload && payload.message || "档案不可用");
+      editor.version = payload.version;
+      editor.loading = false;
+      $("arcEditBody").value = payload.hint || "";
+      $("arcEditMeta").textContent = "编号 " + payload.number + " · 本地词名：" + payload.term + " · 原始渠道：" + (payload.original_source || payload.source || "–") + (payload.legacy ? " · 旧材料仅为历史摘要" : " · 已保留原始材料");
+      syncArchiveEditor();
+      $("arcEditBody").focus();
     } catch (e) {
-      setStatus($("arcUploadStatus"), "上传失败：" + (e.message || e), "err");
-    } finally { btn.disabled = false; }
-  });
-
-  var arcSummaryTimer = null;
-  function stopArcSummaryPoll() {
-    if (arcSummaryTimer) { clearInterval(arcSummaryTimer); arcSummaryTimer = null; }
-  }
-  async function pollArcSummary() {
-    try {
-      var p = unwrap(await api("GET", "archive/summarize/status"));
-      var total = p.total || 0;
-      var processed = p.processed || 0;
-      var text = p.running
-        ? "整理中… " + processed + " / " + total + (p.current ? "（" + p.current + "）" : "")
-        : "已结束：成功 " + (p.done || 0) + " 条，失败 " + (p.failed || 0) + " 条" + (p.error ? "；" + p.error : "");
-      $("arcSummaryStatus").textContent = text;
-      if (!p.running) {
-        stopArcSummaryPoll();
-        $("arcSummarize").disabled = false;
-        await loadArchive();
-      }
-    } catch (e) {
-      $("arcSummaryStatus").textContent = "读取进度失败：" + (e.message || e);
+      if (arcEditor === editor) setStatus($("arcEditStatus"), "加载失败：" + (e.message || e) + "；请关闭后重新打开。", "err");
     }
   }
+  function closeArchiveEditor() {
+    if (arcEditor && (arcEditor.saving || arcEditor.submitting)) return;
+    arcEditor = null;
+    $("arcEditModal").classList.remove("show");
+    syncArchiveEditor();
+  }
+  $("arcEditCancel").addEventListener("click", closeArchiveEditor);
+  $("arcEditModal").addEventListener("click", function (ev) { if (ev.target === this) closeArchiveEditor(); });
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape" && $("arcEditModal").classList.contains("show")) closeArchiveEditor();
+  });
+  ["arcEditBody", "arcEditDirection", "arcSubmitTitle"].forEach(function (id) {
+    $(id).addEventListener("input", function () { if (arcEditor) arcEditor.revision += 1; });
+  });
+  $("arcEditRewrite").addEventListener("click", async function () {
+    var editor = arcEditor;
+    if (!editor || editor.loading || editor.generating || editor.saving || editor.submitting) return;
+    var direction = $("arcEditDirection").value.trim();
+    if (!direction || direction.length > 2000) { setStatus($("arcEditStatus"), "请填写 1–2000 字重整方向", "err"); return; }
+    var revision = editor.revision;
+    var draft = $("arcEditBody").value;
+    editor.generating = true;
+    syncArchiveEditor();
+    setStatus($("arcEditStatus"), "正在生成单条纠错预览，原档案尚未修改…");
+    try {
+      var result = unwrap(await api("POST", "archive/summarize", {term:editor.term, direction:direction, version:editor.version, draft:draft}));
+      if (arcEditor !== editor) return;
+      if (!result || result.status !== "ok" || result.term !== editor.term || result.version !== editor.version) throw new Error(result && result.message || "预览版本无效");
+      if (editor.revision !== revision || $("arcEditBody").value !== draft) {
+        setStatus($("arcEditStatus"), "生成期间你已编辑内容，本次预览未覆盖。可保留手工稿，或按当前内容再次整理。");
+        return;
+      }
+      $("arcEditBody").value = result.hint;
+      editor.revision += 1;
+      setStatus($("arcEditStatus"), "预览已回填，可继续编辑；尚未保存。", "ok");
+    } catch (e) {
+      if (arcEditor === editor) setStatus($("arcEditStatus"), "重新整理失败：" + (e.message || e) + "；当前编辑与原档案均保留。", "err");
+    } finally {
+      if (arcEditor === editor) { editor.generating = false; syncArchiveEditor(); }
+    }
+  });
+  $("arcEditSave").addEventListener("click", async function () {
+    var editor = arcEditor;
+    if (!editor || editor.loading || editor.generating || editor.saving || editor.submitting) return;
+    var hint = $("arcEditBody").value.trim();
+    if (hint.length > 2000) { setStatus($("arcEditStatus"), "本地档案内容最多 2000 字；独立投稿允许 30–4000 字。", "err"); return; }
+    editor.saving = true;
+    syncArchiveEditor();
+    setStatus($("arcEditStatus"), "正在保存你明确确认的编辑内容，请稍候…");
+    try {
+      var result = unwrap(await api("POST", "archive/save", {term:editor.term, hint:hint, version:editor.version}));
+      if (arcEditor !== editor) return;
+      if (!result || result.status !== "ok") throw new Error(result && result.message || "保存失败");
+      editor.version = result.version;
+      setStatus($("arcEditStatus"), "编辑内容已保存到本地；未提交站方审核。", "ok");
+      await loadArchive();
+    } catch (e) {
+      if (arcEditor === editor) setStatus($("arcEditStatus"), "保存失败：" + (e.message || e) + "；编辑内容仍保留，请核对后重新打开。", "err");
+    } finally {
+      if (arcEditor === editor) { editor.saving = false; syncArchiveEditor(); }
+    }
+  });
+  $("arcEditSubmit").addEventListener("click", function () {
+    var editor = arcEditor;
+    if (!editor || editor.loading || editor.generating || editor.saving || editor.submitting) return;
+    var title = $("arcSubmitTitle").value.trim();
+    var body = $("arcEditBody").value.trim();
+    if (title.length < 2 || title.length > 40) { setStatus($("arcEditStatus"), "投稿标题要 2–40 字", "err"); return; }
+    if (body.length < 30 || body.length > 4000) { setStatus($("arcEditStatus"), "投稿正文要 30–4000 字", "err"); return; }
+    var btn = this;
+    confirmInline(btn, async function () {
+      if (arcEditor !== editor || editor.generating || editor.saving || editor.submitting) return;
+      editor.submitting = true;
+      syncArchiveEditor();
+      try {
+        var result = unwrap(await api("POST", "contrib/create", {scope:scope, title:title, content_md:body, archive_term:editor.term, version:editor.version}));
+        if (arcEditor !== editor) return;
+        if (!result || result.status === "error") throw new Error(result && result.message || "提交失败");
+        setStatus($("arcEditStatus"), "已提交站方审核（编号 " + (result.short_id || result.request_id) + "）；本地正文未因此修改。", "ok");
+        await loadSubmissions();
+      } catch (e) {
+        if (arcEditor === editor) setStatus($("arcEditStatus"), "提交审核失败：" + (e.message || e), "err");
+      } finally {
+        if (arcEditor === editor) { editor.submitting = false; btn.textContent = "提交站方审核"; syncArchiveEditor(); }
+      }
+    }, "确认提交审核");
+  });
+
   function selectedArchiveTerms() {
     return Array.prototype.map.call(document.querySelectorAll(".arc-select:checked"), function (cb) {
       return (window.__arcItems || [])[Number(cb.dataset.idx)];
@@ -1294,72 +1374,12 @@
       finally { btn.disabled = false; }
     });
   });
-  async function startArchiveSummary(terms) {
-    var prompt = $("arcPrompt").value.trim();
-    if (!prompt) { setStatus($("arcStatus"), "请先填写整理提示词", "err"); return; }
-    $("arcSummarize").disabled = true;
-    $("arcSummaryStatus").textContent = "启动中…";
-    try {
-      var data = { prompt: prompt };
-      if (terms.length) data.terms = terms;
-      var p = unwrap(await api("POST", "archive/summarize", data));
-      if (p && p.status === "error") throw new Error(p.message || "启动失败");
-      stopArcSummaryPoll();
-      arcSummaryTimer = setInterval(pollArcSummary, 1500);
-      await pollArcSummary();
-    } catch (e) {
-      $("arcSummarize").disabled = false;
-      $("arcSummaryStatus").textContent = "启动失败：" + (e.message || e);
-    }
-  }
-  $("arcSummarize").addEventListener("click", function () { startArchiveSummary(selectedArchiveTerms()); });
-
   $("arcBody").addEventListener("click", function (ev) {
-    var rewrite = ev.target.closest("button.arc-rewrite");
-    if (rewrite) {
-      var item = (window.__arcItems || [])[Number(rewrite.dataset.idx)];
-      if (item) startArchiveSummary([item.term]);
-      return;
-    }
-    var edit = ev.target.closest("button.arc-edit");
-    var up = ev.target.closest("button.arc-upload");
+    var manage = ev.target.closest("button.arc-manage");
     var del = ev.target.closest("button.arc-del");
-    if (up) {
-      var upIdx = Number(up.getAttribute("data-idx"));
-      var upItem = (window.__arcItems || [])[upIdx];
-      if (upItem) openArcUpload(upItem);
-      return;
-    }
-    if (edit) {
-      var idx = Number(edit.getAttribute("data-idx"));
-      var item = (window.__arcItems || [])[idx];
-      if (!item) return;
-      var tr = edit.closest("tr");
-      var next = tr.nextElementSibling;
-      if (next && next.classList.contains("arc-edit-row")) { next.remove(); return; }
-      var row = document.createElement("tr");
-      row.className = "arc-edit-row";
-      row.innerHTML = '<td colspan="9"><div style="display:flex;gap:8px;align-items:flex-start;">' +
-        '<textarea style="flex:1;min-height:90px;" maxlength="2000">' + esc(item.hint || "") + '</textarea>' +
-        '<div style="display:flex;flex-direction:column;gap:6px;">' +
-        '<button class="mini primary arc-save" data-term="' + esc(item.term) + '">保存</button>' +
-        '<button class="mini arc-cancel">取消</button></div></div>' +
-        '<div class="hint">保存后 source 会标为 manual；清空内容会保留原 status。</div></td>';
-      tr.parentNode.insertBefore(row, tr.nextSibling);
-      row.querySelector(".arc-cancel").addEventListener("click", function () { row.remove(); });
-      row.querySelector(".arc-save").addEventListener("click", async function () {
-        var hint = row.querySelector("textarea").value.trim();
-        this.disabled = true;
-        try {
-          var p = unwrap(await api("POST", "archive/save", { term: item.term, hint: hint }));
-          if (p && p.status === "error") throw new Error(p.message || "保存失败");
-          flash("档案已保存", "ok");
-          await loadArchive();
-        } catch (e) {
-          setStatus($("arcStatus"), "保存失败：" + (e.message || e), "err");
-          this.disabled = false;
-        }
-      });
+    if (manage) {
+      var item = (window.__arcItems || [])[Number(manage.dataset.idx)];
+      if (item) return openArchiveEditor(item);
       return;
     }
     if (del) {
