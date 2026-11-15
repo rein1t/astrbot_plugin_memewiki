@@ -3,33 +3,121 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import contextlib
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+import time
 import types
 import unittest
 from unittest.mock import patch
 
 SOURCE = Path(__file__).resolve().parents[1] / 'main.py'
-NAMES = {'_run_sync_process', '_run_sync_process_blocking', 'terminate'}
+EXECUTED = {
+    '_run_sync_process',
+    '_run_sync_process_blocking',
+    '_kill_sync_tree',
+    '_track_sync_handle',
+    '_untrack_sync_handle',
+    '_reap_sync_procs',
+    'terminate',
+}
 tree = ast.parse(SOURCE.read_text(encoding='utf-8-sig'))
 original = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'MemeWiki')
-methods = [n for n in original.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in NAMES]
-if {n.name for n in methods} != NAMES:
+methods = [n for n in original.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in EXECUTED]
+if {n.name for n in methods} != EXECUTED:
     raise AssertionError('Production methods changed; update extraction explicitly')
 cls = ast.ClassDef(name='Lifecycle', bases=[], keywords=[], body=methods, decorator_list=[])
 module = ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[]))
 logger = types.SimpleNamespace(info=lambda *a, **kw: None, warning=lambda *a, **kw: None)
-ns = {'asyncio': asyncio, 'subprocess': subprocess, 'logger': logger}
+# 生产代码引用的模块级常量（超时阈值与提示文案）从 main.py 原样取，不在测试里另写一份。
+# 只取被抽出的方法实际引用到的名字，避免把整个常量区（含 Path 等依赖）拖进来。
+referenced = {
+    node.id for method in methods for node in ast.walk(method)
+    if isinstance(node, ast.Name) and isinstance(node.id, str) and node.id.isupper()
+}
+CONSTANTS = [
+    node for node in tree.body
+    if isinstance(node, ast.Assign)
+    and all(isinstance(t, ast.Name) for t in node.targets)
+    and all(isinstance(t.id, str) and t.id.isupper() for t in node.targets)
+    and node.targets[0].id in referenced
+]
+ns = {'asyncio': asyncio, 'subprocess': subprocess, 'contextlib': contextlib, 'logger': logger}
+exec(compile(ast.fix_missing_locations(ast.Module(body=CONSTANTS, type_ignores=[])), str(SOURCE), 'exec'), ns)
 exec(compile(module, str(SOURCE), 'exec'), ns)
 Lifecycle = ns['Lifecycle']
+
+
+# 子进程脚本：自己再起一个孙进程（模拟 sync_memes.py -> pack_data.py），
+# 把孙进程 pid 写进文件，然后自己长睡。用来验证收树是否真的收干净。
+CHILD_WITH_GRANDCHILD = (
+    "import subprocess,sys,time\n"
+    "g=subprocess.Popen([sys.executable,'-c','import time;time.sleep(120)'])\n"
+    "open(sys.argv[1],'w').write(str(g.pid))\n"
+    "time.sleep(120)\n"
+)
+
+
+def pid_alive(pid: int) -> bool:
+    """进程还活着吗（跨平台，不依赖 psutil）。"""
+    if not pid:
+        return False
+    if os.name == 'nt':
+        done = subprocess.run(
+            ['tasklist', '/FI', 'PID eq %d' % pid, '/NH'],
+            capture_output=True, text=True, timeout=30,
+        )
+        return str(pid) in (done.stdout or '')
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def wait_pid_dead(pid: int, timeout: float = 20.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not pid_alive(pid):
+            return True
+        time.sleep(0.1)
+    return not pid_alive(pid)
+
+
+def kill_pid(pid: int) -> None:
+    """测试兜底清理，绝不留脏进程。"""
+    if not pid:
+        return
+    if os.name == 'nt':
+        subprocess.run(['taskkill', '/F', '/T', '/PID', str(pid)],
+                       capture_output=True, timeout=30)
+    else:
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+
+
+def read_pidfile(path: Path) -> int:
+    try:
+        text = path.read_text(encoding='utf-8').strip()
+    except OSError:
+        return 0
+    try:
+        return int(text)
+    except ValueError:
+        return 0
 
 
 class SyncLifecycleTests(unittest.IsolatedAsyncioTestCase):
     def instance(self):
         obj = Lifecycle()
         obj._sync_proc = None
+        obj._sync_procs = []
+        obj._sync_gen = 0
         obj._sync_task = None
         obj._session = None
         return obj
@@ -81,6 +169,93 @@ class SyncLifecycleTests(unittest.IsolatedAsyncioTestCase):
             if not task.done():
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+    async def _read_grandchild_pid(self, path: Path, timeout: float = 20.0) -> int:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            pid = read_pidfile(path)
+            if pid:
+                return pid
+            await asyncio.sleep(0.05)
+        return 0
+
+    async def test_cancel_in_thread_fallback_reaps_the_grandchild_too(self):
+        """线程退路里取消外层协程，sync 自己起的 pack 孙进程也必须被收干净。"""
+        obj = self.instance()
+        pidfile = Path(self.id().replace('.', '_') + '_cancel.pid')
+        pidfile = Path(tempfile.gettempdir()) / pidfile
+        task = asyncio.create_task(obj._run_sync_process(
+            [sys.executable, '-c', CHILD_WITH_GRANDCHILD, str(pidfile)], dict(os.environ)))
+        obj._sync_task = task
+        grandchild = 0
+        try:
+            with patch.object(asyncio, 'create_subprocess_exec', side_effect=NotImplementedError):
+                grandchild = await self._read_grandchild_pid(pidfile)
+                self.assertTrue(grandchild, 'blocking fallback never started the child process')
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            self.assertTrue(wait_pid_dead(grandchild),
+                'cancelling the thread fallback left the grandchild alive (no process-tree reap)')
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            kill_pid(grandchild)
+            try:
+                pidfile.unlink()
+            except OSError:
+                pass
+
+    async def test_terminate_reaps_thread_fallback_subtree(self):
+        """terminate() 在线程退路下也要按进程树收割，不能只看 _sync_proc。"""
+        obj = self.instance()
+        pidfile = Path(tempfile.gettempdir()) / (self.id().replace('.', '_') + '_term.pid')
+        task = asyncio.create_task(obj._run_sync_process(
+            [sys.executable, '-c', CHILD_WITH_GRANDCHILD, str(pidfile)], dict(os.environ)))
+        obj._sync_task = task
+        grandchild = 0
+        try:
+            with patch.object(asyncio, 'create_subprocess_exec', side_effect=NotImplementedError):
+                grandchild = await self._read_grandchild_pid(pidfile)
+                self.assertTrue(grandchild, 'blocking fallback never started the child process')
+                await asyncio.wait_for(obj.terminate(), timeout=30)
+            self.assertTrue(wait_pid_dead(grandchild),
+                'terminate() returned while the thread-fallback grandchild was still alive')
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            kill_pid(grandchild)
+            try:
+                pidfile.unlink()
+            except OSError:
+                pass
+
+    async def test_stale_generation_child_kills_itself_before_communicate(self):
+        """取消已发出后才出生的子进程必须自己收树，不能变成失控的孤儿。"""
+        obj = self.instance()
+        pidfile = Path(tempfile.gettempdir()) / (self.id().replace('.', '_') + '_stale.pid')
+        obj._sync_gen = 7
+        rc, text = await asyncio.to_thread(
+            obj._run_sync_process_blocking,
+            [sys.executable, '-c', CHILD_WITH_GRANDCHILD, str(pidfile)],
+            dict(os.environ), 0)
+        grandchild = read_pidfile(pidfile)
+        try:
+            self.assertEqual(rc, -1)
+            self.assertEqual(text, '')
+            self.assertEqual(obj._sync_procs, [],
+                'stale handle stayed registered; a later terminate() would have nothing to reap')
+            self.assertIsNone(obj._sync_proc)
+            if grandchild:
+                self.assertTrue(wait_pid_dead(grandchild),
+                    'stale-generation child was left running after cancellation was already requested')
+        finally:
+            kill_pid(grandchild)
+            try:
+                pidfile.unlink()
+            except OSError:
+                pass
 
 
 if __name__ == '__main__':

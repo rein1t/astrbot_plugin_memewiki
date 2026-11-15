@@ -29,6 +29,11 @@ class Request:
     async def get_json(self, **kw): return self.data
 def route(method, data=None, args=None):
     return mock.patch.dict(method.__globals__, {"request":Request(data,args), "jsonify":lambda value:value})
+def _next_stamp(conn, column):
+    """比当前最大值再往后挪 1 毫秒：让连续插入的档案在 created_at 上严格递增。"""
+    row = conn.execute("SELECT COALESCE(MAX(" + column + "),0) FROM archive").fetchone()
+    return float(row[0] or 0) + 0.001
+
 async def collect(generator): return [item async for item in generator]
 
 class ArchiveManagementTests(unittest.IsolatedAsyncioTestCase):
@@ -49,7 +54,14 @@ class ArchiveManagementTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         for task in self.p._summary_tasks.values(): task.cancel()
         self.tmp.cleanup()
-    def put(self, term, hint=SUMMARY): self.assertTrue(self.p._archive_put(term,hint,"search"))
+    def put(self, term, hint=SUMMARY):
+        # created_at 决定档案编号（ROW_NUMBER ORDER BY created_at, term）。
+        # Windows 的 time.time() 最小刻度约 15.6ms，连续两次 put 可能拿到同一个值，
+        # 编号就退化成按词名二进制序，用例会随机挂。这里显式保证插入顺序单调。
+        self.assertTrue(self.p._archive_put(term,hint,"search"))
+        with contextlib.closing(self.p._archive_conn()) as conn, conn:
+            conn.execute("UPDATE archive SET created_at=?, updated_at=? WHERE term=?",
+                         (_next_stamp(conn, "created_at"), _next_stamp(conn, "updated_at"), term))
     def sql(self, query, params=()):
         with contextlib.closing(self.p._archive_conn()) as conn, conn:
             return conn.execute(query,params).fetchall()

@@ -37,10 +37,16 @@ def normalize_tag(value) -> str:
 
 
 def clean_tags(items) -> list:
-    """把接口返回的 items 收成合法标签名列表；非法项逐条丢弃。"""
+    """把接口返回的 items 收成合法标签名列表；非法项逐条丢弃。
+
+    只认列表：站方改版或中间层返回字符串/对象时，逐字符迭代会造出一堆
+    单字「标签」，那种目录比没有更危险，这里直接当空。
+    """
+    if not isinstance(items, (list, tuple)):
+        return []
     out = []
     seen = set()
-    for item in items or []:
+    for item in items:
         name = item.get("tag") if isinstance(item, dict) else item
         if not isinstance(name, str):
             continue

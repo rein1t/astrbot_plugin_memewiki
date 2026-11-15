@@ -61,11 +61,14 @@ def _load_main_probes():
         "_scope_label", "_annual_data", "_annual_summary", "_archive_conn",
         "_spec_to_text", "_render_doc", "_render_doc_columns", "_help_spec", "_rich", "_want_image",
         "_archive_page", "_archive_search_summary", "_summarize_search", "_summary_prompt",
-        "_tag_catalog", "_tag_catalog_path", "_archive_hint_usable",
+        "_tag_catalog", "_tag_catalog_path", "_archive_hint_usable", "_catalog_prompt_block",
         "_summary_format_rules", "_submit_video", "_api_contrib_video", "_video_status_note", "contribute_video_cmd", "contribute_status_cmd",
         "_schedule_search_summary", "_find", "_local_lookup", "_search_online",
         "_pick_gate_provider", "_group_label", "_set_group_label", "_scope_overview",
+        "_archive_tags_value", "_archive_effective_tags",
         "_worth_search", "_archive_resolve", "_archive_commit", "_archive_preview", "_archive_correction_prompt",
+        "_archive_batch_state", "_api_archive_batch_state", "_api_archive_batch_cancel",
+        "_archive_batch_message",
         "_api_archive_summarize", "_api_archive_summarize_batch", "_archive_batch_run",
         "_archive_pending_count", "_archive_pending_terms", "_archive_batch_targets",
         "_api_archive_detail", "_api_contrib_create", "_api_contrib_request", "_summary_hint_usable",
@@ -127,10 +130,11 @@ def _load_main_probes():
         "_STYLE_LABELS", "_HELP_SECTIONS", "_LEGACY_CONFIG", "_LEGACY_MISSING",
         "_SOCIAL_PHRASES", "_ARCHIVE_JUNK", "_SUBMIT_LABELS", "SEARCH_CLIP",
         "WIKI_ORIGIN", "INTEGRATION_ENTRY_PATH", "INTEGRATION_REQUEST_PATH", "INTEGRATION_VIDEO_PATH",
+        "ARCHIVE_REFRESH_DIRECTION", "ARCHIVE_BATCH_CHUNK", "ARCHIVE_BATCH_BUDGET", "ARCHIVE_BATCH_MIN_ROOM",
         "PUBLIC_MEMES_PATH", "_QUIZ_PROMPT",
-        "ARCHIVE_REFRESH_DIRECTION", "ARCHIVE_BATCH_MAX", "ARCHIVE_BATCH_BUDGET", "ARCHIVE_BATCH_MIN_ROOM",
         "PLUGIN_DIR", "SYNC_SCRIPT", "SYNC_HARD_TIMEOUT", "SYNC_TIMEOUT_MSG",
         "SYNC_BUDGET_DEFAULT", "SYNC_BUDGET_MIN", "SYNC_BUDGET_MAX", "SYNC_SUMMARY_PREFIX",
+        "CATALOG_PROMPT_NAMES", "CATALOG_PROMPT_CHARS",
     }
     helpers = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted_methods]
     module_classes = [

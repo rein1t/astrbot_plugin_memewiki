@@ -429,9 +429,12 @@
       <div class="hint">最早入库编号为 1；同时间按词键排序，删除后剩余编号连续重排，搜索与倒序不改变编号。详情 /梗档案 2；翻页 /梗档案 翻页 2。删除进入独立回收站，保留原文与来源，永久停止该词的联网和 LLM 整理；本地词库查阅不受影响。数字词名可用 /梗档案 删除 按名 666。</div>
       <div class="row" style="margin-top:10px;">
         <div class="field" style="flex:0 0 auto;"><button class="primary" id="arcBatchRefresh">一键整理</button></div>
+        <div class="field" style="flex:0 0 auto;"><button class="mini" id="arcBatchCancel" hidden>停止整理</button></div>
+        <div class="field" style="flex:0 0 auto;"><button class="mini" id="arcSelClear">清空选择</button></div>
         <div class="field" style="flex:0 0 auto;"><button class="del" id="arcDeleteSelected">删除选中档案</button></div>
-        <div class="field" style="flex:1 1 320px;"><div class="hint">一键整理：勾选则只整理所选，不勾选则从最久没整理的那条开始整理全部待整理的档案（本轮最多 200 条 / 15 分钟，剩下的再点一次接着往下走）。整理只改本地正文，不会自动上传；单条管理可编辑正文、填写重整方向并预览纠错结果；保存后才更新本地档案。方向含公开网页 URL 时读取指定页作为纠错证据；未提供 URL 时只用已存材料。</div></div>
+        <div class="field" style="flex:1 1 320px;"><div class="hint">一键整理：勾选则只整理所选（跨页累计，可清空），不勾选则整理点下去那一刻的全部档案。点一下就开始，整轮在后台按固定队列自己往下走，面板会报进度和「还剩多少」，可随时点停止；整理只改本地正文，不会自动上传。单条管理可编辑正文、填写重整方向并预览纠错结果，保存后才更新本地档案；方向含公开网页 URL 时读取指定页作为纠错证据，未提供 URL 时只用已存材料。</div></div>
       </div>
+      <div class="hint" id="arcSelInfo"></div>
       <div class="status" id="arcStatus"></div>
     </div>
     <div class="panel">
@@ -1146,6 +1149,45 @@
 
   /* ---------------- 档案 ---------------- */
 
+  /* 跨页累计的勾选集合：按词名记，翻页不清空，点「清空选择」或取消勾选才移除。 */
+  var arcSelected = {};
+  var arcBatchTimer = null;
+  var arcBatchLast = null;
+  /* 进度轮询间隔（毫秒）：整轮在后台跑，面板每 1.2 秒问一次状态。 */
+  var ARC_BATCH_POLL_MS = 1200;
+
+  function arcSelectionTerms() {
+    var seen = {};
+    var out = [];
+    function push(term) {
+      if (!term || Object.prototype.hasOwnProperty.call(seen, term)) return;
+      seen[term] = true;
+      out.push(term);
+    }
+    Object.keys(arcSelected).forEach(push);
+    Array.prototype.forEach.call(document.querySelectorAll(".arc-select:checked"), function (cb) {
+      var item = (window.__arcItems || [])[Number(cb.dataset.idx)];
+      if (item) push(item.term);
+    });
+    return out;
+  }
+
+  function syncArcSelectionInfo() {
+    var n = arcSelectionTerms().length;
+    var el = $("arcSelInfo");
+    if (el) el.textContent = n ? ("已选 " + n + " 条（跨页累计）；点「清空选择」可全部取消。") : "";
+    var all = $("arcSelectAll");
+    if (all) {
+      var items = window.__arcItems || [];
+      var total = items.length;
+      var hit = 0;
+      items.forEach(function (item) {
+        if (item && Object.prototype.hasOwnProperty.call(arcSelected, item.term)) hit += 1;
+      });
+      all.checked = total > 0 && hit === total;
+    }
+  }
+
   function syncArchivePager() {
     ["", "Bottom"].forEach(function (suffix) {
       $("arcPageInfo" + suffix).textContent = "第 " + archivePage + " / " + archivePages + " 页 · 共 " + archiveTotal + " 条";
@@ -1171,20 +1213,21 @@
       archivePages = payload.pages || 1;
       archiveTotal = payload.total || 0;
       if (payload.out_of_range && archivePage > 1) { archivePage = archivePages; return loadArchive(); }
-      $("arcSelectAll").checked = false;
       var currentPage = payload.page || 1;
       archivePage = currentPage;
       syncArchivePager();
       $("arcBody").innerHTML = items.length ? items.map(function (it, idx) {
         var preview = it.hint ? esc(mdPreview(String(it.hint)).slice(0, 120)) : '<span class="hint">（空）</span>';
         var srcLabel = it.source === "manual" ? "人工" : (it.source === "llm" ? "LLM 整理" : (it.source === "search" ? "联网" : (it.source || "–")));
-        return '<tr data-idx="' + idx + '"><td><input class="arc-select" type="checkbox" data-idx="' + idx + '" aria-label="选择档案" /></td><td class="meta">' + it.number + '</td><td class="name">' + esc(it.term) + '</td>' +
+        var picked = Object.prototype.hasOwnProperty.call(arcSelected, it.term) ? " checked" : "";
+        return '<tr data-idx="' + idx + '"><td><input class="arc-select" type="checkbox" data-idx="' + idx + '" aria-label="选择档案"' + picked + ' /></td><td class="meta">' + it.number + '</td><td class="name">' + esc(it.term) + '</td>' +
           '<td class="meta arc-source">' + esc(srcLabel) + '</td><td class="meta">' + (it.hits || 0) + " / " + (it.searches || 0) + '</td>' +
           '<td class="meta arc-time">' + esc(fmtTime(it.updated_at)) + '</td><td class="arc-preview">' + preview + '</td>' +
           '<td class="arc-actions"><button class="mini arc-manage" data-idx="' + idx + '">管理</button> ' +
           '<button class="mini del arc-del" data-term="' + esc(it.term) + '">删除</button></td></tr>';
       }).join("") : '<tr><td colspan="8" class="empty">没有匹配的档案</td></tr>';
       window.__arcItems = items;
+      syncArcSelectionInfo();
     } catch (e) {
       if (seq !== archiveLoadSeq) return;
       $("arcBody").innerHTML = '<tr><td colspan="8" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
@@ -1395,14 +1438,91 @@
     }, "确认提交审核");
   });
 
-  function selectedArchiveTerms() {
-    return Array.prototype.map.call(document.querySelectorAll(".arc-select:checked"), function (cb) {
-      return (window.__arcItems || [])[Number(cb.dataset.idx)];
-    }).filter(Boolean).map(function (item) { return item.term; });
+  function selectedArchiveTerms() { return arcSelectionTerms(); }
+
+  function stopArcBatchPoll() {
+    if (arcBatchTimer) { clearTimeout(arcBatchTimer); arcBatchTimer = null; }
   }
+
+  function arcBatchStatusText(p) {
+    var text = (p && p.message) || "";
+    if (!text) {
+      var done = (p && p.done || []).length;
+      text = "本轮整理成功 " + done + " 条";
+    }
+    if (p && p.running) {
+      var handled = Number(p.handled || 0), queued = Number(p.queued || 0);
+      text = "正在整理第 " + Math.min(handled + 1, queued) + " / " + queued + " 条"
+        + (p.current ? "（" + p.current + "）" : "") + "…";
+    }
+    return text;
+  }
+
+  function renderArcBatch(p) {
+    var failed = (p && p.failed) || [];
+    setStatus($("arcStatus"), arcBatchStatusText(p), failed.length ? "warn" : (p && p.running ? "" : "ok"));
+    var stop = $("arcBatchCancel");
+    if (stop) stop.hidden = !(p && p.running);
+  }
+
+  function pollArcBatch() {
+    stopArcBatchPoll();
+    arcBatchTimer = setTimeout(async function () {
+      arcBatchTimer = null;
+      try {
+        var p = unwrap(await api("GET", "archive/batch/state"));
+        renderArcBatch(p);
+        if (p && p.running) { pollArcBatch(); return; }
+        arcBatchLast = p;
+        await loadArchive();
+      } catch (e) {
+        setStatus($("arcStatus"), "读取整理进度失败：" + (e.message || e) + "；已停止刷新，本地档案未改。", "err");
+        var stopBtn = $("arcBatchCancel");
+        if (stopBtn) stopBtn.hidden = true;
+      }
+    }, ARC_BATCH_POLL_MS);
+  }
+
   $("arcSelectAll").addEventListener("change", function () {
     var checked = this.checked;
+    var items = window.__arcItems || [];
+    items.forEach(function (item, idx) {
+      if (!item) return;
+      if (checked) arcSelected[item.term] = true;
+      else delete arcSelected[item.term];
+    });
     Array.prototype.forEach.call(document.querySelectorAll(".arc-select"), function (cb) { cb.checked = checked; });
+    syncArcSelectionInfo();
+  });
+  $("arcBody").addEventListener("change", function (ev) {
+    var cb = ev.target && ev.target.classList && ev.target.classList.contains("arc-select") ? ev.target : null;
+    if (!cb) return;
+    var item = (window.__arcItems || [])[Number(cb.dataset.idx)];
+    if (!item) return;
+    if (cb.checked) arcSelected[item.term] = true;
+    else delete arcSelected[item.term];
+    syncArcSelectionInfo();
+  });
+  $("arcSelClear").addEventListener("click", function () {
+    arcSelected = {};
+    Array.prototype.forEach.call(document.querySelectorAll(".arc-select"), function (cb) { cb.checked = false; });
+    var all = $("arcSelectAll");
+    if (all) all.checked = false;
+    syncArcSelectionInfo();
+  });
+  $("arcBatchCancel").addEventListener("click", async function () {
+    var btn = this;
+    btn.disabled = true;
+    try {
+      var p = unwrap(await api("POST", "archive/batch/cancel", {}));
+      stopArcBatchPoll();
+      btn.hidden = true;
+      setStatus($("arcStatus"), (p && p.message) || "已停止整理；旧档案保留。", "warn");
+      await loadArchive();
+    } catch (e) {
+      setStatus($("arcStatus"), "停止整理失败：" + (e.message || e) + "；后台可能仍在整理，可稍后再点一次。", "err");
+      btn.hidden = false;
+    } finally { btn.disabled = false; }
   });
   $("arcBatchRefresh").addEventListener("click", function () {
     var btn = this;
@@ -1412,16 +1532,18 @@
     setStatus($("arcStatus"), "准备" + label + "；整理只改本地正文，不会自动上传。");
     confirmInline(btn, async function () {
       btn.disabled = true;
-      setStatus($("arcStatus"), "正在" + label + "，单条最多 20 秒，请保持页面打开…");
+      stopArcBatchPoll();
       try {
         var p = unwrap(await api("POST", "archive/batch", body));
         if (!p || p.status !== "ok") throw new Error((p && p.message) || "整理失败");
-        var done = (p.done || []).length;
-        var text = p.message || ("本轮整理成功 " + done + " 条");
+        renderArcBatch(p);
+        if (p.running) { pollArcBatch(); return; }
+        arcBatchLast = p;
         await loadArchive();
-        setStatus($("arcStatus"), text, (p.failed && p.failed.length) ? "warn" : "ok");
       } catch (e) {
         setStatus($("arcStatus"), "一键整理失败：" + (e.message || e) + "；本地档案未改。", "err");
+        var stopBtn = $("arcBatchCancel");
+        if (stopBtn) stopBtn.hidden = true;
       } finally { btn.disabled = false; }
     }, "确认" + label);
   });
