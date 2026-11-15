@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
+import subprocess
 import tempfile
 import time
 import unittest
@@ -79,8 +81,19 @@ class PanelEditMarkupTests(unittest.TestCase):
         self.assertLess(html.index('id="arcPrev"'), html.index('<tbody id="arcBody"'))
         self.assertEqual(html.count('id="arcPrev"'), 1)
         self.assertEqual(html.count('id="arcNext"'), 1)
+        for suffix in ("", "Bottom"):
+            for name in ("arcPrev", "arcNext", "arcPageInfo", "arcJump", "arcJumpGo"):
+                self.assertEqual(html.count('id="' + name + suffix + '"'), 1)
+        self.assertLess(html.index('<tbody id="arcBody"'), html.index('id="arcPrevBottom"'))
         self.assertNotIn('data-tab="settings"', html)
         self.assertNotIn('id="view-settings"', html)
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for offline panel interaction tests")
+    def test_archive_pager_javascript_interactions(self):
+        script = Path(__file__).with_name("test_archive_pager.js")
+        result = subprocess.run([shutil.which("node"), str(script)], capture_output=True, text=True, encoding="utf-8", timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("archive pager: 9 scenarios passed", result.stdout)
 
 
 if __name__ == "__main__":

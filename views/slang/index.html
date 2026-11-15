@@ -442,7 +442,16 @@
       </div>
       <div class="tableWrap">
         <table><thead><tr><th style="width:40px"><input type="checkbox" id="arcSelectAll" aria-label="选择本页全部档案" /></th><th style="width:56px">编号</th><th style="width:150px">词</th><th style="width:70px">状态</th><th style="width:84px">来源</th><th style="width:84px">命中/想问</th><th style="width:105px">更新时间</th><th>内容</th><th style="width:180px"></th></tr></thead>
-        <tbody id="arcBody"><tr><td colspan="7" class="empty">加载中…</td></tr></tbody></table>
+        <tbody id="arcBody"><tr><td colspan="9" class="empty">加载中…</td></tr></tbody></table>
+      </div>
+      <div class="pager" style="margin:10px 0 0;">
+        <button id="arcPrevBottom" class="mini" disabled>上一页</button>
+        <span id="arcPageInfoBottom">–</span>
+        <button id="arcNextBottom" class="mini" disabled>下一页</button>
+        <label for="arcJumpBottom" style="font-size:12px;color:var(--muted);margin-left:8px;">跳到</label>
+        <input id="arcJumpBottom" type="number" min="1" step="1" style="width:76px;padding:4px 6px;" disabled />
+        <span>页</span>
+        <button id="arcJumpGoBottom" class="mini" disabled>跳转</button>
       </div>
     </div>
   </div>
@@ -628,6 +637,9 @@
   var archivePage = 1;
   var archiveQuery = "";
   var archivePages = 1;
+  var archiveTotal = 0;
+  var archiveLoading = false;
+  var archiveLoadSeq = 0;
   var rankPeriod = "week";
   var syncTimer = null;
   var dashTimer = null;
@@ -1111,22 +1123,35 @@
 
   /* ---------------- 档案 ---------------- */
 
+  function syncArchivePager() {
+    ["", "Bottom"].forEach(function (suffix) {
+      $("arcPageInfo" + suffix).textContent = "第 " + archivePage + " / " + archivePages + " 页 · 共 " + archiveTotal + " 条";
+      $("arcJump" + suffix).value = archivePage;
+      $("arcJump" + suffix).max = archivePages;
+      $("arcJump" + suffix).disabled = archiveLoading || archivePages <= 1;
+      $("arcJumpGo" + suffix).disabled = archiveLoading || archivePages <= 1;
+      $("arcPrev" + suffix).disabled = archiveLoading || archivePage <= 1;
+      $("arcNext" + suffix).disabled = archiveLoading || archivePage >= archivePages;
+    });
+  }
   async function loadArchive() {
+    var seq = ++archiveLoadSeq;
+    archiveLoading = true;
+    syncArchivePager();
     try {
       $("arcBody").innerHTML = '<tr><td colspan="9" class="empty">加载中…</td></tr>';
       var path = "archive?page=" + archivePage + "&size=10";
       if (archiveQuery) path += "&q=" + encodeURIComponent(archiveQuery);
       var payload = unwrap(await api("GET", path));
+      if (seq !== archiveLoadSeq) return;
       var items = (payload && payload.items) || [];
       archivePages = payload.pages || 1;
+      archiveTotal = payload.total || 0;
       if (payload.out_of_range && archivePage > 1) { archivePage = archivePages; return loadArchive(); }
       $("arcSelectAll").checked = false;
       var currentPage = payload.page || 1;
       archivePage = currentPage;
-      $("arcJump").value = currentPage;
-      $("arcJump").max = archivePages;
-      $("arcJumpGo").disabled = archivePages <= 1;
-      $("arcPageInfo").textContent = "第 " + currentPage + " / " + archivePages + " 页 · 共 " + (payload.total || 0) + " 条";
+      syncArchivePager();
       $("arcBody").innerHTML = items.length ? items.map(function (it, idx) {
         var badge = it.status === "ok" ? '<span class="badge ok">ok</span>' : '<span class="badge miss">miss</span>';
         var preview = it.hint ? esc(mdPreview(String(it.hint)).slice(0, 120)) : '<span class="hint">（空）</span>';
@@ -1140,10 +1165,11 @@
           '<button class="mini del arc-del" data-term="' + esc(it.term) + '">删除</button></td></tr>';
       }).join("") : '<tr><td colspan="9" class="empty">没有匹配的档案</td></tr>';
       window.__arcItems = items;
-      $("arcPrev").disabled = currentPage <= 1;
-      $("arcNext").disabled = currentPage >= archivePages;
     } catch (e) {
+      if (seq !== archiveLoadSeq) return;
       $("arcBody").innerHTML = '<tr><td colspan="9" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
+    } finally {
+      if (seq === archiveLoadSeq) { archiveLoading = false; syncArchivePager(); }
     }
   }
   $("arcSearch").addEventListener("click", function () {
@@ -1157,25 +1183,32 @@
   $("arcReset").addEventListener("click", function () {
     $("arcQ").value = ""; archiveQuery = ""; archivePage = 1; loadArchive();
   });
-  $("arcPrev").addEventListener("click", function () {
-    if (archivePage > 1) { archivePage -= 1; loadArchive(); }
-  });
-  $("arcNext").addEventListener("click", function () {
-    if (archivePage < archivePages) { archivePage += 1; loadArchive(); }
-  });
-  function jumpArchivePage() {
-    var raw = $("arcJump").value;
-    var n = parseInt(raw, 10);
-    if (!isFinite(n)) { $("arcJump").value = archivePage; return; }
-    n = Math.max(1, Math.min(archivePages, n));
-    if (n === archivePage) { $("arcJump").value = n; return; }
+  function jumpArchivePage(input) {
+    if (archiveLoading) return;
+    var raw = input.value.trim();
+    var n = Number(raw);
+    if (!/^[0-9]+$/.test(raw) || !isFinite(n) || n < 1 || n > archivePages) {
+      syncArchivePager();
+      setStatus($("arcStatus"), "请输入 1 到 " + archivePages + " 的整数页码", "err");
+      return;
+    }
+    if (n === archivePage) { syncArchivePager(); return; }
     archivePage = n;
-    loadArchive();
+    return loadArchive();
   }
-  $("arcJumpGo").addEventListener("click", jumpArchivePage);
-  $("arcJump").addEventListener("keydown", function (ev) {
-    if (ev.key === "Enter") { ev.preventDefault(); jumpArchivePage(); }
+  ["", "Bottom"].forEach(function (suffix) {
+    $("arcPrev" + suffix).addEventListener("click", function () {
+      if (!archiveLoading && archivePage > 1) { archivePage -= 1; return loadArchive(); }
+    });
+    $("arcNext" + suffix).addEventListener("click", function () {
+      if (!archiveLoading && archivePage < archivePages) { archivePage += 1; return loadArchive(); }
+    });
+    $("arcJumpGo" + suffix).addEventListener("click", function () { return jumpArchivePage($("arcJump" + suffix)); });
+    $("arcJump" + suffix).addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") { ev.preventDefault(); return jumpArchivePage(this); }
+    });
   });
+  syncArchivePager();
 
   var arcUploadItem = null;
   function openArcUpload(item) {

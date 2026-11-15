@@ -3984,6 +3984,16 @@ class MemeWiki(Star):
         # 详情文件里 item 不是对象（手改坏了）时按「没有详情」处理，别把半个类型传下去
         return item if isinstance(item, dict) else None
 
+    def _write_detail_cache(self, slug: str, detail: dict) -> bool:
+        # 在线程真正运行时取得许可，直到 fsync + 原子替换结束才释放。
+        # 删除先成功则丢新响应；写盘先取锁则删除明确返回忙，不会假成功。
+        title = str((detail.get("item") or {}).get("title") or "")
+        with self._term_permit(slug, title) as allowed:
+            if not allowed:
+                return False
+            _write_text(self._detail_file(slug), json.dumps(detail, ensure_ascii=False))
+            return True
+
     async def _detail_cached(self, slug: str) -> dict | None:
         """先读磁盘；没有再走 API 并落盘。"""
         item = await asyncio.to_thread(self._local_detail, slug)
@@ -3994,11 +4004,9 @@ class MemeWiki(Star):
         if item:
             try:
                 # 落盘含 fsync + 失败重试（Windows 上可能短暂 sleep），别卡在事件循环里。
-                await asyncio.to_thread(
-                    _write_text,
-                    self._detail_file(slug),
-                    json.dumps(detail, ensure_ascii=False),
-                )
+                if not await asyncio.to_thread(self._write_detail_cache, slug, detail):
+                    # 不覆盖删除前的本地缓存，也不把被丢弃的新响应当查询结果。
+                    return await asyncio.to_thread(self._local_detail, slug)
             except Exception as exc:
                 logger.warning(f"[memewiki] 写详情缓存失败: {exc}")
         return item
@@ -4902,6 +4910,9 @@ class MemeWiki(Star):
         touched = False
         for target, aliases in pending.items():
             slug = self._slug_of(target)
+            if self._recycled(target) or (slug and self._recycled(slug)):
+                skipped.append(f"{target}（已在档案回收站）")
+                continue
             if not slug:
                 skipped.append(f"{target}（词库里找不到）")
                 continue
@@ -4911,7 +4922,11 @@ class MemeWiki(Star):
                 params={"q": target, "limit": 3},
                 token=token,
                 timeout=8.0,
+                terms=(target, slug),
             )
+            if data.get("recycle_blocked"):
+                skipped.append(f"{target}（已回收或删除/同步锁忙，本次未上传）")
+                continue
             if status in (401, 403):
                 self._mark_token_invalid()
                 stop_reason = "投稿凭证失效，已停止"
@@ -4956,7 +4971,11 @@ class MemeWiki(Star):
                 token=token,
                 idem=idem,
                 timeout=15.0,
+                terms=(target, slug),
             )
+            if resp.get("recycle_blocked"):
+                skipped.append(f"{target}（已回收或删除/同步锁忙，本次未上传）")
+                continue
             if st in (401, 403):
                 self._mark_token_invalid()
                 stop_reason = "投稿凭证失效，已停止"
@@ -7171,6 +7190,7 @@ class MemeWiki(Star):
         token: str = "",
         idem: str = "",
         timeout: float = 10.0,
+        terms: tuple[str, ...] = (),
     ) -> tuple[int, dict]:
         """调站方接口，返回 (HTTP 状态, JSON)。网络异常返回 (0, {...})。"""
         url = WIKI_ORIGIN + path
@@ -7182,27 +7202,32 @@ class MemeWiki(Star):
         session = await self._get_session()
         for attempt in range(2):
             try:
-                async with session.request(
-                    method,
-                    url,
-                    json=payload,
-                    params=params,
-                    headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=timeout),
-                ) as resp:
-                    text = await resp.text()
-                    data: dict = {}
-                    if text:
-                        try:
-                            parsed = json.loads(text)
-                        except ValueError:
-                            data = {"raw": text[:300]}
-                        else:
-                            data = parsed if isinstance(parsed, dict) else {"raw": parsed}
-                    if resp.status >= 500 and attempt == 0:
-                        await asyncio.sleep(0.5)
-                        continue
-                    return resp.status, data
+                with self._term_permit(*terms) as allowed:
+                    if not allowed:
+                        return 0, {"error": "词条已回收或删除/同步锁忙，本次未请求", "recycle_blocked": True}
+                    async with session.request(
+                        method,
+                        url,
+                        json=payload,
+                        params=params,
+                        headers=headers,
+                        timeout=aiohttp.ClientTimeout(total=timeout),
+                    ) as resp:
+                        text = await resp.text()
+                        data: dict = {}
+                        if text:
+                            try:
+                                parsed = json.loads(text)
+                            except ValueError:
+                                data = {"raw": text[:300]}
+                            else:
+                                data = parsed if isinstance(parsed, dict) else {"raw": parsed}
+                        status = resp.status
+                # 退避不持许可；下一次真实 HTTP 尝试重新检查 target/slug。
+                if status >= 500 and attempt == 0:
+                    await asyncio.sleep(0.5)
+                    continue
+                return status, data
             except Exception as exc:  # noqa: BLE001
                 if attempt == 0:
                     await asyncio.sleep(0.5)
@@ -7555,7 +7580,7 @@ class MemeWiki(Star):
         for alias, value in self._aliases.items():
             entry = self._alias_entry(value)
             target = str(entry.get("target") or "")
-            if not target or entry.get("stale"):
+            if not target or entry.get("stale") or self._recycled(target):
                 continue
             upload = entry.get("upload") if isinstance(entry.get("upload"), dict) else {}
             if str(upload.get("state") or "local") != "local":
@@ -7880,6 +7905,21 @@ class MemeWiki(Star):
                 return self._recycled(query, db)
         return any(conn.execute("SELECT 1 FROM archive_recycle_keys WHERE key=?", (key,)).fetchone()
                    for key in keys)
+
+    @contextlib.contextmanager
+    def _term_permit(self, *terms: str):
+        """逐次请求/线程写盘共用许可；持文件锁，不在网络期间持 SQLite 事务。"""
+        values = [str(term) for term in terms if term]
+        with contextlib.ExitStack() as stack:
+            try:
+                path = getattr(self, "_archive_path", None)
+                if values and path:
+                    stack.enter_context(recycle_lock(path))
+                allowed = not any(self._recycled(term) for term in values)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                logger.warning(f"[memewiki] 回收站许可不可用，本次丢弃请求/新缓存: {exc}")
+                allowed = False
+            yield allowed
 
     async def _external_for_term(self, query: str, factory, default=None):
         # 延迟构造请求：创建任务和真正调用之间还会复查墓碑。

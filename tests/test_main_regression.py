@@ -22,6 +22,7 @@ import time
 import threading
 import unicodedata
 import unittest
+import urllib.parse
 from collections import deque
 from datetime import datetime
 from email.utils import parsedate_to_datetime
@@ -82,7 +83,7 @@ def _load_main_probes():
         "_submission_recent", "_submission_prune_synced", "_quota_add", "_quota_count",
         "_contrib_quota_block", "_parse_upload", "_validate_contribution",
         "_merge_list", "_split_keywords", "_status_label", "_short_id",
-        "_alias_pending", "_slug_of", "alias_cmd",
+        "_alias_pending", "_slug_of", "alias_cmd", "_alias_upload_core", "_alias_upload_flow", "_alias_upload_execute", "_api_alias_upload",
         "_archive_put", "_archive_get", "_archive_enabled", "_normalize_query",
         "_contrib_counts",
         "_build_term_indexes", "_local_exact", "_pick_candidates",
@@ -101,7 +102,7 @@ def _load_main_probes():
         "_archive_material", "_archive_summary_commit", "_archive_rewrite", "_archive_save_material",
         "_api_archive", "_api_archive_delete", "_api_archive_save", "_archive_clear", "archive_cmd",
         "_archive_ttl", "_archive_miss_ttl", "_archive_days", "_split_sections",
-        "_detail_cached", "_cand_online_fill", "_astrbot_search", "_gate_llm", "_network_stage",
+        "_detail_file", "_write_detail_cache", "_term_permit", "_detail_cached", "_cand_online_fill", "_astrbot_search", "_gate_llm", "_network_stage",
         "lookup", "_local_detail", "_humanize_search", "_json_pairs", "_one_line", "_search_hint",
     }
     wanted_constants = {
@@ -109,7 +110,7 @@ def _load_main_probes():
         "_BARE_PATTERN", "_BARE_STRIP", "_ASK_ABOUT", "_TERM_MISS",
         "_STOP_WORDS", "_PREFIX_SKIP", "_CHAT_EXACT", "_CHAT_PHRASES",
         "_SENTQ_PATTERN", "_DEREF_PATTERN", "_SCOPE_RE",
-        "CACHE_TTL", "CACHE_MAX", "API_BASE",
+        "CACHE_TTL", "CACHE_MAX", "API_BASE", "UA",
         "_RANKING_SKIP_TERMS", "_MD_BOLD_RE",
         "_PAPER_BG", "_PAPER_GRID", "_PAPER_EDGE", "_INK", "_INK_TITLE",
         "_INK_SOFT", "_INK_FAINT", "_ACCENT", "_LINE", "_NOTE",
@@ -159,7 +160,7 @@ def _load_main_probes():
     guard = importlib.util.module_from_spec(guard_spec)
     guard_spec.loader.exec_module(guard)
     ns = {"recycle_key": guard.recycle_key, "recycle_lock": guard.recycle_lock, "os": os, "Path": Path, "contextlib": contextlib, "time": time,
-          "re": re, "threading": threading, "unicodedata": unicodedata, "sqlite3": sqlite3, "asyncio": asyncio, "json": json,
+          "re": re, "urllib": urllib, "threading": threading, "unicodedata": unicodedata, "sqlite3": sqlite3, "asyncio": asyncio, "json": json,
           "hashlib": hashlib, "datetime": datetime, "deque": deque, "logger": mock.Mock(),
           "htmllib": htmllib,
           "parsedate_to_datetime": parsedate_to_datetime,
