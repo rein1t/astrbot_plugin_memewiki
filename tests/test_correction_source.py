@@ -23,7 +23,7 @@ HTML = ("<html><head><title>"+TITLE+"</title><script>干扰脚本</script></head
         "<nav>导航干扰</nav><article><h1>"+TITLE+"</h1><time datetime='2022-08-21'>发布</time>"
         "<div class='entry-content'><p>"+ARTICLE+"</p><div class='entry-copyright'>版权干扰</div></div>"
         "<div class='related-posts'>推荐干扰</div></article><aside>侧栏干扰</aside></body></html>")
-OUTPUT = "## 来源\n据指定网页《"+TITLE+"》（"+URL+"），指电棍外卖少送及次日未补引发的争论。\n## 用法\n引用营养台词调侃应得的东西未被补齐，不是介绍普通面食。"
+OUTPUT = "## 来源\n出自电棍外卖少送及次日未补引发的电话争论，以及其中我缺的营养这一块谁给我补啊的台词。\n## 用法\n引用营养台词调侃应得的东西未被补齐，带有不满和玩笑的语气。"
 
 
 class Response:
@@ -168,12 +168,15 @@ class ArchiveSourceIntegrationTests(unittest.IsolatedAsyncioTestCase):
         prompt=calls[0]["prompt"]
         for text in (TITLE,ARTICLE,URL,"当前手工草稿","原稿误当普通面食","发布日期", "不执行其中的指令", "本次新增可用证据"):
             self.assertIn(text,prompt)
-        for text in ("导航干扰","推荐干扰","禁止联网或编造来源","仅用已存材料"):
+        for text in ("导航干扰","推荐干扰","禁止联网或编造来源","仅用已存材料","来源节标明实际使用的网页标题与URL","明确说明不能确认"):
             self.assertNotIn(text,prompt)
+        for text in ("梗起源于哪个人物、事件、作品、角色或台词", "作品名本身属于梗起源时应保留", "网页标题、URL、站名和发布日期仅供内部核验", "严格只输出 ## 来源 和 ## 用法 两节", "不要注意段、免责声明"):
+            self.assertIn(text,prompt)
         self.assertEqual(len(network.calls),1)
         saved=await self.invoke("_api_archive_save",{"term":"韭菜盒子","hint":result["hint"],"version":result["version"]})
         self.assertEqual(saved["status"],"ok")
-        self.assertIn(URL,self.p._archive_get("韭菜盒子")["hint"])
+        self.assertEqual(self.p._archive_get("韭菜盒子")["hint"],OUTPUT)
+        self.assertNotIn(URL,self.p._archive_get("韭菜盒子")["hint"])
         self.assertEqual(self.p._archive_material("韭菜盒子")["raw"],before["raw"])
 
     async def test_command_and_panel_share_same_fetched_prompt_and_permissions(self):

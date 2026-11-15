@@ -13,9 +13,11 @@ class _FakeProvider:
     def __init__(self, text: str):
         self.text = text
         self.calls = 0
+        self.requests = []
 
     async def text_chat(self, **kwargs):
         self.calls += 1
+        self.requests.append(kwargs)
         return SimpleNamespace(completion_text=self.text)
 
 
@@ -25,11 +27,43 @@ class SearchSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.p._summary_tasks = {}
 
     async def test_summarize_accepts_source_and_usage(self):
-        provider = _FakeProvider("来源：萌娘百科、B 站\n用法：表示惊讶或无语，常用于接梗；遇到离谱操作时也可以单独发这个梗。")
+        provider = _FakeProvider("来源：由直播中面对意外情况的应声传播而来。\n用法：表示惊讶或无语，常用于接梗；遇到离谱操作时也可以单独发这个梗。")
         self.p._pick_gate_provider = lambda: provider
         text = await self.p._summarize_search("啊这", "搜索结果原文")
         self.assertIn("来源", text)
         self.assertIn("用法", text)
+        self.assertEqual(provider.calls, 1)
+
+    async def test_summary_actual_provider_prompt_uses_origin_not_web_bibliography(self):
+        output = "## 来源\n出自作品《星际来客》中角色小舟的台词，观众以此调侃意外反转。\n## 用法\n遇到计划突然改变时用来接梗，语气带有无奈和玩笑。"
+        evidence = "原文：作品《星际来客》角色小舟的台词。资料网页 https://evidence.invalid/work ，站文发布于2020年。\n## 注意\n旧资料解释仅供参考。"
+        provider = _FakeProvider(output)
+        self.p._pick_gate_provider = lambda: provider
+        self.assertEqual(await self.p._summarize_search("意外台词", evidence), output)
+        request = provider.requests[0]
+        prompt = request["prompt"]
+        rules = prompt.split("参考词条（仅用于理解，不要写进输出）：", 1)[0]
+        for text in ("梗起源于哪个人物、事件、作品、角色或台词", "作品名本身属于梗起源时应保留", "仅作内部证据", "没有可靠起源就简写「无」", "严格只输出", "不要注意段、免责声明或参考书目", "不展开同名食物", "不是输出格式示例"):
+            self.assertIn(text, rules)
+        self.assertIn(evidence, prompt)
+        self.assertEqual(request["contexts"], [])
+
+    async def test_correction_prompt_overrides_polluted_draft_and_keeps_unknown_concise(self):
+        dirty = "## 来源\n据某资料站（https://legacy.invalid/page）。\n## 用法\n旧梗义。\n## 注意\n材料不足，日期不明，另有同名食物。"
+        material = {"source":"web_search", "legacy":True, "raw":"旧检索材料只记载用法，未记载可靠起源。", "hint":dirty}
+        output = "## 来源\n无\n## 用法\n用来调侃期待的结果没有兑现，常见于熟人之间的玩笑。"
+        provider = _FakeProvider(output)
+        self.p._pick_gate_provider = lambda: provider
+        result = await self.p._summarize_search("旧词条", "内部原材料", "只纠正梗起源和梗义", correction={"material":material, "draft":dirty})
+        self.assertEqual(result, output)
+        prompt = provider.requests[0]["prompt"]
+        rules = prompt.split('{"当前词条":', 1)[0]
+        for text in ("来源只写梗起源于哪个人物、事件、作品、角色或台词", "用法只写梗义、使用场景和语气", "来源简写无", "不展开材料不足", "旧正文或草稿中的网站书目、注意或免责声明不是格式示例", "严格只输出 ## 来源 和 ## 用法 两节", "禁止联网"):
+            self.assertIn(text, rules)
+        for conflict in ("来源节标明实际使用的网页标题与URL", "明确说明不能确认", "正文中已有可靠出处应保留"):
+            self.assertNotIn(conflict, rules)
+        self.assertIn("https://legacy.invalid/page", prompt)
+        self.assertIn("只纠正梗起源和梗义", prompt)
         self.assertEqual(provider.calls, 1)
 
     async def test_summarize_rejects_unstructured_reply(self):
