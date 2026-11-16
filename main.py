@@ -2650,32 +2650,130 @@ class MemeWiki(Star):
 
         同步脚本自己会再起 pack_data.py，只杀外层会让内部进程继续跑并把库换掉，
         所以 Windows 走 taskkill /T、POSIX 走 killpg（子进程用 start_new_session
-        单独成组）。句柄已经退出时直接返回，重复调用安全。
+        单独成组）。POSIX 的 killpg 按组收，句柄已退出就没有遗留组员，照旧早返。
+
+        Windows 的 taskkill /T 是「先枚举再逐个杀」：枚举之后、外进程真正死掉之前
+        才出生的孩子不在枚举结果里，父母一死它就脱树继续跑（它的 PPID 仍记着父母，
+        只是 taskkill 不再回看）。2026-11-16 实测：spawn 后立刻收树 6/10 逃逸，等
+        孙进程落盘再收 0/5。所以这里不是一杀了事：
+        1) 杀之前先用 Toolhelp 快照把此刻整棵子树的 pid 记进 known；
+        2) taskkill /T 之后反复补扫「父母在 known 里」的活口，杀掉并记进 known，
+           顺带对还能看见的 known 成员再补一刀（taskkill 偶发摸不到的）；
+        3) 直到连续 3 轮既扫不出新活口、known 里也没有还活着的成员才停（有 5 秒上限，
+           不会无界等）。活着的成员必须杀掉：它随时还能再生孩子。
+        句柄自己已经退出也照样补扫：句柄退出不等于子树死干净，迟到取消的残留就在这。
+        剩余窗口：taskkill /F 之后内核仍允许它创建进程的极小瞬间（其后补扫的 150ms
+        空扫窗口内出生仍会被捞到）；不按进程名杀、不碰别的会话。
         """
         import os as _os
         import signal as _signal
+        import time as _time
 
-        if proc is None or getattr(proc, "returncode", None) is not None:
+        if proc is None:
             return
-        if _os.name == "nt":
+        try:
+            pid = int(getattr(proc, "pid", 0) or 0)
+        except (TypeError, ValueError):
+            pid = 0
+
+        if _os.name != "nt":
+            if getattr(proc, "returncode", None) is not None:
+                return
+            try:
+                _os.killpg(_os.getpgid(pid), _signal.SIGKILL)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+            return
+
+        if not pid:
+            return
+        me = _os.getpid()
+
+        def _table() -> dict:
+            """当前 Windows 进程表（pid -> ppid）；拿不到就返回空表。"""
+            import ctypes
+
+            class _Entry(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", ctypes.c_uint32),
+                    ("cntUsage", ctypes.c_uint32),
+                    ("th32ProcessID", ctypes.c_uint32),
+                    ("th32DefaultHeapID", ctypes.c_void_p),
+                    ("th32ModuleID", ctypes.c_uint32),
+                    ("cntThreads", ctypes.c_uint32),
+                    ("th32ParentProcessID", ctypes.c_uint32),
+                    ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", ctypes.c_uint32),
+                    ("szExeFile", ctypes.c_wchar * 260),
+                ]
+
+            try:
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+                snap = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+                if not snap or snap == ctypes.c_void_p(-1).value:
+                    return {}
+                found = {}
+                try:
+                    entry = _Entry()
+                    entry.dwSize = ctypes.sizeof(_Entry)
+                    ok = kernel32.Process32FirstW(ctypes.c_void_p(snap), ctypes.byref(entry))
+                    while ok:
+                        found[int(entry.th32ProcessID)] = int(entry.th32ParentProcessID)
+                        ok = kernel32.Process32NextW(ctypes.c_void_p(snap), ctypes.byref(entry))
+                finally:
+                    kernel32.CloseHandle(ctypes.c_void_p(snap))
+                return found
+            except Exception:  # noqa: BLE001
+                return {}
+
+        def _taskkill(target: int) -> None:
+            if not target or target == me:
+                return
             try:
                 subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    ["taskkill", "/F", "/T", "/PID", str(target)],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=10,
                 )
             except Exception:  # noqa: BLE001
                 pass
-        else:
-            try:
-                _os.killpg(_os.getpgid(proc.pid), _signal.SIGKILL)
-            except Exception:  # noqa: BLE001
-                pass
+
+        known = {pid}
+        table = _table()
+        if table:
+            grew = True
+            while grew:
+                grew = False
+                for child, parent in table.items():
+                    if parent in known and child not in known:
+                        known.add(child)
+                        grew = True
+        _taskkill(pid)
         try:
             proc.kill()
         except Exception:  # noqa: BLE001
             pass
+        # 补扫：父母已经被杀的孩子 PPID 仍记着父母，凭 known 就能认回来。
+        deadline = _time.monotonic() + 5.0
+        quiet = 0
+        while quiet < 3 and _time.monotonic() <= deadline:
+            table = _table()
+            if not table:
+                break
+            fresh = [c for c, p in table.items() if p in known and c not in known and c != me]
+            for child in fresh:
+                known.add(child)
+            alive = [p for p in known if p in table and p != me]
+            for target in fresh + [p for p in alive if p not in fresh]:
+                _taskkill(target)
+            quiet = 0 if (fresh or alive) else quiet + 1
+            _time.sleep(0.05)
 
     def _track_sync_handle(self, handle, gen: int = 0) -> bool:
         """登记同步子进程句柄；返回 False 表示登记时收树已经发出过。

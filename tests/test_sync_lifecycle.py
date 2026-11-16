@@ -257,6 +257,82 @@ class SyncLifecycleTests(unittest.IsolatedAsyncioTestCase):
             except OSError:
                 pass
 
+    async def test_kill_tree_reaps_descendants_of_already_exited_handle(self):
+        """句柄自己已经退出也不能当收树完成：它的子孙还得追回来。
+
+        2026-11-16 实测的残留就是这条：taskkill /T 先枚举再杀，枚举之后才出生的孙
+        进程脱树继续跑，而二次调用 _kill_sync_tree 时外层 returncode 早已非 None。
+        """
+        obj = self.instance()
+        pidfile = Path(tempfile.gettempdir()) / (self.id().replace(".", "_") + "_exited.pid")
+        try:
+            pidfile.unlink()
+        except OSError:
+            pass
+        # 外层起完孙进程、写下 pid 就退出，模拟「句柄已死、树还没收干净」。
+        child = (
+            "import subprocess,sys,time\n"
+            "g=subprocess.Popen([sys.executable,'-c','import time;time.sleep(120)'])\n"
+            "open(sys.argv[1],'w').write(str(g.pid))\n"
+            "time.sleep(0.05)\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", child, str(pidfile)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+        grandchild = 0
+        try:
+            await self._read_grandchild_pid(pidfile)
+            grandchild = read_pidfile(pidfile)
+            self.assertTrue(grandchild, "child never started the grandchild")
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline and proc.poll() is None:
+                time.sleep(0.05)
+            self.assertIsNotNone(proc.returncode, "outer child did not exit; scenario not reproduced")
+            self.assertTrue(pid_alive(grandchild), "grandchild should still be alive before the reap")
+            await asyncio.to_thread(obj._kill_sync_tree, proc)
+            self.assertTrue(wait_pid_dead(grandchild),
+                "already-exited handle skipped the reap, so the grandchild kept running")
+        finally:
+            kill_pid(grandchild)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+            try:
+                pidfile.unlink()
+            except OSError:
+                pass
+
+    async def test_hard_timeout_reaps_tree_and_reports_timeout(self):
+        """硬超时返回之后，子进程和它起的孙进程都不能还在跑。"""
+        obj = self.instance()
+        pidfile = Path(tempfile.gettempdir()) / (self.id().replace(".", "_") + "_timeout.pid")
+        try:
+            pidfile.unlink()
+        except OSError:
+            pass
+        grandchild = 0
+        try:
+            with patch.dict(obj._run_sync_process.__func__.__globals__, {"SYNC_HARD_TIMEOUT": 2.0}):
+                with self.assertRaises(TimeoutError) as caught:
+                    await asyncio.wait_for(
+                        obj._run_sync_process(
+                            [sys.executable, "-c", CHILD_WITH_GRANDCHILD, str(pidfile)],
+                            dict(os.environ, PYTHONIOENCODING="utf-8")),
+                        timeout=60)
+            self.assertIn("已强制结束", str(caught.exception))
+            grandchild = read_pidfile(pidfile)
+            self.assertTrue(grandchild, "child never started the grandchild")
+            self.assertTrue(wait_pid_dead(grandchild),
+                "hard timeout returned while the grandchild of the sync child was still alive")
+            self.assertEqual(obj._sync_procs, [])
+            self.assertIsNone(obj._sync_proc)
+        finally:
+            kill_pid(grandchild)
+            try:
+                pidfile.unlink()
+            except OSError:
+                pass
 
 if __name__ == '__main__':
     unittest.main()
