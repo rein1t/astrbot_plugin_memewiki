@@ -148,7 +148,65 @@ class TagPreserveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.p._archive_tags_value('["甲", "乙"]'), ["甲", "乙"])
         self.assertEqual(self.p._archive_effective_tags(None, []), [])
         self.assertEqual(self.p._archive_effective_tags(["旧"], "脏数据"), ["旧"])
-        self.assertEqual(self.p._archive_effective_tags(["旧"], [" 新 ", ""]), ["新"])
+        # 目录不可用/不完整时，材料里逐字有据的分类也不能替掉原标签。
+        self.assertEqual(self.p._archive_effective_tags(["旧"], [" 新 ", ""]), ["旧"])
+        # 目录完整可信时才换成本轮的有据分类。
+        full = {"ok": True, "complete": True, "keys": {"新"}}
+        self.assertEqual(self.p._archive_effective_tags(["旧"], [" 新 ", ""], full), ["新"])
+
+
+    GROUNDED = "## 来源\n群聊里谐音梗接梗的老记录 https://source.example/old\n## 用法\n只在老群里这么用。"
+
+    async def test_untrusted_catalog_keeps_existing_tags_even_when_tag_is_grounded(self):
+        """目录取不到/为空/被窗口截断：材料里逐字有据的分类也不许顶掉原标签。"""
+        version = self.seed(hint=self.GROUNDED)
+        cases = (
+            ("目录接口失败", None, RuntimeError("offline")),
+            ("目录返回空 items", {"items": []}, None),
+            ("目录被窗口截断", {"count": 4494, "items": [{"tag": "别的梗"}]}, None),
+        )
+        for label, payload, error in cases:
+            with self.subTest(label):
+                self.catalog(payload, error=error)
+                self.chat(_draft(["谐音梗"]))
+                result = await self.preview()
+                self.assertEqual(result["status"], "ok", label)
+                self.assertEqual(result["tags"], ["古早梗", "谐音梗"], label)
+                self.assertTrue(result["tags_kept"], label)
+                self.assertEqual(result["tags_reason"], "original_kept", label)
+                self.assertIn("原档案标签", result["message"], label)
+                self.assertEqual(self.p._archive_material("测试词")["version"], version, label)
+
+    async def test_complete_catalog_allows_grounded_new_tag(self):
+        """目录完整可信、只是没有能对上的规范名：允许按材料自造一次，不写白名单。"""
+        self.seed(hint=self.GROUNDED)
+        self.catalog({"items": [{"tag": "别的梗"}], "count": 1})
+        self.chat(_draft(["谐音梗"]))
+        result = await self.preview()
+        self.assertEqual(result["tags"], ["谐音梗"])
+        self.assertFalse(result["tags_kept"])
+        self.assertEqual(result["tags_reason"], "catalog_full")
+        self.assertTrue(result["tag_catalog_complete"])
+
+    async def test_partial_catalog_match_is_still_usable(self):
+        """目录被截断但已经取到有据规范匹配：该匹配照常可用。"""
+        self.seed(hint=self.GROUNDED)
+        self.catalog({"items": [{"tag": "谐音梗"}], "count": 4494})
+        self.chat(_draft(["谐音梗"]))
+        result = await self.preview()
+        self.assertEqual(result["tags"], ["谐音梗"])
+        self.assertFalse(result["tags_kept"])
+        self.assertEqual(result["tags_reason"], "catalog_match")
+        self.assertFalse(result["tag_catalog_complete"])
+        self.assertIn("部分分类目录", result["message"])
+
+    async def test_background_summary_keeps_tags_when_catalog_is_untrusted(self):
+        """直写路径（_archive_put）同口径：目录不可用时前台搜索摘要也不许换标签。"""
+        self.seed(hint=self.GROUNDED)
+        self.catalog(None, error=RuntimeError("offline"))
+        self.chat(_draft(["谐音梗"]))
+        await self.p._archive_search_summary("测试词", "群聊 谐音梗 https://source.example/b", "g1")
+        self.assertEqual(self.tags_of(), ["古早梗", "谐音梗"])
 
 
 if __name__ == "__main__":

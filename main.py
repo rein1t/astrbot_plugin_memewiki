@@ -1477,13 +1477,21 @@ class MemeWiki(Star):
         payload = {"status":"ok", "term":term, "hint":str(hint), "tags":preview["tags"], "keywords":preview["keywords"],
                    "version":preview["material"]["version"],
                    "tag_catalog_ok":bool(getattr(hint, "tag_catalog_ok", True)),
+                   "tag_catalog_complete":bool(preview.get("tag_catalog_complete", True)),
                    "tag_catalog_note":str(getattr(hint, "tag_catalog_note", "") or ""),
                    "tag_matched":int(getattr(hint, "tag_matched", 0) or 0),
                    "tags_kept":bool(preview.get("tags_kept")),
+                   "tags_reason":str(preview.get("tags_reason") or ""),
                    "message":"仅为预览，点击保存编辑内容后才落库"}
-        if preview.get("tags_kept"):
+        if payload["tags_reason"] == "original_kept":
+            # 模型给了分类，但目录不可用/不完整又没命中规范名：提示必须与实际落库结果一致。
+            payload["message"] = ("这轮给出的分类没有对上可信的站方目录，预览沿用原档案标签；"
+                                  "正文与关键词照常，点击保存才落库")
+        elif preview.get("tags_kept"):
             payload["message"] = ("模型这轮没有给出可核对的分类标签，预览沿用原档案标签；"
                                   "正文与关键词照常，点击保存才落库")
+        if payload["tag_catalog_ok"] and not payload["tag_catalog_complete"]:
+            payload["message"] = "本次只取到部分分类目录，未命中的分类沿用原档案标签；" + payload["message"]
         if not payload["tag_catalog_ok"] and payload["tag_catalog_note"]:
             payload["message"] = f"{payload['tag_catalog_note']}；{payload['message']}"
         return jsonify(payload)
@@ -8729,13 +8737,47 @@ class MemeWiki(Star):
         return [str(tag) for tag in value] if isinstance(value, list) else []
 
     @staticmethod
-    def _archive_effective_tags(current, produced) -> list:
-        """决定这次落库写哪组分类标签：本轮有有据分类就换，没有就沿用原值。"""
+    def _catalog_complete(total, names) -> bool:
+        """目录是否是完整全集：官方接口单次最多约 1000 条且没有 offset，count 更大就是被截断了。"""
+        return isinstance(total, int) and not isinstance(total, bool) and total <= len(names)
+
+    @classmethod
+    def _catalog_state(cls, catalog) -> dict:
+        """把 _tag_catalog() 的结果压成标签合并用的可信度快照。
+
+        ok=本轮确实取到了目录；complete=目录是完整全集，而不是被接口窗口截断的一页。
+        """
+        entry = catalog if isinstance(catalog, dict) else {}
+        table = entry.get("table") if isinstance(entry.get("table"), dict) else {}
+        keys = set(table)
+        if not keys and isinstance(entry.get("keys"), (set, frozenset, list, tuple)):
+            keys = set(entry["keys"])
+        ok = bool(entry.get("ok")) and bool(keys)
+        complete = entry.get("complete")
+        if complete is None:
+            complete = cls._catalog_complete(entry.get("total"), list(keys))
+        return {"ok": ok, "complete": bool(ok and complete), "keys": keys}
+
+    @classmethod
+    def _archive_effective_tags(cls, current, produced, catalog=None) -> list:
+        """决定这次落库写哪组分类标签：只有可信目录里命中规范名才替换，否则沿用原值。
+
+        目录缺失、取不到，或只取到被接口窗口截断的一页时一律保原：材料逐字有据也不够，
+        那正是「目录没取到却按材料自造分类」的来源。原档案本来没有标签就没有可保的，
+        本轮结果直接用；目录完整可信、只是没有能对上的规范名时，允许按材料自造一次，
+        但不留任何白名单——下一轮仍要重新对目录。
+        """
         fresh = [str(tag).strip() for tag in produced if str(tag).strip()] if isinstance(produced, (list, tuple)) else []
-        if fresh:
-            return fresh
         kept = [str(tag).strip() for tag in current if str(tag).strip()] if isinstance(current, (list, tuple)) else []
-        return kept
+        if not fresh:
+            return kept
+        if not kept:
+            return fresh
+        state = cls._catalog_state(catalog)
+        if state["complete"]:
+            return fresh
+        matched = [tag for tag in fresh if tag_catalog.normalize_tag(tag) in state["keys"]]
+        return matched or kept
 
     def _archive_commit(self, term: str, hint: str, version: str, source: str = "manual", *,
                         tags=None, keywords=None, guard=None) -> bool:
@@ -8759,7 +8801,8 @@ class MemeWiki(Star):
         """落库 LLM 整理结果：正文与关键词按模型输出，分类标签按「有据才替换」合并。"""
         return self._archive_commit(
             term, summary, material["version"], "llm",
-            tags=self._archive_effective_tags(material.get("tags"), getattr(summary, "tags", [])),
+            tags=self._archive_effective_tags(material.get("tags"), getattr(summary, "tags", []),
+                                              getattr(summary, "tag_catalog_state", None)),
             keywords=getattr(summary, "keywords", []), guard=guard)
 
     async def _archive_preview(self, term: str, direction: str, version: str = "", draft: str | None = None) -> dict | None:
@@ -8788,10 +8831,20 @@ class MemeWiki(Star):
                 or not current or current["version"] != material["version"]):
             return None
         produced_tags = [str(tag).strip() for tag in (getattr(summary, "tags", []) or []) if str(tag).strip()]
-        return {"hint":summary,
-                "tags":self._archive_effective_tags(material.get("tags"), produced_tags),
+        state = self._catalog_state(getattr(summary, "tag_catalog_state", None))
+        kept_tags = [str(tag).strip() for tag in (material.get("tags") or []) if str(tag).strip()]
+        tags = self._archive_effective_tags(material.get("tags"), produced_tags, state)
+        tags_kept = bool(kept_tags) and tags == kept_tags
+        if not produced_tags:
+            reason = "none"
+        elif state["complete"]:
+            reason = "catalog_full"
+        else:
+            reason = "original_kept" if tags_kept else "catalog_match"
+        return {"hint":summary, "tags":tags,
                 "keywords":getattr(summary, "keywords", []), "material":material,
-                "tags_kept":not produced_tags}
+                "tags_kept":tags_kept, "tags_reason":reason,
+                "tag_catalog_complete":state["complete"]}
 
     async def _archive_rewrite(self, term: str, prompt: str, guard=None) -> bool:
         """单条「预览 + CAS 落库」；guard 是被取消时用来挡住迟到写入的闸门。"""
@@ -8913,10 +8966,11 @@ class MemeWiki(Star):
                 conn.execute("BEGIN IMMEDIATE")
                 if self._recycled(query, conn):
                     return False
-                # 刷新正文时不许把已有分类清空：模型这轮没给有据分类就沿用原标签。
+                # 刷新正文时不许把已有分类清空：只有可信目录里命中规范名才换，否则沿用原标签。
                 row = conn.execute("SELECT tags_json FROM archive WHERE term = ?", (key,)).fetchone()
                 tags = self._archive_effective_tags(
-                    self._archive_tags_value(row[0] if row else ""), getattr(hint, "tags", []))
+                    self._archive_tags_value(row[0] if row else ""), getattr(hint, "tags", []),
+                    getattr(hint, "tag_catalog_state", None))
                 cur = conn.execute(
                     "INSERT INTO archive (term, hint, source, status, created_at, updated_at,"
                     " hits, searches, ignored_until, raw_hint, original_source, material_kind, tags_json, keywords_json)"
@@ -8989,8 +9043,10 @@ class MemeWiki(Star):
         except OSError:
             loaded = None
         if loaded:
+            total = loaded.get("total")
             entry = {"names": loaded["tags"], "table": tag_catalog.canonical_map(loaded["tags"]),
-                     "ok": True, "note": "", "total": loaded.get("total"), "at": float(loaded["fetched_at"])}
+                     "ok": True, "note": "", "total": total, "at": float(loaded["fetched_at"]),
+                     "complete": self._catalog_complete(total, loaded["tags"])}
             self._tag_cache = entry
             return entry
         payload, note = None, ""
@@ -9001,13 +9057,14 @@ class MemeWiki(Star):
         items = payload.get("items") if isinstance(payload, dict) else None
         names = tag_catalog.clean_tags(items)
         if not names:
-            entry = {"names": [], "table": {}, "ok": False, "at": now, "total": None,
+            entry = {"names": [], "table": {}, "ok": False, "at": now, "total": None, "complete": False,
                      "note": (note or "分类目录未取到") + "；本次保留原标签，不按目录自造"}
             self._tag_cache = entry
             return entry
         total = payload.get("count")
         entry = {"names": names, "table": tag_catalog.canonical_map(names),
-                 "ok": True, "note": "", "total": total, "at": now}
+                 "ok": True, "note": "", "total": total, "at": now,
+                 "complete": self._catalog_complete(total, names)}
         self._tag_cache = entry
         if cache_path is not None:
             try:
@@ -9134,6 +9191,8 @@ class MemeWiki(Star):
             result.tag_catalog_ok = bool(catalog.get("ok"))
             result.tag_catalog_note = catalog.get("note") or ""
             result.tag_matched = sum(1 for tag in result.tags if tag in set(table.values()))
+            # 落库合并要用同一份可信度快照：目录失败/被截断时不许用本轮标签覆盖原标签。
+            result.tag_catalog_state = self._catalog_state(catalog)
         except AttributeError:
             pass
         empty_origin = "来源：无" in result or re.search(r"##\s*来源\s*\n+\s*无", result)

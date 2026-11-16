@@ -247,12 +247,13 @@ class MainBudgetTests(unittest.TestCase):
         payload = {"items": self.items if items is None else items}
         path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
-    def run_main(self, argv, real_details=False):
+    def run_main(self, argv, real_details=False, stats=None):
         """real_details=False 时把详情抓取整个短路，只测打包/预算那一段。"""
         out = io.StringIO()
+        list_stats = {"pages": 1} if stats is None else stats
         with contextlib.ExitStack() as stack:
             stack.enter_context(
-                mock.patch.object(self.sync, "fetch_list", return_value=(self.items, {"pages": 1})))
+                mock.patch.object(self.sync, "fetch_list", return_value=(self.items, list_stats)))
             if not real_details:
                 stack.enter_context(
                     mock.patch.object(self.sync, "fetch_details", return_value=(0, set())))
@@ -373,6 +374,130 @@ class MainBudgetTests(unittest.TestCase):
         self.assertEqual(pending.get("slugs"), ["a"],
                          "改动过但详情没抓到的词条必须留在待重试队列，下一轮接着抓")
         self.assertFalse((self.data / "details" / "a.json").exists())
+
+    # --- B5：待抓/成功/跳过/未解决四类集合必须能对上，续抓才准 ---
+
+    @staticmethod
+    def _detail_get(url, what, **kw):
+        return {"item": {"title": what, "content_html": "<p>正文</p>", "summary": "正文摘要"}}
+
+    def _items(self, count, start=0):
+        return [{"slug": f"s{i}", "title": f"词{i}", "updated_at": "2", "summary": "列表摘要"}
+                for i in range(start, start + count)]
+
+    def _pack_ok(self, cmd, **kw):
+        return mock.Mock(returncode=0, stdout="", stderr="")
+
+    def _run(self, argv, get=None, stats=None):
+        with mock.patch.object(self.sync, "api_get_retry", get or self._detail_get), \
+             mock.patch.object(self.sync.subprocess, "run", self._pack_ok):
+            return self.run_main(argv, real_details=True,
+                                 stats={"pages": 1, "complete": True} if stats is None else stats)
+
+    def test_cold_start_limit_leaves_exact_remainder_for_next_round(self):
+        self.items = self._items(1005)
+        argv = ["sync_memes.py", "--data-dir", str(self.data), "--sleep", "0", "--limit", "1000"]
+        rc, out = self._run(argv)
+        self.assertEqual(rc, 0)
+        payload = summaries(out)[-1]
+        self.assertEqual(payload["detail_total"], 1005, "冷启动缺缓存的 1005 条都算真实待抓")
+        self.assertEqual(payload["detail_ok"], 1000)
+        self.assertEqual(payload["detail_pending"], 5, "limit 1000 只该抓 1000，剩 5 条如实挂账")
+        self.assertFalse(payload["complete"])
+        slugs = json.loads((self.data / "pending_details.json").read_text(encoding="utf-8"))["slugs"]
+        self.assertEqual(len(slugs), 5, "没抓到的必须落进续抓队列")
+
+        rc, out = self._run(argv)
+        self.assertEqual(rc, 0)
+        payload = summaries(out)[-1]
+        self.assertEqual(payload["detail_total"], 5, "第二轮只该剩 5 条真实待抓")
+        self.assertEqual(payload["detail_pending"], 0)
+        self.assertTrue(payload["complete"])
+        self.assertFalse((self.data / "pending_details.json").exists(),
+                         "抓全之后续抓队列文件要清掉")
+
+    def test_limit_one_new_items_go_two_one_zero(self):
+        self.items = self._items(3)
+        argv = ["sync_memes.py", "--data-dir", str(self.data), "--sleep", "0", "--limit", "1"]
+        seen = []
+        for round_no in range(3):
+            rc, out = self._run(argv)
+            self.assertEqual(rc, 0)
+            payload = summaries(out)[-1]
+            self.assertEqual(payload["detail_total"], 3 - round_no)
+            seen.append(payload["detail_pending"])
+        self.assertEqual(seen, [2, 1, 0], "--limit 1 每轮抓 1 条，剩余如实递减")
+
+    def test_all_detail_failures_stay_pending_and_not_complete(self):
+        self.items = self._items(3)
+        argv = ["sync_memes.py", "--data-dir", str(self.data), "--sleep", "0"]
+        rc, out = self._run(argv, get=lambda *a, **kw: None)
+        self.assertEqual(rc, 0)
+        payload = summaries(out)[-1]
+        self.assertEqual(payload["detail_failed"], 3)
+        self.assertEqual(payload["detail_pending"], 3, "全部失败时一条都不算了结")
+        self.assertEqual(payload["detail_total"], 3)
+        self.assertFalse(payload["complete"])
+        self.assertEqual(len(json.loads((self.data / "pending_details.json")
+                                       .read_text(encoding="utf-8"))["slugs"]), 3)
+
+    def test_budget_break_leaves_rest_pending(self):
+        self.items = self._items(3)
+        argv = ["sync_memes.py", "--data-dir", str(self.data), "--sleep", "0"]
+        real = self.sync.Deadline
+        created = []
+
+        def record(*a, **kw):
+            deadline = real(*a, **kw)
+            created.append(deadline)
+            return deadline
+
+        def fake_get(url, what, **kw):
+            created[-1].at = time.monotonic() - 1
+            return self._detail_get(url, what)
+
+        with mock.patch.object(self.sync, "Deadline", record):
+            rc, out = self._run(argv, get=fake_get)
+        self.assertEqual(rc, 0)
+        payload = summaries(out)[-1]
+        self.assertEqual(payload["detail_ok"], 1)
+        self.assertEqual(payload["detail_pending"], 2, "预算断掉没轮到的要留到下一轮")
+        self.assertFalse(payload["complete"])
+        self.assertIn("留到下次", out)
+
+    def test_nothing_pending_is_complete_and_leaves_no_queue_file(self):
+        self.items = self._items(3)
+        for i in range(3):
+            (self.data / "details" / f"s{i}.json").write_text(
+                json.dumps({"item": {"title": f"词{i}"}}, ensure_ascii=False), encoding="utf-8")
+        argv = ["sync_memes.py", "--data-dir", str(self.data), "--sleep", "0"]
+        rc, out = self._run(argv, get=lambda *a, **kw: self.fail("缓存齐全时不该再发请求"))
+        self.assertEqual(rc, 0)
+        payload = summaries(out)[-1]
+        self.assertEqual(payload["detail_total"], 0)
+        self.assertEqual(payload["detail_pending"], 0)
+        self.assertTrue(payload["complete"])
+        self.assertFalse((self.data / "pending_details.json").exists())
+
+    def test_skipped_details_do_not_cancel_real_pending(self):
+        self.items = [
+            {"slug": "ok1", "title": "正常一", "updated_at": "2", "summary": "列表摘要"},
+            {"slug": "长" * 30, "title": "超长", "updated_at": "2", "summary": "列表摘要"},
+            {"slug": "gone", "title": "已删", "updated_at": "2", "summary": "列表摘要"},
+        ]
+        with sqlite3.connect(self.data / "search_archive.db") as conn:
+            conn.execute("CREATE TABLE archive_recycle_keys (key TEXT PRIMARY KEY)")
+            conn.execute("INSERT INTO archive_recycle_keys (key) VALUES (?)", ("已删",))
+        argv = ["sync_memes.py", "--data-dir", str(self.data), "--sleep", "0"]
+        rc, out = self._run(argv)
+        self.assertEqual(rc, 0)
+        payload = summaries(out)[-1]
+        self.assertEqual(payload["detail_total"], 1, "回收/超长不是真实待抓，不许顶账")
+        self.assertEqual(payload["detail_skipped"], 2)
+        self.assertEqual(payload["detail_ok"], 1)
+        self.assertEqual(payload["detail_pending"], 0, "跳过的不算欠账")
+        self.assertTrue(payload["complete"])
+
 
 if __name__ == "__main__":
     unittest.main()

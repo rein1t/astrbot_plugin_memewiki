@@ -1382,9 +1382,15 @@
       $("arcEditTags").value = (result.tags || []).join(", ");
       $("arcEditKeywords").value = (result.keywords || []).join(", ");
       editor.revision += 1;
-      var catalogNote = result.tag_catalog_ok === false ? (result.tag_catalog_note || "分类目录未取到，本次保留模型原标签") + "；" : "";
+      // 提示必须与实际落库口径一致：目录没取到/不完整时保留的是原档案标签，不是模型原标签。
+      var catalogNote = result.tag_catalog_ok === false ? (result.tag_catalog_note || "分类目录未取到，本次保留原档案标签") + "；" : "";
+      if (result.tag_catalog_ok !== false && result.tag_catalog_complete === false) {
+        catalogNote = "本次只取到部分分类目录，未命中的分类保留原档案标签；";
+      }
+      var keptNote = result.tags_reason === "original_kept" ? "这轮分类未对上可信目录，" : "";
       var matchedNote = result.tag_matched ? "其中 " + result.tag_matched + " 个标签用了站方规范名。" : "";
-      setStatus($("arcEditStatus"), catalogNote + "预览已回填" + matchedNote + "可继续编辑；尚未保存。", result.tag_catalog_ok === false ? "warn" : "ok");
+      setStatus($("arcEditStatus"), catalogNote + keptNote + "预览已回填" + matchedNote + "可继续编辑；尚未保存。",
+        result.tag_catalog_ok === false || result.tag_catalog_complete === false ? "warn" : "ok");
     } catch (e) {
       if (arcEditor === editor) setStatus($("arcEditStatus"), "重新整理失败：" + (e.message || e) + "；当前编辑与原档案均保留。", "err");
     } finally {

@@ -65,7 +65,7 @@ def _load_main_probes():
         "_summary_format_rules", "_submit_video", "_api_contrib_video", "_video_status_note", "contribute_video_cmd", "contribute_status_cmd",
         "_schedule_search_summary", "_find", "_local_lookup", "_search_online",
         "_pick_gate_provider", "_group_label", "_set_group_label", "_scope_overview",
-        "_archive_tags_value", "_archive_effective_tags",
+        "_archive_tags_value", "_archive_effective_tags", "_catalog_complete", "_catalog_state",
         "_worth_search", "_archive_resolve", "_archive_commit", "_archive_preview", "_archive_correction_prompt",
         "_archive_batch_state", "_api_archive_batch_state", "_api_archive_batch_cancel",
         "_archive_batch_message",

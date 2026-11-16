@@ -461,13 +461,54 @@ def _detail_name(slug: str) -> str | None:
     return name
 
 
+class DetailRun:
+    """一轮详情抓取的分项账本：真实待抓、本轮成功、明确跳过、还没解决的各记各的。
+
+    total 是真实待抓条数，已经排除回收站命中、slug 超长这类永远抓不了的；
+    skipped 单独记它们，绝不拿来和 total 相减去「抵消」真实的待抓。上一版把它们全塞进
+    一个 resolved 集合，才会出现「limit 截断还剩 5 条」却报 pending=0 的假完成。
+    """
+
+    __slots__ = ("total", "ok", "failed", "skipped", "stopped", "done", "settled", "unresolved")
+
+    def __init__(self) -> None:
+        self.total = 0        # 真实待抓条数（本轮该抓的全部，含没轮到的）
+        self.ok = 0           # 本轮真正写成功
+        self.failed = 0       # 请求失败/写盘失败，留在续抓队列
+        self.skipped = 0      # 明确跳过、以后也不用再抓（回收站/slug 超长/途中被删）
+        self.stopped = 0      # 被 --limit 或时间预算挡下，留在续抓队列
+        self.done: set[str] = set()        # 写成功的 slug
+        self.settled: set[str] = set()     # 了结的 slug（含永久跳过），即老的 resolved
+        self.unresolved: set[str] = set()  # 还没抓到、下一轮要继续的 slug
+
+    def __iter__(self):
+        # 兼容老的二元组解包：total, resolved = fetch_details(...)。
+        return iter((self.total, self.settled))
+
+    @property
+    def pending(self) -> int:
+        return len(self.unresolved)
+
+
+def as_detail_run(value) -> DetailRun:
+    """把 fetch_details 的返回值（或测试塞进来的二元组）统一压成 DetailRun。"""
+    if isinstance(value, DetailRun):
+        return value
+    total, resolved = value
+    run = DetailRun()
+    run.total = int(total or 0)
+    run.settled = set(resolved or ())
+    return run
+
+
 def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: int = 0,
                   refresh: set[str] | None = None, deadline: Deadline | None = None,
-                  stop_at: Deadline | None = None) -> tuple[int, set[str]]:
+                  stop_at: Deadline | None = None) -> DetailRun:
     """抓详情。只抓「缺缓存」和「updated_at 变更 / 上次没抓成」的词条；成功后原子覆盖。
 
-    返回 (待抓总数（含本次因 limit / 时间预算没抓的）, 本次已了结、不用再重试的 slug 集合)。
-    文件名超限的词条永远抓不了，也算「已了结」，免得重试队列里越积越多。
+    返回 DetailRun：total 真实待抓、ok 本轮成功、skipped 永久跳过、failed 失败、
+    stopped 被 limit/预算挡下，unresolved 就是下一轮还要抓的集合（含失败与被挡下的）。
+    冷启动与新增词条同样计入 total —— 它们的详情缓存本来就没有，正是最该抓的一批。
 
     deadline/stop_at 是协作截止：到点就停止抓取、未抓的留在重试队列里，
     把剩余时间让给重建词库。停下来的词条**不算已了结**，下一轮自动续抓。
@@ -476,18 +517,20 @@ def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: i
     detail_dir = data_dir / "details"
     detail_dir.mkdir(parents=True, exist_ok=True)
     refresh = refresh or set()
-    resolved: set[str] = set()
+    run = DetailRun()
 
     pending: list[tuple[str, str]] = []
     too_long = 0
     for title, slug in titles.items():
         if recycled_in_db(archive_path, (title, slug)):
-            resolved.add(slug)
+            run.settled.add(slug)
+            run.skipped += 1
             continue
         name = _detail_name(slug)
         if name is None:
             too_long += 1
-            resolved.add(slug)
+            run.settled.add(slug)
+            run.skipped += 1
             continue
         path = detail_dir / name
         # 1.7.3 是「先 unlink 旧缓存，再排队」：中途被打断/断网时，本来完好的缓存已经
@@ -497,11 +540,13 @@ def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: i
             pending.append((title, slug))
 
     total = len(pending)
+    run.total = total
+    run.unresolved = {slug for _, slug in pending}
     if too_long:
         log(f"跳过 {too_long} 条 slug 过长（文件名超限）的词条")
     if not total:
         log("详情已是最新，无需抓取")
-        return 0, resolved
+        return run
     todo = pending[:limit] if limit else pending
     log(f"待抓详情 {total} 条" + (f"，本次抓 {len(todo)} 条（上限 {limit}）" if limit and len(todo) < total else ""))
 
@@ -510,6 +555,7 @@ def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: i
     for idx, (title, slug) in enumerate(todo, 1):
         if deadline is not None and deadline.expired():
             stopped_early = len(todo) - idx + 1
+            run.stopped += stopped_early
             log(f"详情时间预算已用完，本次剩余 {stopped_early} 条留到下次（增量队列）")
             break
         url = API_BASE + "/" + urllib.parse.quote(slug, safe="")
@@ -517,6 +563,7 @@ def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: i
         data = api_get_retry(url, slug[:40], permit=permit, deadline=stop_at or deadline)
         if not data or not data.get("item"):
             fail += 1
+            run.failed += 1
         else:
             name = _detail_name(slug)
             try:
@@ -527,13 +574,20 @@ def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: i
                 # 请求后再次持锁复查；删除已提交时绝不把在途结果写入详情。
                 with permit() as allowed:
                     if not allowed:
-                        resolved.add(slug)
+                        # 请求途中被删除：结果丢弃，这条算明确了结，不再续抓。
+                        run.settled.add(slug)
+                        run.unresolved.discard(slug)
+                        run.skipped += 1
                         continue
                     _write_text(detail_dir / name, json.dumps(data, ensure_ascii=False))
                     ok += 1
-                    resolved.add(slug)
+                    run.ok += 1
+                    run.done.add(slug)
+                    run.settled.add(slug)
+                    run.unresolved.discard(slug)
             except (OSError, RecycleBusy, sqlite3.Error) as exc:
                 fail += 1
+                run.failed += 1
                 log(f"  写盘失败（{type(exc).__name__}）：{slug[:30]}")
         if idx % 100 == 0 or idx == len(todo):
             log(f"详情进度 {idx}/{len(todo)}  成功 {ok} 失败 {fail}")
@@ -541,7 +595,9 @@ def fetch_details(data_dir: Path, titles: dict[str, str], sleep: float, limit: i
         if wait <= 0:
             continue
         time.sleep(wait)
-    return total, resolved
+    # 被 limit 挡下的那些从头到尾没进循环，slug 仍在 unresolved 里。
+    run.stopped += max(0, len(pending) - len(todo))
+    return run
 
 
 def main() -> int:
@@ -637,11 +693,13 @@ def main() -> int:
     if refresh:
         log(f"需刷新详情 {len(refresh)} 条（updated_at 已变更 {len(changed)} 条，上次待重试 {len(pending)} 条）")
         _save_pending(data_dir, refresh)
-    remaining, resolved = fetch_details(
+    run = as_detail_run(fetch_details(
         data_dir, titles, args.sleep, args.limit, refresh, crawl, crawl
-    )
-    _save_pending(data_dir, refresh - resolved)
-    left = len(refresh - resolved)
+    ))
+    # 待续抓队列以这一轮的真实未解决集合为准：冷启动/新增缺缓存也会进来，
+    # 旧队列里已下架/进回收站的 slug 因为不在 titles 里自然被剔掉，不会被复活。
+    _save_pending(data_dir, run.unresolved)
+    left = run.pending
     if left:
         log(f"还剩 {left} 条详情未抓，下次继续（增量队列）")
     write_index(data_dir, items)
@@ -657,7 +715,10 @@ def main() -> int:
         "budget": int(round(budget)),
         "crawl_left": int(crawl.remaining()),
         "detail_pending": left,
-        "detail_total": len(refresh),
+        "detail_total": run.total,
+        "detail_ok": run.ok,
+        "detail_skipped": run.skipped,
+        "detail_failed": run.failed,
     }
     pack = Path(__file__).with_name("pack_data.py")
     if not pack.exists():
