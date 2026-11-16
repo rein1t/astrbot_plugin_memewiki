@@ -7032,6 +7032,15 @@ class MemeWiki(Star):
             if not self._may_manage(event, scope):
                 yield event.plain_result(self._refuse_manage())
                 return
+            # 与 /梗上传 同门禁：管理开关放开不等于投稿开关放开。
+            if not self._contribute_on(scope):
+                yield event.plain_result(
+                    "投稿回流没开。管理员可在插件配置里打开「开启投稿回流」（contribute_enable）。"
+                )
+                return
+            if not self._contribute_admin(event, scope):
+                yield event.plain_result(self._refuse_manage())
+                return
             try:
                 entry = await asyncio.to_thread(
                     self._archive_resolve, selector, by_name=by_name

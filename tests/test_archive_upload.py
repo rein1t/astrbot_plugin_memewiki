@@ -112,6 +112,18 @@ class ArchiveUploadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(self.sub_sql("SELECT COUNT(*) FROM submissions")[0][0], 0)
 
+    async def test_manage_open_but_contribute_admin_only_still_refuses(self):
+        # 管理开关放开只影响管理类指令；投稿开关仍可只许管理员，非管理员不能借上传投稿。
+        self.contribute_setup()
+        self.put("测试词", HINT)
+        self.p.config.update(manage_admin_only=False, contribute_admin_only=True)
+        out = await self.upload("/梗档案 上传 测试词", admin=False)
+        self.assertEqual(len(out), 1)
+        self.assertIn("只有管理员能用", out[0][1])
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.sub_sql("SELECT COUNT(*) FROM submissions")[0][0], 0)
+        self.assertEqual(self.sub_sql("SELECT COUNT(*) FROM quota")[0][0], 0)
+
     async def test_station_failures_report_without_quota(self):
         self.put("测试词", HINT)
         for status, response, expected in (
