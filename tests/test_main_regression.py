@@ -72,6 +72,7 @@ def _load_main_probes():
         "_api_archive_summarize", "_api_archive_summarize_batch", "_archive_batch_run",
         "_archive_pending_count", "_archive_pending_terms", "_archive_batch_targets",
         "_api_archive_detail", "_api_contrib_create", "_api_contrib_request", "_summary_hint_usable",
+        "_contrib_create_core",
         "_sync_today_count",
         "_sync_ts",
         "_extras_enabled", "_source_of", "_hit_exact",

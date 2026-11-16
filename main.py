@@ -142,6 +142,7 @@ _HELP_SECTIONS = (
         ("/梗档案 重整 <编号或词> | 方向", "单条纠错并保存；数字词名加 按名", True),
         ("/梗档案 删除 <编号或词>", "移入回收站；数字词名加 按名", True),
         ("/梗档案 清空", "确认后全部移入回收站", True),
+        ("/梗档案 上传 <编号或词>", "把这条档案全文投稿到站方审核；数字词名加 按名", True),
     )),
     ("联网", (
         ("/网搜", "查看联网搜索状态", False),
@@ -1992,130 +1993,24 @@ class MemeWiki(Star):
 
     async def _api_contrib_create(self):
         data = (await request.get_json(silent=True)) or {}
-        scope = _valid_scope(str(data.get("scope") or ""))
         title = str(data.get("title") or "").strip()
         body = str(data.get("content_md") or data.get("content") or "").strip()
         archive_term = str(data.get("archive_term") or "").strip()
-        if archive_term:
-            material = self._archive_material(archive_term)
-            if self._recycled(archive_term) or not material or material["version"] != data.get("version"):
-                return jsonify({"status":"error", "message":"档案已回收或更新，请重新打开后投稿"}), 409
-        try:
-            tags = metadata_values(data.get("tags", material["tags"] if archive_term else []), "标签")
-            keywords = metadata_values(data.get("keywords", material["keywords"] if archive_term else []), "关键词")
-        except ValueError as exc:
-            return jsonify({"status":"error", "message":str(exc)}), 400
-        err = self._validate_contribution(title, body)
-        if err:
-            return jsonify({"status": "error", "message": err}), 400
-        blocked = self._require_contrib(scope)
-        if blocked:
-            return jsonify({"status": "error", "message": blocked}), 400
-        quota = self._contrib_quota_block("webui")
-        if quota:
-            return jsonify({"status": "error", "message": quota}), 429
-        hit = await asyncio.to_thread(self._local_match, title, scope)
-        if hit:
-            return (
-                jsonify(
-                    {"status": "error", "message": f"词库里已经有了：《{hit}》"}
-                ),
-                409,
-            )
-        state, item = (await self._external_for_term(archive_term, lambda: self._public_lookup(title), ("error", {}))
-                       if archive_term else await self._public_lookup(title))
-        if archive_term:
-            current = self._archive_material(archive_term)
-            if self._recycled(archive_term) or not current or current["version"] != data.get("version"):
-                return jsonify({"status":"error", "message":"档案已回收或更新，本次未提交审核"}), 409
-        if state == "hit":
-            slug = str(item.get("slug") or "") if isinstance(item, dict) else ""
-            if slug:
-                with contextlib.suppress(Exception):
-                    if archive_term:
-                        await self._external_for_term(archive_term, lambda: self._detail_cached(slug))
-                    else:
-                        await self._detail_cached(slug)
-            return (
-                jsonify(
-                    {"status": "error", "message": f"站上已经收录了「{title}」，不用重复投稿"}
-                ),
-                409,
-            )
-        if state == "error":
-            return (
-                jsonify(
-                    {"status": "error", "message": "现在连不上梗Wiki，60 秒后再试"}
-                ),
-                502,
-            )
-        token = str(self._read_credentials().get("token") or "")
-        idem = hashlib.sha256(os.urandom(16)).hexdigest()[:40]
-        payload = {
-            "kind": "create",
-            "changes": {"title": title, "content_md": body, "tags_csv": ",".join(tags), "keywords": keywords},
-            "reason": "面板补一条：群友反馈查不到这个词",
-        }
-        status, resp = await self._wiki_request(
-            "POST",
-            INTEGRATION_ENTRY_PATH,
-            payload,
-            token=token,
-            idem=idem,
-            timeout=15.0,
-            terms=(archive_term, title),
+        result, status = await self._contrib_create_core(
+            title,
+            body,
+            _valid_scope(str(data.get("scope") or "")),
+            "面板补一条：群友反馈查不到这个词",
+            "webui",
+            "panel",
+            archive_term=archive_term,
+            version=data.get("version"),
+            tags=data.get("tags"),
+            keywords=data.get("keywords"),
         )
-        if status in (401, 403):
-            self._mark_token_invalid()
-            return jsonify({"status": "error", "message": "投稿凭证失效"}), 401
-        if status == 429:
-            return jsonify({"status": "error", "message": "站方限流（429），稍后再试"}), 429
-        if status == 409:
-            return (
-                jsonify(
-                    {"status": "error", "message": "这个标题正在审核或已存在"}
-                ),
-                409,
-            )
-        if status == 202:
-            request_id = str(resp.get("request_id") or "")
-            duplicate = bool(resp.get("duplicate"))
-            if duplicate:
-                old = self._submission_find_idem(idem)
-                if old:
-                    request_id = str(old.get("request_id") or request_id)
-            self._submission_add(
-                request_id,
-                idem,
-                "create",
-                title,
-                scope,
-                "queued",
-                source="panel",
-                content_md=body,
-            )
-            self._quota_add("create", "webui")
-            return jsonify(
-                {
-                    "status": "ok",
-                    "request_id": request_id,
-                    "short_id": self._short_id(request_id),
-                    "duplicate": duplicate,
-                    "message": "已提交，等待审核",
-                }
-            )
-        if status == 0 or status >= 500:
-            return (
-                jsonify({"status": "error", "message": "站方暂时不可用，这次没提交成功"}),
-                502,
-            )
-        message = str(resp.get("detail") or resp.get("message") or "").strip()
-        return (
-            jsonify(
-                {"status": "error", "message": message or f"站方返回 {status}"}
-            ),
-            400,
-        )
+        if result.get("status") == "ok":
+            return jsonify(result)
+        return jsonify(result), status
 
     async def _api_guess_top(self):
         scope = _valid_scope(str(request.args.get("scope") or ""))
@@ -7058,7 +6953,7 @@ class MemeWiki(Star):
 
     @filter.command("梗档案", alias={"梗档案列表"})
     async def archive_cmd(self, event: AstrMessageEvent):
-        """/梗档案 [编号|词]；翻页 页码；删除 [按名] 编号或词；重整 [按名] 编号或词 | 纠错方向。"""
+        """/梗档案 [编号|词]；翻页 页码；上传 [按名] 编号或词；删除 [按名] 编号或词；重整 [按名] 编号或词 | 纠错方向。"""
         raw = re.sub(r"^/?梗档案(?:列表)?\s*", "", (event.message_str or "").strip()).strip()
         scope = self._scope_of(event)
         uid = str(self._sender_identity(event)[0] or "")
@@ -7124,6 +7019,58 @@ class MemeWiki(Star):
             self._pending_confirm.pop(key, None)
             removed = self._archive_clear()
             yield event.plain_result(f"已移入回收站 {removed} 条梗档案。" if removed >= 0 else "清空失败，旧档案保留。")
+            return
+        if raw.startswith("上传"):
+            rest = raw[2:].strip()
+            by_name = rest.startswith("按名 ")
+            selector = rest[3:].strip() if by_name else ("" if rest == "按名" else rest)
+            if not selector:
+                yield event.plain_result(
+                    "用法：/梗档案 上传 <编号或完整词条名>；数字词名用 /梗档案 上传 按名 666"
+                )
+                return
+            if not self._may_manage(event, scope):
+                yield event.plain_result(self._refuse_manage())
+                return
+            try:
+                entry = await asyncio.to_thread(
+                    self._archive_resolve, selector, by_name=by_name
+                )
+            except ValueError as exc:
+                yield event.plain_result(str(exc))
+                return
+            term = str(entry["term"])
+            material = self._archive_material(term) or {}
+            if self._recycled(term) or not material:
+                yield event.plain_result(f"「{term}」已回收，不能投稿。")
+                return
+            body = str(material.get("hint") or entry["hint"] or "").strip()
+            if not body:
+                yield event.plain_result(f"「{term}」还没有可投稿的正文。")
+                return
+            result, status = await self._contrib_create_core(
+                title=term,
+                body=body,
+                scope=scope,
+                reason="群友在群里找不到这个词，提交给梗百科",
+                quota_uid=uid,
+                source="command",
+                archive_term=term,
+                version=material.get("version"),
+                tags=material.get("tags") or [],
+                keywords=material.get("keywords") or [],
+            )
+            if status == 200:
+                short = str(result.get("short_id") or "")
+                if result.get("duplicate"):
+                    yield event.plain_result(f"这条你已经提交过了（编号 {short}），还在等审核。")
+                else:
+                    yield event.plain_result(
+                        "已提交，等待审核（编号 %s）。\n"
+                        "审核通过后发 /梗 就能查到；跟进进度发 /梗投稿 状态 %s" % (short, short)
+                    )
+                return
+            yield event.plain_result(str(result.get("message") or "这次没有提交成功。"))
             return
         is_page = not raw or raw in ("列表", "list") or raw == "翻页" or raw.startswith("翻页 ")
         page = 1
@@ -8263,6 +8210,131 @@ class MemeWiki(Star):
                 if mine >= daily:
                     return f"你今天已经投了 {mine} 条，上限 {daily} 条，明天再试。"
         return ""
+
+    async def _contrib_create_core(
+        self,
+        title: str,
+        body: str,
+        scope: str,
+        reason: str,
+        quota_uid: str,
+        source: str,
+        archive_term: str = "",
+        version=None,
+        tags=None,
+        keywords=None,
+    ) -> tuple[dict, int]:
+        """新词条投稿的共用核心：档案门禁、查重、站方回执只此一份。"""
+        material = self._archive_material(archive_term) if archive_term else None
+        if archive_term and (
+            self._recycled(archive_term) or not material or material["version"] != version
+        ):
+            return {"status": "error", "message": "档案已回收或更新，请重新打开后投稿"}, 409
+        try:
+            picked_tags = metadata_values(
+                tags if tags is not None else (material["tags"] if material else []), "标签"
+            )
+            picked_keywords = metadata_values(
+                keywords if keywords is not None else (material["keywords"] if material else []),
+                "关键词",
+            )
+        except ValueError as exc:
+            return {"status": "error", "message": str(exc)}, 400
+        err = self._validate_contribution(title, body)
+        if err:
+            return {"status": "error", "message": err}, 400
+        blocked = self._require_contrib(scope)
+        if blocked:
+            return {"status": "error", "message": blocked}, 400
+        quota = self._contrib_quota_block(quota_uid)
+        if quota:
+            return {"status": "error", "message": quota}, 429
+        hit = await asyncio.to_thread(self._local_match, title, scope)
+        if hit:
+            return {"status": "error", "message": f"词库里已经有了：《{hit}》"}, 409
+        if archive_term:
+            state, item = await self._external_for_term(
+                archive_term, lambda: self._public_lookup(title), ("error", {})
+            )
+        else:
+            state, item = await self._public_lookup(title)
+        if archive_term:
+            current = self._archive_material(archive_term)
+            if self._recycled(archive_term) or not current or current["version"] != version:
+                return {"status": "error", "message": "档案已回收或更新，本次未提交审核"}, 409
+        if state == "hit":
+            slug = str(item.get("slug") or "") if isinstance(item, dict) else ""
+            if slug:
+                with contextlib.suppress(Exception):
+                    if archive_term:
+                        await self._external_for_term(
+                            archive_term, lambda: self._detail_cached(slug)
+                        )
+                    else:
+                        await self._detail_cached(slug)
+            return (
+                {"status": "error", "message": f"站上已经收录了「{title}」，不用重复投稿"},
+                409,
+            )
+        if state == "error":
+            return {"status": "error", "message": "现在连不上梗Wiki，60 秒后再试"}, 502
+        token = str(self._read_credentials().get("token") or "")
+        idem = hashlib.sha256(os.urandom(16)).hexdigest()[:40]
+        payload = {
+            "kind": "create",
+            "changes": {
+                "title": title,
+                "content_md": body,
+                "tags_csv": ",".join(picked_tags),
+                "keywords": picked_keywords,
+            },
+            "reason": reason,
+        }
+        status, resp = await self._wiki_request(
+            "POST",
+            INTEGRATION_ENTRY_PATH,
+            payload,
+            token=token,
+            idem=idem,
+            timeout=15.0,
+            terms=(archive_term, title),
+        )
+        if status in (401, 403):
+            self._mark_token_invalid()
+            return {"status": "error", "message": "投稿凭证失效"}, 401
+        if status == 429:
+            return {"status": "error", "message": "站方限流（429），稍后再试"}, 429
+        if status == 409:
+            return {"status": "error", "message": "这个标题正在审核或已存在"}, 409
+        if status == 202:
+            request_id = str(resp.get("request_id") or "")
+            duplicate = bool(resp.get("duplicate"))
+            if duplicate:
+                old = self._submission_find_idem(idem)
+                if old:
+                    request_id = str(old.get("request_id") or request_id)
+            self._submission_add(
+                request_id,
+                idem,
+                "create",
+                title,
+                scope,
+                "queued",
+                source=source,
+                content_md=body,
+            )
+            self._quota_add("create", quota_uid)
+            return {
+                "status": "ok",
+                "request_id": request_id,
+                "short_id": self._short_id(request_id),
+                "duplicate": duplicate,
+                "message": "已提交，等待审核",
+            }, 200
+        if status == 0 or status >= 500:
+            return {"status": "error", "message": "站方暂时不可用，这次没提交成功"}, 502
+        message = str(resp.get("detail") or resp.get("message") or "").strip()
+        return {"status": "error", "message": message or f"站方返回 {status}"}, 400
 
     async def _submit_video(self, video: str, reason: str, scope: str, uid: str, source: str) -> tuple[dict, int]:
         """一次显式投稿的key/body先落盘；未知受理状态只用原请求重试。"""
