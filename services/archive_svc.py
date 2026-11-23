@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import hashlib
 import json
 import re
 import sqlite3
 import threading
 from pathlib import Path
+from . import lookup_svc
 from .. import tag_catalog
 from ..archive_draft import metadata_values
 from ..archive_draft import parse_summary
@@ -22,6 +24,17 @@ from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from astrbot.api.event import AstrMessageEvent
+
+
+_SUMMARY_FAIL_REASON: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
+    "mw_summary_fail_reason", default=None
+)
+
+
+def _set_summary_fail_reason(reason: str) -> None:
+    holder = _SUMMARY_FAIL_REASON.get()
+    if holder is not None and reason:
+        holder[0] = reason
 
 
 def _archive_page(plugin, q: str, page: int, size: int, order: str = 'desc') -> dict:
@@ -128,8 +141,13 @@ async def _archive_batch_run(
             job["current"] = term
             stopped_now = False
             try:
-                ok = await plugin._archive_rewrite(term, job.get("direction") or "",
-                                                 guard=lambda: bool(job.get("cancel")))
+                reason_holder = [""]
+                token = _SUMMARY_FAIL_REASON.set(reason_holder)
+                try:
+                    ok = await plugin._archive_rewrite(term, job.get("direction") or "",
+                                                     guard=lambda: bool(job.get("cancel")))
+                finally:
+                    _SUMMARY_FAIL_REASON.reset(token)
             except SourceReadError as exc:
                 job["failed"].append({"term": term, "reason": f"指定网页未能取材：{exc}"})
             except asyncio.CancelledError:
@@ -144,7 +162,8 @@ async def _archive_batch_run(
                 elif job.get("cancel"):
                     stopped_now = True
                 else:
-                    job["failed"].append({"term": term, "reason": "已回收、版本变化或输出不合格，旧档案保留"})
+                    reason = reason_holder[0] or "已回收、版本变化或输出不合格，旧档案保留"
+                    job["failed"].append({"term": term, "reason": reason})
             job["index"] = int(job.get("index") or 0) + 1
             if stopped_now:
                 job["stopped"] = "已停止"
@@ -222,10 +241,11 @@ def _archive_pending_terms(plugin, limit: int = 0, *, logger) -> list[str]:
 
 
 def _archive_batch_targets(plugin, selectors: list[str]) -> tuple[list[str], list[dict]]:
-    """勾选项按词名匹配并保留选择顺序；无需为每项计算展示编号。"""
+    """勾选项按词名匹配并保留选择顺序；过滤空正文 miss 行，无需为每项计算展示编号。"""
     if not selectors:
         return plugin._archive_pending_terms(0), []
-    found: set[str] = set()
+    found_valid: set[str] = set()
+    empty_miss: set[str] = set()
     unique = list(dict.fromkeys(selectors))
     with contextlib.closing(plugin._archive_conn()) as conn, conn:
         conn.execute("BEGIN")
@@ -233,12 +253,25 @@ def _archive_batch_targets(plugin, selectors: list[str]) -> tuple[list[str], lis
         for start in range(0, len(unique), 900):
             chunk = unique[start:start + 900]
             placeholders = ",".join("?" for _ in chunk)
-            found.update(row[0] for row in conn.execute(
-                f"SELECT term FROM archive WHERE term IN ({placeholders})", chunk))
-    picked = [term for term in unique if term in found]
-    skipped = [{"term": term,
-                "reason": f"没有档案「{term}」（可能已回收）；翻页用 /梗档案 翻页 2，数字词名用 按名 666"}
-               for term in selectors if term not in found]
+            for term, hint in conn.execute(
+                f"SELECT term, hint FROM archive WHERE term IN ({placeholders})", chunk
+            ):
+                if str(hint or "").strip():
+                    found_valid.add(term)
+                else:
+                    empty_miss.add(term)
+    picked = [term for term in unique if term in found_valid]
+    skipped = [
+        {
+            "term": term,
+            "reason": (
+                "空正文（miss 档案），无法整理"
+                if term in empty_miss
+                else f"没有档案「{term}」（可能已回收）；翻页用 /梗档案 翻页 2，数字词名用 按名 666"
+            ),
+        }
+        for term in selectors if term not in found_valid
+    ]
     return picked, skipped
 
 
@@ -708,12 +741,15 @@ async def _archive_preview(
     asyncio,
 ) -> dict | None:
     if not direction.strip() or len(direction.strip()) > 2000:
+        _set_summary_fail_reason("整理要求为空或过长，旧档案保留")
         return None
     material = await asyncio.to_thread(plugin._live_archive_material, term)
     if not material or (version and material["version"] != version):
+        _set_summary_fail_reason("已回收或版本变化，旧档案保留")
         return None
     draft = material["hint"] if draft is None else draft
     if len(draft) > 4000:
+        _set_summary_fail_reason("草稿过长，旧档案保留")
         return None
     urls = correction_urls(direction)
     sources = []
@@ -723,14 +759,23 @@ async def _archive_preview(
                 urls, lambda: contextlib.nullcontext(not plugin._recycled(term))), default=[])
         current = await asyncio.to_thread(plugin._live_archive_material, term)
         if not current or current["version"] != material["version"]:
+            _set_summary_fail_reason("已回收或版本变化，旧档案保留")
             return None
         if not sources:
             raise SourceReadError("没有取得指定网页正文")
     summary = await plugin._summarize_search(term, material["raw"], direction,
                                            correction={"material":material, "draft":draft, "sources":sources})
     current = await asyncio.to_thread(plugin._live_archive_material, term)
-    if (not summary or not plugin._summary_hint_usable(summary)
-            or not current or current["version"] != material["version"]):
+    if not current or current["version"] != material["version"]:
+        _set_summary_fail_reason("已回收或版本变化，旧档案保留")
+        return None
+    if not summary:
+        holder = _SUMMARY_FAIL_REASON.get()
+        if holder is not None and not holder[0]:
+            holder[0] = "模型输出不合格或不可用，旧档案保留"
+        return None
+    if not plugin._summary_hint_usable(summary):
+        _set_summary_fail_reason("模型输出不合格，旧档案保留")
         return None
     produced_tags = [str(tag).strip() for tag in (getattr(summary, "tags", []) or []) if str(tag).strip()]
     state = plugin._catalog_state(getattr(summary, "tag_catalog_state", None))
@@ -1104,9 +1149,14 @@ async def _summarize_search(
     asyncio,
     logger,
 ) -> str:
-    """用当前 provider 把搜索结果压成 Markdown 的「## 来源 / ## 用法」；失败返回空串。"""
-    provider = plugin._pick_gate_provider()
-    if provider is None:
+    """按「首选 → 备用 → 主模型」候选链把搜索结果压成 Markdown「## 来源 / ## 用法」；失败返回空串。"""
+    if hasattr(plugin, "_pick_gate_providers") and "_pick_gate_provider" not in getattr(plugin, "__dict__", {}):
+        candidates = plugin._pick_gate_providers()
+    else:
+        candidates = lookup_svc._pick_gate_providers(plugin, logger=logger)
+    if not candidates:
+        logger.warning(f"[memewiki] 联网档案摘要无可用模型（首选/备用/主模型均未就绪）: {query}")
+        _set_summary_fail_reason("模型不可用，旧档案保留")
         return ""
     # 目录快照必须在调用模型之前取：提示词里要写实际规范名，取完再变就前后不一致了。
     # 同一份快照同时用于提示词和下面的 parse 归一化，模型看到的和后端认可的完全同源。
@@ -1115,31 +1165,47 @@ async def _summarize_search(
     prompt = (plugin._archive_correction_prompt(query, correction["material"], instructions, correction["draft"],
                                               correction.get("sources"), catalog=catalog)
               if correction else plugin._summary_prompt(query, ref, instructions, catalog=catalog))
-    try:
-        resp = await asyncio.wait_for(
-            plugin._external_for_term(query, lambda: provider.text_chat(
-                prompt=prompt,
-                contexts=[],
-                system_prompt="你是梗百科的资料编辑，按证据整理正文、标签和关键词，只输出规定 JSON，不回答用户。",
-                extra_user_content_parts=[],
-            )),
-            timeout=20.0,
-        )
-    except asyncio.TimeoutError:
-        logger.info(f"[memewiki] 联网档案摘要超时，保留原始摘要: {query}")
-        return ""
-    except Exception as exc:  # noqa: BLE001
-        logger.debug(f"[memewiki] 联网档案摘要失败: {exc}")
-        return ""
-    text = (getattr(resp, "completion_text", "") or "").strip()
     evidence = ref[:12000]
     if correction:
         evidence = correction["material"]["raw"][:12000] + "\n" + correction["material"]["hint"]
         evidence += "\n" + "\n".join(str(source.get(key) or "") for source in correction.get("sources") or []
                                          for key in ("title", "text", "url", "requested_url"))
-    result = parse_summary(text, evidence, strict=True, allow_legacy=not correction,
-                           catalog=list(table.values()))
-    if not result or "来源" not in result or "用法" not in result:
+
+    def _parse(text: str):
+        parsed = parse_summary(
+            text,
+            evidence,
+            strict=True,
+            allow_legacy=not correction,
+            catalog=list(table.values()),
+        )
+        if not parsed or "来源" not in parsed or "用法" not in parsed:
+            return ""
+        empty_origin = "来源：无" in parsed or re.search(r"##\s*来源\s*\n+\s*无", parsed)
+        if len(parsed) < 40 and not empty_origin:
+            return ""
+        return parsed
+
+    status, result = await lookup_svc._call_provider_chain(
+        plugin,
+        query,
+        prompt=prompt,
+        system_prompt="你是梗百科的资料编辑，按证据整理正文、标签和关键词，只输出规定 JSON，不回答用户。",
+        timeout=20.0,
+        what="联网档案摘要",
+        asyncio=asyncio,
+        logger=logger,
+        parser=_parse,
+    )
+    if status != "ok" or not result:
+        reason_map = {
+            "unavailable": "模型不可用，旧档案保留",
+            "timeout": "模型超时，旧档案保留",
+            "invalid": "模型输出不合格，旧档案保留",
+            "error": "模型调用失败，旧档案保留",
+        }
+        _set_summary_fail_reason(reason_map.get(status, "模型调用失败，旧档案保留"))
+        logger.warning(f"[memewiki] 联网档案摘要失败（{status}），保留原始摘要: {query}")
         return ""
     # 目录只用于「候选优先匹配」，失败不改变正文结论；把情况挂在草稿上交给面板提示。
     try:
@@ -1150,9 +1216,6 @@ async def _summarize_search(
         result.tag_catalog_state = plugin._catalog_state(catalog)
     except AttributeError:
         pass
-    empty_origin = "来源：无" in result or re.search(r"##\s*来源\s*\n+\s*无", result)
-    if len(result) < 40 and not empty_origin:
-        return ""
     return result
 
 
@@ -1171,7 +1234,7 @@ async def _archive_search_summary(
     try:
         summary = await plugin._summarize_search(query, ref)
     except Exception as exc:  # noqa: BLE001
-        logger.debug(f"[memewiki] 联网档案后台任务异常: {exc}")
+        logger.warning(f"[memewiki] 联网档案后台任务异常: {exc}")
         summary = ""
     if await plugin._recycled_async(query):
         return

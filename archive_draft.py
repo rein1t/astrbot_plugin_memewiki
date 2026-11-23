@@ -38,11 +38,39 @@ def evidence_links(evidence):
     return result[:3]
 
 
+def _extract_json_object(text: str) -> str:
+    """剥离可选 Markdown 代码块并抽取最外层 JSON 对象。"""
+    stripped = (text or "").strip()
+    if not stripped:
+        return ""
+    fence = re.search(r"```(?:json)?\s*\n?(.*?)\n?```", stripped, re.I | re.S)
+    if fence and "{" in fence.group(1):
+        inner = fence.group(1).strip()
+        if inner.startswith("{"):
+            return inner
+        m_inner = re.search(r"\{.*\}", inner, re.S)
+        if m_inner:
+            return m_inner.group(0).strip()
+    if stripped.startswith("{"):
+        return stripped
+    m = re.search(r"\{.*\}", stripped, re.S)
+    if m:
+        candidate = m.group(0).strip()
+        try:
+            parsed = json.loads(candidate)
+        except ValueError:
+            return ""
+        if isinstance(parsed, dict) and "content_md" in parsed:
+            return candidate
+    return ""
+
+
 def parse_summary(text, evidence, *, strict=False, allow_legacy=False, catalog=()):
     tags, keywords, optional_evidence = [], [], {}
-    if text.startswith("{"):
+    json_blob = _extract_json_object(text)
+    if json_blob:
         try:
-            payload = json.loads(text)
+            payload = json.loads(json_blob)
             text = payload["content_md"]
             tags = metadata_values(payload.get("tags", []), "标签")
             keywords = metadata_values(payload.get("keywords", []), "关键词")

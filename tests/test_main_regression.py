@@ -65,7 +65,7 @@ def _load_main_probes():
         "_tag_catalog", "_tag_catalog_path", "_archive_hint_usable", "_catalog_prompt_block",
         "_summary_format_rules", "_submit_video", "_api_contrib_video", "_video_status_note", "contribute_video_cmd", "contribute_status_cmd",
         "_schedule_search_summary", "_find", "_local_lookup", "_search_online",
-        "_pick_gate_provider", "_group_label", "_set_group_label", "_scope_overview",
+        "_pick_gate_providers", "_pick_gate_provider", "_group_label", "_set_group_label", "_scope_overview",
         "_archive_tags_value", "_archive_effective_tags", "_catalog_complete", "_catalog_state",
         "_worth_search", "_archive_resolve", "_archive_commit", "_archive_preview", "_archive_correction_prompt",
         "_archive_batch_state", "_api_archive_batch_state", "_api_archive_batch_cancel",
@@ -111,7 +111,8 @@ def _load_main_probes():
         "_archive_material", "_archive_summary_commit", "_archive_rewrite", "_archive_save_material",
         "_api_archive", "_api_archive_delete", "_api_archive_save", "_archive_clear", "archive_cmd",
         "_archive_ttl", "_archive_miss_ttl", "_archive_days", "_split_sections",
-        "_detail_file", "_write_detail_cache", "_term_permit", "_detail_cached", "_cand_online_fill", "_astrbot_search", "_gate_llm", "_network_stage",
+        "_detail_file", "_write_detail_cache", "_term_permit", "_detail_cached", "_cand_online_fill", "_astrbot_search_status", "_astrbot_search", "_gate_llm", "_gate_mode", "_gate_timeout", "_network_stage",
+        "_search_mode", "_allow_plugin_search", "_allow_model_hint", "_no_search_hint", "_remember_hit",
         "lookup", "_local_detail", "_humanize_search", "_json_pairs", "_one_line", "_search_hint",
         "_pick_readable_db_path", "_db_count", "_db_body_rows", "_db_full_list_verified", "_db_signature",
         "_readable_db_path", "_db_warn_once",
@@ -121,7 +122,7 @@ def _load_main_probes():
         "_archive_term_key", "_archive_item", "_live_archive_material", "_archive_touch", "_archive_miss_top",
         "_metrics_snapshot", "_metrics_trend", "_ranking_db_lock", "_source_coverage", "_archive_miss_items",
         "_api_source_coverage", "_api_miss", "_api_miss_ignore", "_archive_miss_ignore", "_guess_score_delete", "_alias_pending_items",
-        "_api_stats", "_archive_stats", "_api_alias_pending", "_api_alias_reconcile", "_api_guess_top", "_search_fallback",
+        "_api_stats", "_archive_stats", "_api_alias_pending", "_api_alias_reconcile", "_api_guess_top", "_search_fallback_status", "_search_fallback",
         "_wake_words", "slang_cmd", "contribute_upload_cmd", "contribute_keyword_cmd", "_terms_recycled",
         "_video_prepare", "_video_drop_unissued", "_video_record_receipt",
         "_json_body", "_aliases_io", "_prune_timed_cache", "_persist_aliases", "_delete_saved_alias",
@@ -132,7 +133,7 @@ def _load_main_probes():
         "_EDGE_CHARS", "_AT_MENTION", "_WAKE_WORDS", "_ASK_PATTERN",
         "_BARE_PATTERN", "_BARE_STRIP", "_ASK_ABOUT", "_TERM_MISS",
         "_STOP_WORDS", "_PREFIX_SKIP", "_CHAT_EXACT", "_CHAT_PHRASES",
-        "_SENTQ_PATTERN", "_DEREF_PATTERN", "_SCOPE_RE",
+        "_SENTQ_PATTERN", "_DEREF_PATTERN", "_SCOPE_RE", "_GATE_PROMPT", "_SEARCH_MODES", "_MISS_TTL", "_HIT_TTL",
         "CACHE_TTL", "CACHE_MAX", "API_BASE", "UA",
         "_RANKING_SKIP_TERMS", "_MD_BOLD_RE",
         "_PAPER_BG", "_PAPER_GRID", "_PAPER_EDGE", "_INK", "_INK_TITLE",
@@ -212,6 +213,7 @@ def _load_main_probes():
     sys.modules[package.__name__ + ".correction_source"] = source
     draft = importlib.import_module(package.__name__ + ".archive_draft")
     catalog = importlib.import_module(package.__name__ + ".tag_catalog")
+    gate = importlib.import_module(package.__name__ + ".gate")
     render_svc = importlib.import_module(package.__name__ + ".services.render_svc")
     quiz_svc = importlib.import_module(package.__name__ + ".services.quiz_svc")
     sync_svc = importlib.import_module(package.__name__ + ".services.sync_svc")
@@ -220,7 +222,7 @@ def _load_main_probes():
     contrib_svc = importlib.import_module(package.__name__ + ".services.contrib_svc")
     lookup_svc = importlib.import_module(package.__name__ + ".services.lookup_svc")
     webui_svc = importlib.import_module(package.__name__ + ".services.webui_svc")
-    ns = {"__file__": str(MAIN_PATH), "sys": sys, "parse_summary":draft.parse_summary, "tag_catalog": catalog, "metadata_values":draft.metadata_values, "SourceReadError":source.SourceReadError, "correction_urls":source.correction_urls, "fetch_correction_sources":source.fetch_correction_sources,"recycle_key": guard.recycle_key, "recycle_lock": guard.recycle_lock, "os": os, "Path": Path, "contextlib": contextlib, "time": time,
+    ns = {"__file__": str(MAIN_PATH), "sys": sys, "parse_summary":draft.parse_summary, "tag_catalog": catalog, "gate": gate, "metadata_values":draft.metadata_values, "SourceReadError":source.SourceReadError, "correction_urls":source.correction_urls, "fetch_correction_sources":source.fetch_correction_sources,"recycle_key": guard.recycle_key, "recycle_lock": guard.recycle_lock, "os": os, "Path": Path, "contextlib": contextlib, "time": time,
           "re": re, "urllib": urllib, "threading": threading, "unicodedata": unicodedata, "sqlite3": sqlite3, "asyncio": asyncio, "json": json,
           "hashlib": hashlib, "datetime": datetime, "deque": deque, "logger": mock.Mock(),
           "htmllib": htmllib, "lru_cache": lru_cache, "tempfile": tempfile,

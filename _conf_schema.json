@@ -155,6 +155,13 @@
         "default": "",
         "hint": "留空 = 用当前对话的模型；也可以选一个更便宜的 provider 来判定。"
       },
+      "fallback_provider_id": {
+        "description": "备用模型（首选失败/超时时自动切换）",
+        "type": "string",
+        "_special": "select_provider",
+        "default": "",
+        "hint": "当首选/闸门模型不可用、超时或调用失败时，自动切换到备用模型；若仍失败再回退到 AstrBot 默认主模型。"
+      },
       "gate_timeout": {
         "description": "闸门判定超时（秒）",
         "type": "float",

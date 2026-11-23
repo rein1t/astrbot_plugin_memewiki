@@ -38,6 +38,7 @@ from .recycle_guard import read_tombstones, recycle_key, recycle_lock
 from .correction_source import SourceReadError, correction_urls, fetch_correction_sources
 from .archive_draft import parse_summary, metadata_values
 from . import tag_catalog
+from . import gate
 from .services import archive_svc, community_svc, contrib_svc, lookup_svc, quiz_svc, render_svc, sync_svc, webui_svc
 
 from astrbot.api import llm_tool, logger
@@ -2923,13 +2924,7 @@ class MemeWiki(Star):
     _WAKE_WORDS = ()
     # 带这些成分的多半是「你/我」开头的整句，不是词条
     _PRONOUN_WORDS = ("自己", "你们", "我们", "他们", "她们", "咱们", "大家", "别人")
-    # 明显是操作/闲聊请求的动词。它们可能很短，却不是梗词条；过去会把
-    # 「来个摸猫的表情」「随便发个你喜欢的表情」误送去 cnmeme 联网预查。
-    _REQUEST_WORDS = (
-        "表情", "图片", "照片", "视频", "语音", "文件", "头像", "发个", "发一", "来个",
-        "给我", "帮我", "陪我", "看看", "画个", "做个", "写个", "生成", "发送", "搜一下",
-    )
-    # ---- 闸门（v1.5.4）------------------------------------------------------
+    # ---- 闸门（L0-L4 分层规则见 gate.py & lookup_svc.py）-------------------
     # 线上 48 小时实测：441 次预查里 137 次真的联网，其中只有约 31% 是「该查的梗」，
     # 剩下 69% 是「妈妈」「去了」「如何评价华为车系」「速猪是哪八张卡」这类整句/现实
     # 人物/游戏机制 —— 每次白等 1 秒，还可能把不相干的词条当资料塞进上下文。
@@ -2959,17 +2954,24 @@ class MemeWiki(Star):
     _SENTQ_PATTERN = re.compile(
         r"怎么样|为什么|是不是|能不能|有没有|要不要|多少|了吗|了没|在哪|什么呀|咋办"
     )
-    # 给 LLM 守门人的提示词：只描述「词典收什么 / 不收什么」，并反复强调宁可不查。
+    # 给 LLM 守门人的提示词：显式给出正负例，严格 Fail-Closed 宁可漏判不误查。
     _GATE_PROMPT = (
-        "你在给「梗百科」插件把关：判断这条群聊消息里有没有一个「值得查网络梗词典」的词。\n"
-        "词典只收：网络梗、贴吧黑话、谐音梗、缩写、主播或群友的绰号、群内自造黑话。\n"
-        "词典不收：日常闲聊与口头禅、让人做事（评价/找本子/发图/点歌/画画）、"
-        "问对方情绪身份好感度、现实人物（明星/政客/球员/历史人物）、"
-        "游戏卡牌数值与打法、指代不清（这个/右边/那个）。\n"
-        "候选必须是一个具体的词/绰号/缩写（1-8 字）；整句话不算。\n"
-        "拿不准一律不查；但 1-4 字的陌生专有词/绰号优先当作梗。\n"
-        "比方说群里突然蹦出一个 1-4 字的陌生词（「僵尸」「唐诗」「马眼」「阿一古」），"
-        "通常就是在说梗，应当查；只有日常口头禅（好的、不是、去了、妈妈、谢谢）才不查。\n"
+        "你在给「梗百科」插件把关：判断这条群聊消息里有没有一个「值得查网络梗词典」的具体梗词/黑话。\n"
+        "词典只收：网络热梗、贴吧/直播黑话、谐音梗、流行缩写、群友/主播绰号。\n"
+        "词典不收：日常问候寒暄、礼貌用语、疑问句/反问句、让机器人做事的祈使句、日常群聊陈述句、"
+        "现实新闻/人物/商品、游戏数值打法、指代不清的词、随机测试拼写。\n"
+        "正例（lookup=true）：\n"
+        '- "哈基米" -> {"term": "哈基米", "lookup": true}\n'
+        '- "尊嘟假嘟" -> {"term": "尊嘟假嘟", "lookup": true}\n'
+        '- "yyds" -> {"term": "yyds", "lookup": true}\n'
+        '- "飞八分钱" -> {"term": "飞八分钱", "lookup": true}\n'
+        '- "大水理论" -> {"term": "大水理论", "lookup": true}\n'
+        "负例（lookup=false）：\n"
+        '- "早呀" / "哈喽" / "略略略" -> {"term": "", "lookup": false}\n'
+        '- "谁啊" / "腊肠好不好吃" / "现在看得见吗" -> {"term": "", "lookup": false}\n'
+        '- "用语音说一句早上好" / "教我焚决" / "把图发出来" -> {"term": "", "lookup": false}\n'
+        '- "奶糖还在蔬之鲜群里呢" / "tedt" -> {"term": "", "lookup": false}\n'
+        "宁可漏判不误查：拿不准、或消息是完整日常句子时一律 lookup=false。\n"
         '只输出 JSON：{"term": "要查的词（不查就空）", "lookup": true 或 false}'
     )
     _MISS_TTL = 600
@@ -3030,6 +3032,12 @@ class MemeWiki(Star):
         """词库没收录时的兜底提示：让模型用 AstrBot 自带的搜索工具去查。"""
         return lookup_svc._miss_hint(self, query, scope)
 
+    async def _astrbot_search_status(self, event: AstrMessageEvent, query: str) -> tuple[str, str]:
+        """执行 AstrBot 网页搜索并区分结果状态（ok / empty / unavailable / error）。"""
+        return await lookup_svc._astrbot_search_status(
+            self, event, query, asyncio=asyncio, logger=logger, search_clip=SEARCH_CLIP
+        )
+
     async def _astrbot_search(self, event: AstrMessageEvent, query: str) -> str:
         """优先用 AstrBot 自带的搜索（用户在 AstrBot 里配好的那个 provider）。"""
         return await lookup_svc._astrbot_search(
@@ -3039,6 +3047,10 @@ class MemeWiki(Star):
     def _astrbot_search_ready(self) -> tuple[bool, str]:
         """检查 AstrBot 那边有没有配好搜索，返回 (是否可用, 原因)。"""
         return lookup_svc._astrbot_search_ready(self)
+
+    async def _search_fallback_status(self, event: AstrMessageEvent, query: str) -> tuple[str, str]:
+        """只用 AstrBot 已配置的搜索，并返回执行状态。"""
+        return await lookup_svc._search_fallback_status(self, event, query)
 
     async def _search_fallback(self, event: AstrMessageEvent, query: str) -> str:
         """只用 AstrBot 已配置的搜索；插件自己不再维护 key。"""
@@ -3999,15 +4011,11 @@ class MemeWiki(Star):
         """「阿一古是什么意思」→「阿一古」；抠不出具体词就说明不是在问某个梗。"""
         return lookup_svc._asked_term(self, text)
 
-    def _worth_search(self, raw: str, query: str) -> bool | None:
-        """本地词库没收录时，判断这条查询值不值得联网查。
-
-        返回三态：
-        - True：明确在问某个词 / 词形上就是个梗词 → 直接查，不问 LLM（省一次调用）
-        - False：结构上就不是词（请求、评价、游戏机制、指代、口头禅）→ 直接拦
-        - None：短词但不知道是不是梗（「杂鱼」vs「妈妈」）→ 交给 LLM 守门人
-        """
-        return lookup_svc._worth_search(self, raw, query)
+    def _worth_search(
+        self, raw: str, query: str, candidates: list[str] | None = None
+    ) -> bool | None:
+        """本地词库没收录时，判断这条查询值不值得联网查（5 层闸门）。"""
+        return lookup_svc._worth_search(self, raw, query, candidates=candidates)
 
     def _gate_mode(self) -> str:
         return lookup_svc._gate_mode(self)
@@ -4015,8 +4023,12 @@ class MemeWiki(Star):
     def _gate_timeout(self) -> float:
         return lookup_svc._gate_timeout(self)
 
+    def _pick_gate_providers(self) -> list[tuple[str, Any]]:
+        """解析模型候选链：首选(gate_provider_id) → 备用(fallback_provider_id) → 默认主模型。"""
+        return lookup_svc._pick_gate_providers(self, logger=logger)
+
     def _pick_gate_provider(self):
-        """守门人用哪个 provider：配了 gate_provider_id 就用它，否则用当前对话模型。"""
+        """守门人用哪个 provider：配了 gate_provider_id 就用它，否则回退备用或当前对话模型。"""
         return lookup_svc._pick_gate_provider(self, logger=logger)
 
     async def _gate_llm(
@@ -4158,14 +4170,11 @@ class MemeWiki(Star):
                     )
                     return
 
-            # ② 本地没收录：先过闸门。三态——True 直接查、False 直接拦、
-            #    None（像词但不确定是不是梗）就把联网和 LLM 判定并发跑，
-            #    判定说「不查」就取消请求。这样「该查」的延迟不变，
-            #    「不该查」的代价只是等闸门那一下（默认 1.2s，可配）。
-            # ②.5 前缀候选（「妈妈」→「妈妈契约」）：只喂给已有的守门人调用，
-            #      不额外发请求；守门人挑中哪条就直接用本地词条。
+            # ② 本地没收录：先过 5 层闸门（先判后搜 + Fail-Closed，严禁判定前投机写 miss）。
+            # ②.5 前缀候选（「妈妈」→「妈妈契约」）：提供给 L3 加分与 L4 守门人；
+            #      守门人挑中哪条就直接用本地词条。
             cands = [] if direct else await asyncio.to_thread(self._prefix_candidates, query, scope=scope)
-            verdict = self._worth_search(raw, query)
+            verdict = self._worth_search(raw, query, candidates=cands)
             if verdict is False:
                 local = self._local_term_block(query, raw, scope=scope)
                 if local:
@@ -4184,15 +4193,9 @@ class MemeWiki(Star):
             if verdict is True or self._gate_mode() != "llm":
                 hint = await self._network_stage(event, query, mode, now, scope=scope)
             else:
-                stage = asyncio.create_task(
-                    self._network_stage(event, query, mode, now, scope=scope)
-                )
                 allow, gate_term = await self._gate_llm(raw, query, cands or None, scope=scope)
                 # 守门人从候选里挑了一条：说明「妈妈」指的是「妈妈契约」，直接注入。
                 if allow is True and gate_term and gate_term in cands:
-                    stage.cancel()
-                    with contextlib.suppress(BaseException):
-                        await stage
                     picked = await self._lookup_fast(gate_term, scope=scope)
                     if picked:
                         hint = self._budget_hint(
@@ -4204,10 +4207,14 @@ class MemeWiki(Star):
                             )
                             return
                     hint = ""
-                elif allow is False:
-                    stage.cancel()
-                    with contextlib.suppress(BaseException):
-                        await stage
+                elif allow is True:
+                    target = (
+                        gate_term
+                        if (gate_term and 2 <= len(gate_term) <= 12 and not re.search(r"[\s，。！？]", gate_term))
+                        else query
+                    )
+                    hint = await self._network_stage(event, target, mode, now, scope=scope)
+                else:
                     local = self._local_term_block(query, raw, scope=scope)
                     if local:
                         hint = self._budget_hint(
@@ -4218,18 +4225,13 @@ class MemeWiki(Star):
                                 f"[memewiki] 闸门想拦，但本地有这个词，直接用: {query}"
                             )
                         return
-                    self._miss_cache[(scope, query)] = now + self._MISS_TTL
+                    if allow is False:
+                        self._miss_cache[(scope, query)] = now + self._MISS_TTL
                     self._metric("prefetch.gate_blocked")
-                    logger.info(f"[memewiki] 闸门拦下（LLM），已取消联网: {query}")
+                    logger.info(
+                        f"[memewiki] 闸门拦下（{'LLM' if allow is False else 'LLM Fail-Closed'}），未联网: {query}"
+                    )
                     return
-                else:
-                    try:
-                        hint = await stage
-                    except asyncio.CancelledError:
-                        hint = ""
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning(f"[memewiki] 预查网络阶段异常: {exc}")
-                        hint = ""
             if hint:
                 # 过期注入直接丢：线上见过「预查」卡 22 秒才返回，那时回复早就发出去了，
                 # 慢一步塞进去的资料不但没用，还会占着上下文骗模型。

@@ -13,7 +13,9 @@ import sys
 import urllib.parse
 from datetime import datetime
 from pathlib import Path
-from typing import Any, TYPE_CHECKING
+from typing import Any, Callable, TYPE_CHECKING
+
+from .. import gate
 
 if TYPE_CHECKING:
     from astrbot.api.event import AstrMessageEvent
@@ -1638,7 +1640,10 @@ def _miss_hint(plugin, query: str, scope: str = '') -> str:
     )
 
 
-async def _astrbot_search(
+_RECYCLED_SEARCH = object()
+
+
+async def _astrbot_search_status(
     plugin,
     event: AstrMessageEvent,
     query: str,
@@ -1646,17 +1651,25 @@ async def _astrbot_search(
     asyncio,
     logger,
     search_clip,
-) -> str:
-    """优先用 AstrBot 自带的搜索（用户在 AstrBot 里配好的那个 provider）。"""
+) -> tuple[str, str]:
+    """执行 AstrBot 网页搜索并区分结果状态：ok / empty / unavailable / error。"""
     try:
         from types import SimpleNamespace
 
-        from astrbot.core.tools import web_search_tools as wst
+        try:
+            from astrbot.core.astr_agent_runtime.tools import web_search_tools as wst
+        except ImportError:
+            try:
+                from astrbot.core.tools import web_search_tools as wst
+            except ImportError as exc:
+                logger.warning(f"[memewiki] AstrBot 搜索模块导入失败: {exc}")
+                return "unavailable", ""
 
         cfg = plugin.context.get_config(umo=event.unified_msg_origin)
         ps = cfg.get("provider_settings", {}) if cfg else {}
         if not ps.get("web_search"):
-            return ""
+            logger.warning("[memewiki] AstrBot 搜索不可用: 网页搜索总开关未开启")
+            return "unavailable", ""
         provider = str(ps.get("websearch_provider") or "").strip().lower()
         tool_map = {
             "deepseek": "DeepSeekWebSearchTool",
@@ -1672,29 +1685,60 @@ async def _astrbot_search(
         }
         cls_name = tool_map.get(provider)
         if not cls_name or not hasattr(wst, cls_name):
-            return ""
+            logger.warning(
+                f"[memewiki] AstrBot 搜索不可用: provider 未映射或工具缺失 ({provider or '-'})"
+            )
+            return "unavailable", ""
         shim = SimpleNamespace(
             context=SimpleNamespace(event=event, context=plugin.context)
         )
         tool = getattr(wst, cls_name)()
         timeout = float(plugin._cfg("search_timeout", 6) or 6)
-        res = await asyncio.wait_for(plugin._external_for_term(query, lambda: tool.call(shim, query=query, count=5), ""), timeout=timeout)
+        res = await asyncio.wait_for(
+            plugin._external_for_term(
+                query,
+                lambda: tool.call(shim, query=query, count=5),
+                _RECYCLED_SEARCH,
+            ),
+            timeout=timeout,
+        )
+        if res is _RECYCLED_SEARCH:
+            return "unavailable", ""
         text = str(res or "").strip()
-        if not text or text.startswith("Error"):
-            logger.info(f"[memewiki] AstrBot 搜索无结果({provider}): {text[:80]}")
-            return ""
+        if text.startswith("Error"):
+            logger.warning(f"[memewiki] AstrBot 搜索返回错误({provider}): {text[:120]}")
+            return "error", ""
+        if not text:
+            logger.info(f"[memewiki] AstrBot 搜索无结果({provider}): {query}")
+            return "empty", ""
         clipped = plugin._humanize_search(text, search_clip)
         logger.info(
             f"[memewiki] AstrBot 搜索命中({provider}): {query} → 原始 {len(text)} 字，注入 {len(clipped)} 字"
         )
         # 摘要可供当前回复阅读，但归档必须保留搜索工具原始材料及 URL。
-        return text[:12000]
+        return "ok", text[:12000]
     except asyncio.TimeoutError:
-        logger.info(f"[memewiki] AstrBot 搜索超时: {query}")
-        return ""
+        logger.warning(f"[memewiki] AstrBot 搜索超时: {query}")
+        return "error", ""
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"[memewiki] AstrBot 搜索失败({type(exc).__name__}): {exc}")
-        return ""
+        return "error", ""
+
+
+async def _astrbot_search(
+    plugin,
+    event: AstrMessageEvent,
+    query: str,
+    *,
+    asyncio,
+    logger,
+    search_clip,
+) -> str:
+    """优先用 AstrBot 自带的搜索（用户在 AstrBot 里配好的那个 provider）。"""
+    status, text = await _astrbot_search_status(
+        plugin, event, query, asyncio=asyncio, logger=logger, search_clip=search_clip
+    )
+    return text if status == "ok" else ""
 
 
 def _astrbot_search_ready(plugin) -> tuple[bool, str]:
@@ -1729,14 +1773,24 @@ def _astrbot_search_ready(plugin) -> tuple[bool, str]:
         return False, f"读取 AstrBot 配置失败: {exc}"
 
 
+async def _search_fallback_status(plugin, event: AstrMessageEvent, query: str) -> tuple[str, str]:
+    """只用 AstrBot 已配置的搜索，并返回执行状态 (status, text)。"""
+    if await plugin._recycled_async(query) or not plugin._allow_plugin_search(plugin._search_mode()):
+        return "unavailable", ""
+    inst_dict = getattr(plugin, "__dict__", {})
+    if "_astrbot_search" in inst_dict:
+        text = await plugin._astrbot_search(event, query)
+        return ("ok", text) if text else ("empty", "")
+    if hasattr(plugin, "_astrbot_search_status"):
+        return await plugin._astrbot_search_status(event, query)
+    text = await plugin._astrbot_search(event, query)
+    return ("ok", text) if text else ("empty", "")
+
+
 async def _search_fallback(plugin, event: AstrMessageEvent, query: str) -> str:
     """只用 AstrBot 已配置的搜索；插件自己不再维护 key。"""
-    if await plugin._recycled_async(query) or not plugin._allow_plugin_search(plugin._search_mode()):
-        return ""
-    text = await plugin._astrbot_search(event, query)
-    if text:
-        return text
-    return ""
+    status, text = await _search_fallback_status(plugin, event, query)
+    return text if status == "ok" else ""
 
 
 def _load_state(plugin, *, logger) -> None:
@@ -1879,61 +1933,37 @@ def _asked_term(plugin, text: str) -> str:
     return term
 
 
-def _worth_search(plugin, raw: str, query: str) -> bool | None:
+def _worth_search(
+    plugin,
+    raw: str,
+    query: str,
+    candidates: list[str] | None = None,
+) -> bool | None:
     """本地词库没收录时，判断这条查询值不值得联网查。
 
-    返回三态：
-    - True：明确在问某个词 / 词形上就是个梗词 → 直接查，不问 LLM（省一次调用）
-    - False：结构上就不是词（请求、评价、游戏机制、指代、口头禅）→ 直接拦
-    - None：短词但不知道是不是梗（「杂鱼」vs「妈妈」）→ 交给 LLM 守门人
+    返回三态（委托给 5 层闸门 gate.py）：
+    - True：明确在问某个词 / 已知梗模板 / 高分短词 → 直接查，不问 LLM
+    - False：结构/语义上明显不是梗词（问候、问句、祈使、闲聊、噪音）→ 直接拦
+    - None：灰区短词 → 交给 L4 LLM 守门人（先判后搜 + Fail-Closed）
     """
-    text = (raw or "").strip()
-    q = (query or "").strip()
-
-    # 寒暄、道谢、求人、应声：先在确定性规则里拦掉，别进联网、别进档案。
-    # 线上曾把「谢谢你 / 求求你了 / 我认 / 晚上好 / 你好」写成联网档案。
-    if q in plugin._SOCIAL_PHRASES or text in plugin._SOCIAL_PHRASES:
-        return False
-
-    # 明确在问梗：命中这些词就当场查。但「包含即放行」要加个闸——
-    # 整句口语里顺手带一句「什么意思」不算在问梗，交给模型层判断。
-    if any(k in text for k in plugin._INTENT_WORDS):
-        if len(text) <= plugin._INTENT_MAX_CHARS or any(c in text for c in plugin._QUOTE_CHARS):
-            return True
-        if plugin._asked_term(text):
-            return True
-        return None
-    # 操作类请求：找本子、发图、点歌、评价、锐评、教你做… 都不是词条
-    if plugin._REQ_PATTERN.search(text) or plugin._REQ_PATTERN.search(q):
-        return False
-    # 现实世界的打法/数值/赛况问题，梗词典帮不上
-    if plugin._WORLD_PATTERN.search(text) or plugin._WORLD_PATTERN.search(q):
-        return False
-    if q in plugin._CHAT_EXACT or text in plugin._CHAT_EXACT:
-        return False
-    if plugin._DEREF_PATTERN.match(q) and len(q) <= 6:
-        return False
-    if plugin._SENTQ_PATTERN.search(q):
-        return False
     try:
         max_n = int(plugin._cfg("search_max_chars", 10) or 10)
     except (TypeError, ValueError):
         max_n = 10
     max_n = max(2, min(max_n, 20))
-    if not q or len(q) > max_n:
+    mode = plugin._gate_mode() if hasattr(plugin, "_gate_mode") else "llm"
+    decision = gate.evaluate(
+        raw,
+        query,
+        max_chars=max_n,
+        gate_mode=mode,
+        prefix_hits=candidates or (),
+        asked_term_fn=getattr(plugin, "_asked_term", None),
+    )
+    if decision.action == "allow":
+        return True
+    if decision.action == "reject":
         return False
-    # 之前那批「整句闲聊」的黑名单继续生效
-    if q in plugin._CHAT_PHRASES:
-        return False
-    if plugin._SENTENCE_WORDS.search(q):
-        return False
-    if any(k in q for k in plugin._PRONOUN_WORDS):
-        return False
-    if len(q) >= 3 and q[:1] in "我你他她它这那":
-        return False
-    if len(q) >= 4 and q[:1] in "不没别请快都还就再又也":
-        return False
-    # 词形过关：短、没有整句成分 —— 但是不是「梗」说不准，交给守门人
     return None
 
 
@@ -1949,16 +1979,165 @@ def _gate_timeout(plugin) -> float:
         return 1.2
 
 
+def _provider_identity(provider: Any) -> str:
+    if provider is None:
+        return ""
+    meta = getattr(provider, "meta", None)
+    if callable(meta):
+        try:
+            meta = meta()
+        except Exception:  # noqa: BLE001
+            meta = None
+    pid = getattr(meta, "id", None) if meta is not None else None
+    if not pid:
+        pid = getattr(provider, "id", None) or getattr(provider, "provider_id", None)
+    return str(pid or "").strip()
+
+
+def _pick_gate_providers(plugin, *, logger) -> list[tuple[str, Any]]:
+    """解析模型候选链：首选(gate_provider_id) → 备用(fallback_provider_id) → 默认主模型（自动去重）。"""
+    if "_pick_gate_provider" in getattr(plugin, "__dict__", {}):
+        picked = plugin._pick_gate_provider()
+        if picked is None:
+            return []
+        label = _provider_identity(picked) or "custom"
+        return [(label, picked)]
+
+    gate_pid = str(plugin._cfg("gate_provider_id") or "").strip()
+    fallback_pid = str(plugin._cfg("fallback_provider_id") or "").strip()
+    ctx = getattr(plugin, "context", None)
+    if ctx is None:
+        return []
+
+    slots: list[tuple[str, Any]] = []
+    if gate_pid:
+        slots.append((gate_pid, lambda pid=gate_pid: ctx.get_provider_by_id(pid)))
+    else:
+        slots.append(("主模型", lambda: ctx.get_using_provider()))
+    if fallback_pid:
+        slots.append((fallback_pid, lambda pid=fallback_pid: ctx.get_provider_by_id(pid)))
+    if gate_pid:
+        slots.append(("主模型", lambda: ctx.get_using_provider()))
+
+    resolved: list[tuple[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_objs: set[int] = set()
+    tried_pids: set[str] = set()
+
+    for label, getter in slots:
+        if label != "主模型":
+            if label in tried_pids:
+                continue
+            tried_pids.add(label)
+        try:
+            prov = getter()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 获取模型 {label} 失败: {exc}")
+            continue
+        if prov is None:
+            if label != "主模型":
+                logger.warning(f"[memewiki] 模型 {label} 不可用或未找到，尝试下一候选")
+            continue
+        ident = _provider_identity(prov)
+        if ident and ident in seen_ids:
+            continue
+        if id(prov) in seen_objs:
+            continue
+        if label != "主模型":
+            seen_ids.add(label)
+        if ident:
+            seen_ids.add(ident)
+        seen_objs.add(id(prov))
+        resolved.append((ident or label, prov))
+    return resolved
+
+
 def _pick_gate_provider(plugin, *, logger):
-    """守门人用哪个 provider：配了 gate_provider_id 就用它，否则用当前对话模型。"""
-    pid = str(plugin._cfg("gate_provider_id") or "").strip()
-    try:
-        if pid:
-            return plugin.context.get_provider_by_id(pid)
-        return plugin.context.get_using_provider()
-    except Exception as exc:  # noqa: BLE001
-        logger.debug(f"[memewiki] 取守门人 provider 失败: {exc}")
+    """兼容旧接口：返回候选链中的第一个可用 provider。"""
+    candidates = _pick_gate_providers(plugin, logger=logger)
+    return candidates[0][1] if candidates else None
+
+
+async def _call_provider_chain(
+    plugin,
+    query: str,
+    *,
+    prompt: str,
+    system_prompt: str,
+    timeout: float,
+    what: str,
+    asyncio,
+    logger,
+    parser: Callable[[str], Any] | None = None,
+) -> tuple[str, Any]:
+    """按「首选 → 备用 → 默认主模型」候选链依次调用并解析输出。"""
+    if hasattr(plugin, "_pick_gate_providers") and "_pick_gate_provider" not in getattr(plugin, "__dict__", {}):
+        candidates = plugin._pick_gate_providers()
+    else:
+        candidates = _pick_gate_providers(plugin, logger=logger)
+    if not candidates:
+        logger.warning(f"[memewiki] {what}无可用模型（首选/备用/主模型均未就绪）: {query}")
+        return "unavailable", None
+    saw_timeout = False
+    saw_invalid = False
+    for idx, (label, provider) in enumerate(candidates):
+        try:
+            resp = await asyncio.wait_for(
+                plugin._external_for_term(
+                    query,
+                    lambda prov=provider: prov.text_chat(
+                        prompt=prompt,
+                        contexts=[],
+                        system_prompt=system_prompt,
+                        extra_user_content_parts=[],
+                    ),
+                ),
+                timeout=timeout,
+            )
+        except asyncio.CancelledError:
+            raise
+        except asyncio.TimeoutError:
+            saw_timeout = True
+            logger.warning(f"[memewiki] {what}超时（模型={label}, {timeout:.1f}s）: {query}")
+            continue
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] {what}调用失败（模型={label}, {type(exc).__name__}）: {exc}")
+            continue
+        text = (getattr(resp, "completion_text", "") or "").strip()
+        if not text:
+            saw_invalid = True
+            logger.warning(f"[memewiki] {what}返回空文本（模型={label}）: {query}")
+            continue
+        parsed = parser(text) if parser is not None else text
+        if parsed is None or parsed == "":
+            saw_invalid = True
+            logger.warning(f"[memewiki] {what}输出格式不合格（模型={label}）: {query}")
+            continue
+        if idx > 0:
+            logger.info(f"[memewiki] {what}已回退到模型 {label}: {query}")
+        return "ok", parsed
+    if saw_timeout:
+        return "timeout", None
+    if saw_invalid:
+        return "invalid", None
+    return "error", None
+
+
+def _parse_gate_json(text: str) -> tuple[bool, str] | None:
+    stripped = (text or "").strip()
+    fence = re.search(r"```(?:json)?\s*\n?(.*?)\n?```", stripped, re.I | re.S)
+    if fence and "{" in fence.group(1):
+        stripped = fence.group(1).strip()
+    m = re.search(r"\{.*\}", stripped, re.S)
+    if not m:
         return None
+    try:
+        data = json.loads(m.group(0))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict) or "lookup" not in data:
+        return None
+    return bool(data.get("lookup")), str(data.get("term") or "").strip()
 
 
 async def _gate_llm(
@@ -1972,60 +2151,45 @@ async def _gate_llm(
     logger,
     time,
 ) -> tuple[bool | None, str]:
-    """LLM 守门人：这条消息值不值得查梗。
+    """LLM 守门人：先判后搜，全链路失败/超时按 Fail-Closed 拒绝。
 
-    返回 `(allow, term)`；`allow is None` 表示没判定（模式关闭/无 provider/超时/出错）。
-    `candidates` 非空时把它们写进同一句 prompt，让模型能认出
-    「消息其实是某个长标题的前半截」——不额外发请求，只是多几行字。
+    返回 `(allow, term)`：
+    - `(True, term)`：放行联网/选候选
+    - `(False, "")`：拒绝（含规则判定不查、全链路无可用模型/超时/异常 Fail-Closed）
+    - `(None, "")`：仅在 `gate_mode != "llm"` 时表示未启用 LLM 判定
     """
     if await plugin._recycled_async(query):
         return False, ""
     if plugin._gate_mode() != "llm":
         return None, ""
     cands = [c for c in (candidates or []) if c][:6]
-    # 1.7.3 把整段 raw[:120] 塞进 key：缓存键长度跟着消息走，一次刷屏就多出
-    # 几百字的长键。用 sha1 折成定长。
     raw_key = hashlib.sha1((raw or "").encode("utf-8", "replace")).hexdigest()[:16]
     key = f"{scope}\x00{query}\x00{raw_key}\x00{'|'.join(cands)}"
     now = time.time()
     cached = plugin._gate_cache.get(key)
     if cached and cached[0] > now:
         return cached[1], cached[2]
-    provider = plugin._pick_gate_provider()
-    if provider is None:
-        return None, ""
     prompt = f"消息：{raw.strip()[:200]}"
     if cands:
         prompt += (
             "\n词库里和它开头相同的条目：" + " / ".join(cands) + "\n"
             "如果消息指的是其中某一条，term 就填那条的原文；否则按你自己的判断。"
         )
-    try:
-        resp = await asyncio.wait_for(
-            plugin._external_for_term(query, lambda: provider.text_chat(
-                prompt=prompt,
-                contexts=[],
-                system_prompt=plugin._GATE_PROMPT,
-                extra_user_content_parts=[],
-            )),
-            timeout=plugin._gate_timeout(),
-        )
-    except asyncio.TimeoutError:
-        logger.info(f"[memewiki] 守门人超时，按放行处理: {query}")
-        return None, ""
-    except Exception as exc:  # noqa: BLE001
-        logger.debug(f"[memewiki] 守门人调用失败: {exc}")
-        return None, ""
-    text = (getattr(resp, "completion_text", "") or "").strip()
-    m = re.search(r"\{.*\}", text, re.S)
-    if not m:
-        return None, ""
-    try:
-        data = json.loads(m.group(0))
-    except json.JSONDecodeError:
-        return None, ""
-    allow = bool(data.get("lookup"))
-    term = str(data.get("term") or "").strip()
+    status, parsed = await _call_provider_chain(
+        plugin,
+        query,
+        prompt=prompt,
+        system_prompt=plugin._GATE_PROMPT,
+        timeout=plugin._gate_timeout(),
+        what="守门人",
+        asyncio=asyncio,
+        logger=logger,
+        parser=_parse_gate_json,
+    )
+    if status != "ok" or parsed is None:
+        logger.warning(f"[memewiki] 守门人 Fail-Closed 拒绝（{status}）: {query}")
+        return False, ""
+    allow, term = parsed
     try:
         ttl = float(plugin._cfg("gate_cache_ttl", 600) or 600)
     except (TypeError, ValueError):
@@ -2230,17 +2394,25 @@ async def _network_stage(
     cost_ms = (time.time() - t0) * 1000
     if not text or text.startswith(miss_sentinel):
         plugin._metric("prefetch.miss")
-        plugin._miss_cache[(scope, query)] = now + plugin._MISS_TTL
         if mode == "off":
+            plugin._miss_cache[(scope, query)] = now + plugin._MISS_TTL
             logger.info(f"[memewiki] 预查未命中: {query}，不联网（模式={mode}）")
             return plugin._no_search_hint(query)
         if mode == "model":
+            plugin._miss_cache[(scope, query)] = now + plugin._MISS_TTL
             logger.info(f"[memewiki] 预查未命中: {query}，交给模型自己搜")
             return plugin._miss_hint(query, scope=scope)
-        ref = await plugin._search_fallback(event, query)
+        inst_dict = getattr(plugin, "__dict__", {})
+        if "_search_fallback" in inst_dict:
+            ref = await plugin._search_fallback(event, query)
+            search_status = "ok" if ref else "empty"
+        elif hasattr(plugin, "_search_fallback_status"):
+            search_status, ref = await plugin._search_fallback_status(event, query)
+        else:
+            search_status, ref = await _search_fallback_status(plugin, event, query)
         if await plugin._recycled_async(query):
             return ""
-        if ref:
+        if search_status == "ok" and ref:
             plugin._remember_hit(query, ref, now, scope=scope)
             if plugin._archive_hint_usable(query, ref):
                 plugin._schedule_search_summary(query, ref, scope)
@@ -2258,16 +2430,24 @@ async def _network_stage(
             return plugin._archive_hint(
                 query, stale["hint"], stale["age"], stale["source"], stale=True
             )
-        # 确实没结果：记一笔，短期（默认 3 天）内不再重复搜
-        await asyncio.to_thread(plugin._archive_put, query, "", "miss", status="miss")
-        if mode == "auto":
+        # 仅在确实执行搜索且 0 命中（empty）时才落盘 status='miss'；故障/超时/未配置绝不污染档案。
+        if search_status == "empty":
+            plugin._miss_cache[(scope, query)] = now + plugin._MISS_TTL
+            await asyncio.to_thread(plugin._archive_put, query, "", "miss", status="miss")
+            if mode == "auto":
+                logger.info(
+                    f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)，搜索也没结果，提示模型自己搜"
+                )
+                return plugin._miss_hint(query, scope=scope)
             logger.info(
-                f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)，搜索也没结果，提示模型自己搜"
+                f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)，搜索没结果（模式={mode}，不提示）"
             )
-            return plugin._miss_hint(query, scope=scope)
-        logger.info(
-            f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)，搜索没结果（模式={mode}，不提示）"
+            return ""
+        logger.warning(
+            f"[memewiki] 预查搜索状态={search_status}，跳过写入 miss 档案: {query}"
         )
+        if mode == "auto":
+            return plugin._miss_hint(query, scope=scope)
         return ""
     logger.info(f"[memewiki] 预查命中: {query} ({len(text)} 字, {cost_ms:.0f}ms)")
     plugin._metric("prefetch.online")
