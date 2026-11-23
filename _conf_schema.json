@@ -392,5 +392,16 @@
     "type": "float",
     "default": 6.0,
     "invisible": true
+  },
+  "inject_budget_chars": {
+    "type": "int",
+    "default": 1200,
+    "invisible": true
+  },
+  "reply_style": {
+    "type": "string",
+    "options": ["joke", "meme", "plain"],
+    "default": "joke",
+    "invisible": true
   }
 }

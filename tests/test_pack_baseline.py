@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -37,6 +38,11 @@ class PackBaselineTests(unittest.TestCase):
         self.details = self.source / 'details'
         self.details.mkdir(parents=True)
         self.out = self.root / 'memes.db'
+        # CLI 会探测脚本所属插件的 data/memes.db；复制入口和本地依赖以隔离基线。
+        self.pack = self.root / 'scripts' / PACK.name
+        self.pack.parent.mkdir()
+        shutil.copyfile(PACK, self.pack)
+        shutil.copyfile(PACK.parents[1] / 'recycle_guard.py', self.root / 'recycle_guard.py')
 
     # ---------- 夹具 ----------
 
@@ -84,7 +90,7 @@ class PackBaselineTests(unittest.TestCase):
             )
 
     def run_pack(self, baseline=None):
-        cmd = [sys.executable, '-B', str(PACK), '--source', str(self.source), '--out', str(self.out)]
+        cmd = [sys.executable, '-B', str(self.pack), '--source', str(self.source), '--out', str(self.out)]
         if baseline is not None:
             cmd += ['--baseline', str(baseline)]
         proc = subprocess.run(
@@ -125,6 +131,19 @@ class PackBaselineTests(unittest.TestCase):
         self.assertEqual(extras['creator'], '阿婆主')
         self.assertEqual(extras['aliases'], '甲甲')
         self.assertIn('用可信基线保住已知正文', self.output)
+
+    def test_legacy_baseline_without_slug_keeps_body(self):
+        """旧库没有 slug 列，详情缺失时仍保留同名词条的已知正文。"""
+        baseline = self.root / 'legacy.db'
+        with sqlite3.connect(baseline) as conn:
+            self.addCleanup(conn.close)
+            conn.execute('CREATE TABLE memes (title TEXT PRIMARY KEY, usage TEXT, origin TEXT)')
+            conn.execute('INSERT INTO memes VALUES (?, ?, ?)', ('甲', '旧用法', '旧来源'))
+        self.items([{'title': '甲', 'slug': 'jia', 'summary': '列表摘要甲'}])
+        self.assertEqual(self.run_pack(baseline=baseline), 0, self.output)
+        memes, _ = self.row('甲')
+        self.assertEqual(memes['slug'], 'jia')
+        self.assertEqual((memes['usage'], memes['origin']), ('旧用法', '旧来源'))
 
     def test_upstream_edited_entry_keeps_body_but_takes_new_summary(self):
         """站方这条改过：正文仍沿用基线（没详情），摘要/标签按本轮列表值。"""

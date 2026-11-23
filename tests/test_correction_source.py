@@ -223,19 +223,13 @@ class ArchiveSourceIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_delete_between_page_and_llm_prevents_model_and_resurrection(self):
         self.put("韭菜盒子"); data=self.body(); calls=self.provider()
-        # Response context exits inside the permit: deletion must report busy, not lie about success.
-        attempts=[]
+        removed = []
         def in_request_delete():
-            try: self.p._archive_delete(["韭菜盒子"],by_name=True)
-            except ValueError: attempts.append("busy")
-        original=G["fetch_correction_sources"]
-        async def after_page(urls,permit):
-            result=await original(urls,permit)
-            self.p._archive_delete(["韭菜盒子"],by_name=True)
-            return result
-        with transport([Response(on_exit=in_request_delete)]), mock.patch.dict(G,{"fetch_correction_sources":after_page}):
-            result=await self.invoke("_api_archive_summarize",data)
-        self.assertEqual(attempts,["busy"]); self.assertEqual(result[1],409)
+            removed.extend(self.p._archive_delete(["韭菜盒子"], by_name=True))
+        with transport([Response(on_exit=in_request_delete)]):
+            result = await self.invoke("_api_archive_summarize", data)
+        self.assertEqual(removed, ["韭菜盒子"])
+        self.assertEqual(result[1], 409)
         self.assertEqual(calls,[]); self.assertFalse(self.sql("SELECT * FROM archive"))
         with transport([]) as network:
             self.assertEqual((await self.invoke("_api_archive_summarize",data))[1],409)

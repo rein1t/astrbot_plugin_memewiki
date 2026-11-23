@@ -19,6 +19,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import threading
 import urllib.parse
@@ -26,6 +27,7 @@ import unicodedata
 from collections import deque
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +35,7 @@ import aiohttp
 from PIL import Image, ImageDraw, ImageFont
 from quart import jsonify, request
 
-from .recycle_guard import recycle_key, recycle_lock
+from .recycle_guard import read_tombstones, recycle_key, recycle_lock
 from .correction_source import SourceReadError, correction_urls, fetch_correction_sources
 from .archive_draft import parse_summary, metadata_values
 from . import tag_catalog
@@ -52,8 +54,8 @@ PLUGIN_DIR = Path(__file__).parent
 BUNDLED_DB_PATH = PLUGIN_DIR / "data" / "memes.db"   # 随插件分发的只读快照
 DEFAULT_DATA_DIR = PLUGIN_DIR / "data"               # 兜底（拿不到 plugin_data 时）
 SYNC_SCRIPT = PLUGIN_DIR / "scripts" / "sync_memes.py"
-# 同步脚本的总硬上限（两条入口共用）。2026-11-16 主人拍板「因为有全量更新，
-# 把 900 秒阈值设计到 1 小时」——外层只负责最后收尸，真正的节奏由脚本内部的
+# 同步脚本的总硬上限（两条入口共用）。全量更新需要预留 1 小时；
+# 外层只负责最后收割，真正的节奏由脚本内部的
 # 协作截止（--budget + pack 预留）控制，到点会自己停下并保留旧库。
 SYNC_HARD_TIMEOUT = 3600.0
 SYNC_TIMEOUT_MSG = "同步超过 3600 秒，已强制结束"
@@ -185,6 +187,11 @@ _LEGACY_CONFIG = {
 _LEGACY_MISSING = object()
 
 _SCOPE_RE = re.compile(r"^[A-Za-z0-9_:.\-]{0,128}$")
+
+
+async def _json_body(request) -> dict:
+    data = await request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
 
 
 def _valid_scope(scope: Any) -> str:
@@ -337,11 +344,16 @@ def font_source() -> str:
     return _font_source or "PIL 默认字体（中文可能显示为方块）"
 
 
+@lru_cache(maxsize=32)
+def _load_font(path: str, size: int) -> ImageFont.FreeTypeFont:
+    return ImageFont.truetype(path, size)
+
+
 def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     global _font_source, _font_warned
     for path in _font_paths(bold):
         try:
-            font = ImageFont.truetype(path, size)
+            font = _load_font(path, size)
         except Exception:
             continue
         if _font_source is None:
@@ -408,7 +420,7 @@ def _font_serif(size: int, bold: bool = False):
     candidates = _FONT_CANDIDATES_SERIF_BOLD if bold else _FONT_CANDIDATES_SERIF
     for path in candidates:
         try:
-            return ImageFont.truetype(path, size)
+            return _load_font(path, size)
         except Exception:
             continue
     return _font(size, bold)
@@ -591,25 +603,49 @@ def _replace_with_retry(src, dst, tries: int = 16, delay: float = 0.05) -> None:
 
 
 def _write_text(path, text: str) -> None:
-    """UTF-8（无 BOM）+ LF 原子写文本。
-
-    1.7.3 直接用 `Path.write_text()`：Windows 上换行会变成 CRLF（插件文本约定是 LF），
-    而且中途崩了会留下半截文件。这里统一写同目录 `.tmp`、fsync、再原子替换。
-    """
+    """UTF-8（无 BOM）、同目录独占临时文件、fsync 后原子替换。"""
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
+    parent = _fs_path(path.parent)
+    os.makedirs(parent, exist_ok=True)
+    # mkstemp 创建即限制为 POSIX 0600，凭证写入不会经历宽权限窗口。
+    # 不使用原文件名作前缀：详情缓存的文件名可能已接近文件系统上限。
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=".memewiki-", suffix=".tmp")
     try:
-        with open(_fs_path(tmp), "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n", closefd=False) as fh:
+                fh.write(text)
+                fh.flush()
+                os.fsync(fh.fileno())
+        finally:
+            os.close(fd)
         _replace_with_retry(tmp, path)
-    except BaseException:
-        # 替换失败别把半截 .tmp 留在数据目录里（下次同步会把它当成垃圾）。
+    finally:
         with contextlib.suppress(OSError):
-            os.unlink(_fs_path(tmp))
+            Path(tmp).unlink(missing_ok=True)
+
+
+async def _aliases_io(func, *args):
+    """在持有别名锁的协程内 offload；取消后也不能让未结束的线程和写入交叠。"""
+    worker = asyncio.create_task(asyncio.to_thread(func, *args))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        while not worker.done():
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.shield(worker)
+        if not worker.cancelled():
+            worker.exception()  # 取出异常，但不覆盖发起方的取消。
         raise
+
+
+def _prune_timed_cache(cache: dict, cutoff: float, limit: int) -> None:
+    """第一列是可比较时间戳；先删过期项，再淘汰最早的时间戳。"""
+    for key, value in list(cache.items()):
+        if value[0] <= cutoff:
+            cache.pop(key, None)
+    if len(cache) > limit:
+        for key in sorted(cache, key=lambda key: cache[key][0])[:len(cache) - limit]:
+            cache.pop(key, None)
 
 
 def _retry_after(value: str | None, default: float = 3.0) -> float:
@@ -640,12 +676,13 @@ def _retry_after(value: str | None, default: float = 3.0) -> float:
     "astrbot_plugin_memewiki",
     "in1t",
     "遇到不懂的网络梗时查本地梗字典与 cnmeme.wiki",
-    "2.0.1",
+    "2.1.0",
 )
 class MemeWiki(Star):
     def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)
-        self.config = dict(config or {})
+        self._raw_config = config
+        self.config = config if isinstance(config, dict) else dict(config or {})
         # 用户数据与运行时缓存统一放 data/plugin_data/<插件名>/（AstrBot 规范位置），
         # 不写在插件目录里，避免升级/重装丢数据。
         self._data_dir = self._resolve_data_dir()
@@ -662,6 +699,10 @@ class MemeWiki(Star):
         self._archive_path = self._data_dir / "search_archive.db"
         # 2.0 群维度统计（榜单/指标/同步日志）：只增不改，删了只丢这些数据。
         self._community_path = self._data_dir / "community.db"
+        self._db_schemas: dict[Path, tuple[tuple, int]] = {}
+        self._db_schema_lock = threading.Lock()
+        self._recycle_snapshot_lock = threading.Lock()
+        self._recycle_index_lock = threading.RLock()
         # 4.x 投稿回流：凭证与本地投稿记录。凭证 600 权限，token 不进日志/DOM/模型。
         self._credentials_path = self._data_dir / "credentials.json"
         self._submissions_path = self._data_dir / "submissions.db"
@@ -681,13 +722,19 @@ class MemeWiki(Star):
         self._guess_last_end: dict[str, float] = {}
         self._guess_rounds: dict[str, deque] = {}
         self._guess_judging: set[str] = set()
+        # 判分时对局会从 _guess 移出，任务仍要留给热重载收割。
+        self._guess_tasks: set[asyncio.Task] = set()
+        self._guess_stopping = False
+        self._cleanup_task: asyncio.Task | None = None
         self._report_cache: dict[tuple[str, int], tuple[float, Path]] = {}
+        self._report_cache_lock = threading.Lock()
         # 2.0 榜单/指标/群活跃度：先写内存，5 秒批量落 community.db。
         # 群消息旁路绝不能碰数据库，否则一条消息卡住整个事件循环。
+        self._rank_mem_lock = threading.Lock()
+        self._rank_write_lock = threading.RLock()
         self._rank_buffer: dict[tuple[str, str, str], int] = {}
         self._group_seen_buffer: dict[str, dict] = {}
-        self._metrics: dict[str, int] = {}
-        self._metric_day: str = _day_str()
+        self._metrics: dict[tuple[str, str], int] = {}
         self._trie: _TermTrie | None = None
         self._trie_ready = False
         self._scope_tries: dict[str, _TermTrie] = {}
@@ -696,6 +743,7 @@ class MemeWiki(Star):
         self._stats_flushing = False
         self._summary_tasks: dict[tuple[str, str], asyncio.Task] = {}
         self._state: dict = {}
+        self._state_write_lock = threading.Lock()
         self._load_state()
         self._migrate_legacy_data()
         self._session: aiohttp.ClientSession | None = None
@@ -735,6 +783,7 @@ class MemeWiki(Star):
         # job 字典保存启动那一刻的固定队列与实时进度（面板轮询它，取消也落在它上面）。
         self._archive_batch_job: dict | None = None
         self._archive_batch_task: asyncio.Task | None = None
+        self._archive_batch_lock = asyncio.Lock()
         # 同步子进程有两型句柄：asyncio Process（异步子进程）和 subprocess.Popen
         # （Windows SelectorEventLoop 下的线程退路）。两型都登记在这里，
         # terminate()/超时/取消才能按进程树收割，而不是只看 _sync_proc。
@@ -917,7 +966,7 @@ class MemeWiki(Star):
         return jsonify({"status": "ok", "scope": scope, "count": len(items), "items": items})
 
     async def _api_terms_save(self):
-        data = (await request.get_json(silent=True)) or {}
+        data = await _json_body(request)
         name = str(data.get("name") or "").strip()
         meaning = str(data.get("meaning") or "").strip()
         scope = _valid_scope(str(data.get("scope") or ""))
@@ -947,7 +996,7 @@ class MemeWiki(Star):
         return jsonify({"status": "ok", "existed": existed, "scope": scope, "count": len(bucket)})
 
     async def _api_terms_delete(self):
-        data = (await request.get_json(silent=True)) or {}
+        data = await _json_body(request)
         name = str(data.get("name") or "").strip()
         scope = _valid_scope(str(data.get("scope") or ""))
         bucket = self._terms_bucket(scope)
@@ -983,7 +1032,7 @@ class MemeWiki(Star):
         return jsonify({"status": "ok", "scope": scope, "count": len(items), "items": items})
 
     async def _api_aliases_save(self):
-        data = (await request.get_json(silent=True)) or {}
+        data = await _json_body(request)
         alias = str(data.get("alias") or "").strip()
         target = str(data.get("target") or "").strip()
         scope = _valid_scope(str(data.get("scope") or ""))
@@ -993,16 +1042,15 @@ class MemeWiki(Star):
             return jsonify({"status": "error", "message": "要填一个词库里已有的标题"}), 400
         if alias == target:
             return jsonify({"status": "error", "message": "叫法和标题一样，就不用加别名了"}), 400
-        if not self._title_exists(target):
-            return jsonify({"status": "error", "message": f"词库里没有「{target}」这个标题"}), 400
-        if self._title_exists(alias):
-            return jsonify({
-                "status": "error",
-                "message": f"「{alias}」本身就是词库标题，直接说就能查到，不用加别名",
-            }), 400
-
-        bucket = self._aliases_bucket(scope)
         async with self._aliases_lock:
+            if not await asyncio.to_thread(self._title_exists, target):
+                return jsonify({"status": "error", "message": f"词库里没有「{target}」这个标题"}), 400
+            if await asyncio.to_thread(self._title_exists, alias):
+                return jsonify({
+                    "status": "error",
+                    "message": f"「{alias}」本身就是词库标题，直接说就能查到，不用加别名",
+                }), 400
+            bucket = self._aliases_bucket(scope)
             existed = alias in bucket
             # 面板改过叫法就按「本地新别名」算，之前的站方上传状态作废。
             bucket[alias] = {
@@ -1011,41 +1059,56 @@ class MemeWiki(Star):
                 "author_name": "WebUI",
                 "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
             }
-            await asyncio.to_thread(self._save_aliases)
-        # 别名只影响取词，清掉缓存让新别名立刻生效
-        self._invalidate_term_cache()
+            await self._persist_aliases()
+            count = len(bucket)
         logger.info(
             f"[memewiki] WebUI {'更新' if existed else '新增'}别名: {alias} → {target} scope={scope or '-'}"
         )
-        return jsonify({"status": "ok", "existed": existed, "scope": scope, "count": len(bucket)})
+        return jsonify({"status": "ok", "existed": existed, "scope": scope, "count": count})
+
+    async def _persist_aliases(self) -> None:
+        """调用方持有 _aliases_lock，直到线程写完才允许下一次变更或重载。"""
+        self._invalidate_recycle_index()  # 内存已变更，不等写盘线程启动才作废旧图。
+        try:
+            await _aliases_io(self._save_aliases)
+        finally:
+            self._invalidate_term_cache()
+
+    async def _delete_saved_alias(self, scope: str, alias: str) -> tuple[str, int] | None:
+        async with self._aliases_lock:
+            bucket = self._aliases_groups.get(scope) if scope else self._aliases
+            if not isinstance(bucket, dict) or alias not in bucket:
+                return None
+            target = self._alias_target(alias, scope, bucket=bucket)
+            bucket.pop(alias)
+            await self._persist_aliases()
+            return target, len(bucket)
 
     async def _api_aliases_delete(self):
-        data = (await request.get_json(silent=True)) or {}
+        data = await _json_body(request)
         alias = str(data.get("alias") or "").strip()
         scope = _valid_scope(str(data.get("scope") or ""))
-        bucket = self._aliases_bucket(scope)
-        async with self._aliases_lock:
-            if alias not in bucket:
-                return jsonify({"status": "error", "message": f"没有「{alias}」这条别名"}), 404
-            target = self._alias_target(alias, scope, bucket=bucket)
-            bucket.pop(alias, None)
-            await asyncio.to_thread(self._save_aliases)
-        self._invalidate_term_cache()
+        deleted = await self._delete_saved_alias(scope, alias)
+        if deleted is None:
+            return jsonify({"status": "error", "message": f"没有「{alias}」这条别名"}), 404
+        target, count = deleted
         logger.info(f"[memewiki] WebUI 删除别名: {alias}（原指向 {target}）scope={scope or '-'}")
-        return jsonify({"status": "ok", "scope": scope, "count": len(bucket)})
+        return jsonify({"status": "ok", "scope": scope, "count": count})
 
     async def _api_titles_search(self):
         """给前端挑「指向的标题」用：按包含关系捞库里的标题，最多 12 条。"""
         q = str(request.args.get("q") or "").strip()
-        items = self._search_titles(q, 12) if q else []
+        items = await asyncio.to_thread(self._search_titles, q, 12) if q else []
         return jsonify({"status": "ok", "query": q, "count": len(items), "items": items})
 
     # ---------------- WebUI：一键更新 ----------------
 
     async def _api_sync(self):
-        data = (await request.get_json(silent=True)) or {}
+        data = await _json_body(request)
         full = bool(data.get("full"))
-        if self._sync_lock.locked() or self._sync_state.get("running"):
+        manual = self._sync_manual_task
+        if (self._sync_lock.locked() or self._sync_state.get("running")
+                or (manual is not None and not manual.done())):
             return jsonify({"status": "busy"}), 409
         # 用户点了按钮就立刻返回，后台继续跑；面板轮询 /sync/status。
         self._sync_manual_task = asyncio.create_task(
@@ -1090,21 +1153,24 @@ class MemeWiki(Star):
 
     def _metrics_snapshot(self, day: str) -> dict[str, int]:
         out: dict[str, int] = {}
-        conn = None
-        try:
-            conn = self._community()
-            for row in conn.execute(
-                "SELECT key, value FROM metric_daily WHERE day = ?", (day,)
-            ).fetchall():
-                out[str(row["key"])] = int(row["value"] or 0)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug(f"[memewiki] 读取指标失败: {exc}")
-        finally:
-            if conn is not None:
-                conn.close()
-        if day == self._metric_day:
-            for key, value in self._metrics.items():
-                out[key] = out.get(key, 0) + int(value)
+        with self._ranking_db_lock():
+            conn = None
+            try:
+                conn = self._community()
+                for row in conn.execute(
+                    "SELECT key, value FROM metric_daily WHERE day = ?", (day,)
+                ).fetchall():
+                    out[str(row["key"])] = int(row["value"] or 0)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"[memewiki] 读取指标失败: {exc}")
+            finally:
+                if conn is not None:
+                    conn.close()
+            with self._ranking_lock():
+                pending = self._metrics.copy()
+        for (when, key), value in pending.items():
+            if when == day:
+                out[key] = out.get(key, 0) + value
         return out
 
     def _metrics_trend(self, days: int) -> list[dict]:
@@ -1112,26 +1178,28 @@ class MemeWiki(Star):
         now = time.time()
         start = _day_str(now - (days - 1) * 86400)
         agg: dict[str, dict[str, int]] = {}
-        conn = None
-        try:
-            conn = self._community()
-            for row in conn.execute(
-                "SELECT day, key, value FROM metric_daily WHERE day >= ?", (start,)
-            ).fetchall():
-                day = str(row["day"])
-                key = str(row["key"])
+        with self._ranking_db_lock():
+            conn = None
+            try:
+                conn = self._community()
+                for row in conn.execute(
+                    "SELECT day, key, value FROM metric_daily WHERE day >= ?", (start,)
+                ).fetchall():
+                    day = str(row["day"])
+                    key = str(row["key"])
+                    bucket = agg.setdefault(day, {})
+                    bucket[key] = bucket.get(key, 0) + int(row["value"] or 0)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"[memewiki] 读取趋势失败: {exc}")
+            finally:
+                if conn is not None:
+                    conn.close()
+            with self._ranking_lock():
+                pending = self._metrics.copy()
+        for (day, key), value in pending.items():
+            if day >= start:
                 bucket = agg.setdefault(day, {})
-                bucket[key] = bucket.get(key, 0) + int(row["value"] or 0)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug(f"[memewiki] 读取趋势失败: {exc}")
-        finally:
-            if conn is not None:
-                conn.close()
-        today = _day_str(now)
-        if self._metric_day == today and self._metrics:
-            bucket = agg.setdefault(today, {})
-            for key, value in self._metrics.items():
-                bucket[key] = bucket.get(key, 0) + int(value)
+                bucket[key] = bucket.get(key, 0) + value
         out: list[dict] = []
         for offset in range(days - 1, -1, -1):
             day = _day_str(now - offset * 86400)
@@ -1262,7 +1330,7 @@ class MemeWiki(Star):
         )
 
     async def _api_group_name(self):
-        data = (await request.get_json(silent=True)) or {}
+        data = await _json_body(request)
         scope = _valid_scope(str(data.get("scope") or ""))
         if not scope:
             return jsonify({"status": "error", "message": "群名只能设置到具体群"}), 400
@@ -1277,7 +1345,7 @@ class MemeWiki(Star):
         })
 
     async def _api_report(self):
-        data = (await request.get_json(silent=True)) or {}
+        data = await _json_body(request)
         scope = _valid_scope(str(data.get("scope") or ""))
         if not scope:
             return jsonify({"status": "error", "message": "年报按群生成，请先选群"}), 400
@@ -1292,7 +1360,7 @@ class MemeWiki(Star):
             raw = await asyncio.to_thread(path.read_bytes)
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 面板生成年报失败: {exc}")
-            return jsonify({"status": "error", "message": f"生成失败：{exc}"}), 500
+            return jsonify({"status": "error", "message": "年报生成失败，请稍后重试"}), 500
         self._metric("report.generated")
         return jsonify(
             {
@@ -1306,7 +1374,7 @@ class MemeWiki(Star):
         )
 
     async def _api_style(self):
-        data = (await request.get_json(silent=True)) or {}
+        data = await _json_body(request)
         scope = _valid_scope(str(data.get("scope") or ""))
         raw = str(data.get("style") or "").strip().lower()
         style = {"接梗": "joke", "玩梗": "meme", "不懂": "plain"}.get(raw, raw)
@@ -1317,7 +1385,7 @@ class MemeWiki(Star):
         return jsonify({"status": "ok", "scope": scope, "style": style})
 
     async def _api_group_settings(self):
-        data = (await request.get_json(silent=True)) or {}
+        data = await _json_body(request)
         scope = _valid_scope(str(data.get("scope") or ""))
         key = str(data.get("key") or "").strip()
         value = data.get("value")
@@ -1404,14 +1472,13 @@ class MemeWiki(Star):
 
     async def _api_archive_detail(self):
         term = str(request.args.get("term") or "").strip()
-        if not term or self._recycled(term):
+        if not term or await self._recycled_async(term):
             return jsonify({"status":"error", "message":"档案不存在或已回收"}), 409
         try:
-            row = self._archive_resolve(term, by_name=True)
-            material = self._archive_material(term)
+            row, material = await asyncio.to_thread(self._archive_item, term, by_name=True)
         except ValueError as exc:
             return jsonify({"status":"error", "message":str(exc)}), 404
-        if not material or self._recycled(term):
+        if not material or await self._recycled_async(term):
             return jsonify({"status":"error", "message":"档案不存在或已回收"}), 409
         return jsonify({"status":"ok", "term":term, "number":row["number"], "hint":material["hint"],
                         "source":row["source"], "original_source":material["source"], "created_at":row["created_at"],
@@ -1419,7 +1486,7 @@ class MemeWiki(Star):
                         "legacy":material["legacy"], "version":material["version"]})
 
     async def _api_archive_save(self):
-        data = (await request.get_json(silent=True)) or {}
+        data = await _json_body(request)
         term = str(data.get("term") or "").strip()
         hint = str(data.get("hint") or "").strip()
         version = str(data.get("version") or "")
@@ -1433,21 +1500,22 @@ class MemeWiki(Star):
         except ValueError as exc:
             return jsonify({"status":"error", "message":str(exc)}), 400
         try:
-            if not self._archive_commit(term, hint, version, "manual", tags=tags, keywords=keywords):
+            if not await asyncio.to_thread(self._archive_commit, term, hint, version, "manual",
+                                           tags=tags, keywords=keywords):
                 return jsonify({"status":"error", "message":"档案已回收或被更新，请重新打开；本次未覆盖"}), 409
-            material = self._archive_material(term)
+            material = await asyncio.to_thread(self._archive_material, term)
         except sqlite3.Error as exc:
             logger.warning(f"[memewiki] 编辑档案失败: {exc}")
             return jsonify({"status":"error", "message":"保存失败，旧档案保留"}), 500
         return jsonify({"status":"ok", "term":term, "chars":len(hint), "version":material["version"] if material else ""})
 
     async def _api_archive_delete(self):
-        data = (await request.get_json(silent=True)) or {}
+        data = await _json_body(request)
         terms = data.get("terms") if isinstance(data.get("terms"), list) else [data.get("term")]
         if not terms or len(terms) > 1000 or any(not isinstance(t, str) or not t.strip() for t in terms):
             return jsonify({"status":"error", "message":"请选择档案"}), 400
         try:
-            removed = self._archive_delete(terms, by_name=True)
+            removed = await asyncio.to_thread(self._archive_delete, terms, by_name=True)
         except ValueError as exc:
             return jsonify({"status":"error", "message":str(exc)}), 400
         except sqlite3.Error:
@@ -1459,7 +1527,7 @@ class MemeWiki(Star):
 
 
     async def _api_archive_summarize(self):
-        data = (await request.get_json(silent=True)) or {}
+        data = await _json_body(request)
         term = str(data.get("term") or "").strip()
         direction = str(data.get("direction") or "").strip()
         version = str(data.get("version") or "")
@@ -1501,14 +1569,16 @@ class MemeWiki(Star):
         """一键整理：不填方向就走内置核对要求；勾选只整理所选，不勾选整理全部待整理档案。
 
         点击只做「取队列快照 + 起后台任务」就返回；整轮由固定队列自己往下走，中途可轮询
-        archive/batch/state 看进度，也可用 archive/batch/cancel 停。这里不设条数上限。
+        archive/batch/state 看进度，也可用 archive/batch/cancel 停。显式选择最多 1000 条。
         """
-        data = (await request.get_json(silent=True)) or {}
+        data = await _json_body(request)
         raw = data.get("terms")
         if raw is None:
             raw = []
         if not isinstance(raw, list):
             return jsonify({"status":"error", "message":"请以列表形式提交要整理的档案"}), 400
+        if len(raw) > 1000:
+            return jsonify({"status":"error", "message":"一次最多选择 1000 条档案"}), 400
         if any(not isinstance(item, str) or not item.strip() for item in raw):
             return jsonify({"status":"error", "message":"请选择要整理的档案"}), 400
         direction = str(data.get("direction") or "").strip()
@@ -1518,63 +1588,67 @@ class MemeWiki(Star):
             direction = ARCHIVE_REFRESH_DIRECTION
         if not self._archive_enabled():
             return jsonify({"status":"error", "message":"档案功能未开启，未做任何整理"}), 409
-        current = getattr(self, "_archive_batch_job", None)
-        if isinstance(current, dict) and current.get("status") == "running":
-            return jsonify({"status":"busy", "message":"上一轮整理还没结束，等它收工或点停止再点"}), 409
-        selectors = [item.strip() for item in raw]
-        try:
-            targets, skipped = await asyncio.to_thread(self._archive_batch_targets, selectors)
-        except Exception as exc:  # noqa: BLE001 - 取队列失败不许把面板打成 500 栈
-            logger.warning(f"[memewiki] 一键整理取队列失败: {exc}")
-            return jsonify({"status":"error", "message":"读取档案失败，未做任何整理"}), 500
-        if not targets:
-            reason = "所选档案都已不在" if selectors else "没有待整理的档案"
-            return jsonify({"status":"ok", "running":False, "mode":("selected" if selectors else "full"),
-                            "queued":0, "handled":0, "done":[], "failed":[], "skipped":skipped,
-                            "remaining":0, "queue_total":0, "stopped":"", "current":"",
-                            "message":f"{reason}，未自动上传"})
-        try:
-            queue_total = await asyncio.to_thread(self._archive_pending_count)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[memewiki] 统计待整理档案失败: {exc}")
-            queue_total = 0
-        job = {
-            "id": int(time.time() * 1000),
-            "mode": "selected" if selectors else "full",
-            "direction": direction,
-            "queue": list(targets),
-            "total": len(targets),
-            "index": 0,
-            "current": "",
-            "done": [],
-            "failed": [],
-            "skipped": list(skipped),
-            "queue_total": int(queue_total or 0),
-            "cancel": False,
-            "status": "running",
-            "stopped": "",
-            "message": "",
-            "started_at": time.time(),
-            "finished_at": 0.0,
-        }
-        self._archive_batch_job = job
-        self._archive_batch_task = asyncio.create_task(self._archive_batch_run(job))
-        return jsonify({
-            "status":"ok",
-            "running":True,
-            "mode":job["mode"],
-            "queued":job["total"],
-            "handled":0,
-            "done":[],
-            "failed":[],
-            "skipped":job["skipped"],
-            "remaining":job["total"],
-            "queue_total":job["queue_total"],
-            "stopped":"",
-            "current":"",
-            "message":(f"已开始整理 {job['total']} 条（勾选的按所选，未勾选的按启动那一刻的档案快照）；"
-                       "只改本地正文，未自动上传。"),
-        })
+        lock = getattr(self, "_archive_batch_lock", None)
+        if lock is None:
+            self._archive_batch_lock = lock = asyncio.Lock()
+        async with lock:
+            current = getattr(self, "_archive_batch_job", None)
+            if isinstance(current, dict) and current.get("status") == "running":
+                return jsonify({"status":"busy", "message":"上一轮整理还没结束，等它收工或点停止再点"}), 409
+            selectors = [item.strip() for item in raw]
+            try:
+                targets, skipped = await asyncio.to_thread(self._archive_batch_targets, selectors)
+            except Exception as exc:  # noqa: BLE001 - 取队列失败不许把面板打成 500 栈
+                logger.warning(f"[memewiki] 一键整理取队列失败: {exc}")
+                return jsonify({"status":"error", "message":"读取档案失败，未做任何整理"}), 500
+            if not targets:
+                reason = "所选档案都已不在" if selectors else "没有待整理的档案"
+                return jsonify({"status":"ok", "running":False, "mode":("selected" if selectors else "full"),
+                                "queued":0, "handled":0, "done":[], "failed":[], "skipped":skipped,
+                                "remaining":0, "queue_total":0, "stopped":"", "current":"",
+                                "message":f"{reason}，未自动上传"})
+            try:
+                queue_total = await asyncio.to_thread(self._archive_pending_count)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[memewiki] 统计待整理档案失败: {exc}")
+                queue_total = 0
+            job = {
+                "id": int(time.time() * 1000),
+                "mode": "selected" if selectors else "full",
+                "direction": direction,
+                "queue": list(targets),
+                "total": len(targets),
+                "index": 0,
+                "current": "",
+                "done": [],
+                "failed": [],
+                "skipped": list(skipped),
+                "queue_total": int(queue_total or 0),
+                "cancel": False,
+                "status": "running",
+                "stopped": "",
+                "message": "",
+                "started_at": time.time(),
+                "finished_at": 0.0,
+            }
+            self._archive_batch_job = job
+            self._archive_batch_task = asyncio.create_task(self._archive_batch_run(job))
+            return jsonify({
+                "status":"ok",
+                "running":True,
+                "mode":job["mode"],
+                "queued":job["total"],
+                "handled":0,
+                "done":[],
+                "failed":[],
+                "skipped":job["skipped"],
+                "remaining":job["total"],
+                "queue_total":job["queue_total"],
+                "stopped":"",
+                "current":"",
+                "message":(f"已开始整理 {job['total']} 条（勾选的按所选，未勾选的按启动那一刻的档案快照）；"
+                           "只改本地正文，未自动上传。"),
+            })
 
     def _archive_batch_state(self) -> dict:
         """面板轮询用：报固定队列的真实进度，收工后把最后一轮的结论留在原地。"""
@@ -1739,22 +1813,23 @@ class MemeWiki(Star):
         return [str(row[0]) for row in rows]
 
     def _archive_batch_targets(self, selectors: list[str]) -> tuple[list[str], list[dict]]:
-        """把选择器解析成词名列表；没给选择器就取整库当前所有有正文的档案。"""
+        """勾选项按词名匹配并保留选择顺序；无需为每项计算展示编号。"""
         if not selectors:
             return self._archive_pending_terms(0), []
-        picked: list[str] = []
-        skipped: list[dict] = []
-        for selector in selectors:
-            try:
-                term = str(self._archive_resolve(selector, by_name=True)["term"])
-            except ValueError as exc:
-                skipped.append({"term": selector, "reason": str(exc)})
-                continue
-            except sqlite3.Error as exc:
-                skipped.append({"term": selector, "reason": f"读取档案失败（{type(exc).__name__}）"})
-                continue
-            if term not in picked:
-                picked.append(term)
+        found: set[str] = set()
+        unique = list(dict.fromkeys(selectors))
+        with contextlib.closing(self._archive_conn()) as conn, conn:
+            conn.execute("BEGIN")
+            # 兼容变量上限为 999 的 SQLite，整次仍只用一个连接和快照。
+            for start in range(0, len(unique), 900):
+                chunk = unique[start:start + 900]
+                placeholders = ",".join("?" for _ in chunk)
+                found.update(row[0] for row in conn.execute(
+                    f"SELECT term FROM archive WHERE term IN ({placeholders})", chunk))
+        picked = [term for term in unique if term in found]
+        skipped = [{"term": term,
+                    "reason": f"没有档案「{term}」（可能已回收）；翻页用 /梗档案 翻页 2，数字词名用 按名 666"}
+                   for term in selectors if term not in found]
         return picked, skipped
 
 
@@ -1780,15 +1855,16 @@ class MemeWiki(Star):
     async def _api_contrib_status(self):
         scope = _valid_scope(str(request.args.get("scope") or ""))
         state = self._credential_state()
-        pending = self._alias_pending()
-        used = self._quota_count(24)
+        pending = await asyncio.to_thread(self._alias_pending)
+        used = await asyncio.to_thread(self._quota_count, 24)
+        counts = await asyncio.to_thread(self._contrib_counts)
         return jsonify(
             {
                 "status": "ok",
                 "scope": scope,
                 "contribute_on": self._contribute_on(scope),
                 "credential": state,
-                "counts": self._contrib_counts(),
+                "counts": counts,
                 "quota": {"used": used, "limit": 100},
                 "alias_pending": sum(len(items) for items in pending.values()),
                 "alias_targets": len(pending),
@@ -1802,7 +1878,7 @@ class MemeWiki(Star):
             limit = 20
         limit = max(1, min(limit, 200))
         wanted = str(request.args.get("status") or "").strip()
-        items = self._submission_recent(200)
+        items = await asyncio.to_thread(self._submission_recent, 200)
         if wanted:
             items = [item for item in items if str(item.get("status") or "") == wanted]
         items = items[:limit]
@@ -1816,7 +1892,7 @@ class MemeWiki(Star):
         request_id = str(request.args.get("request_id") or "").strip()
         if not request_id:
             return jsonify({"status": "error", "message": "缺 request_id"}), 400
-        rows = self._submission_by_prefix(request_id)
+        rows = await asyncio.to_thread(self._submission_by_prefix, request_id)
         if not rows:
             return jsonify({"status": "error", "message": "本地没有这条投稿记录"}), 404
         if len(rows) > 1:
@@ -1849,7 +1925,7 @@ class MemeWiki(Star):
         if row.get("kind") == "video":
             review_note = self._video_status_note(data)
         if remote_status:
-            self._submission_update(rid, remote_status, entry_slug, review_note)
+            await asyncio.to_thread(self._submission_update, rid, remote_status, entry_slug, review_note)
         return jsonify(
             {
                 "status": "ok",
@@ -1898,7 +1974,7 @@ class MemeWiki(Star):
         )
 
     async def _api_contrib_connect(self):
-        data = (await request.get_json(silent=True)) or {}
+        data = await _json_body(request)
         platform = str(data.get("platform") or "QQ").strip()[:80]
         client_id = str(data.get("client_id") or "").strip()[:120]
         name = str(data.get("name") or "").strip()[:100]
@@ -1921,7 +1997,7 @@ class MemeWiki(Star):
             "name": name,
             "contact": contact,
             "plugin_name": "astrbot_plugin_memewiki",
-            "plugin_version": "2.0.1",
+            "plugin_version": "2.1.0",
             "homepage": homepage
             or "https://github.com/in1t1a1/astrbot_plugin_memewiki",
             "description": "AstrBot memewiki plugin (QQ groups, self-hosted)",
@@ -1986,13 +2062,13 @@ class MemeWiki(Star):
         )
 
     async def _api_contrib_video(self):
-        data = (await request.get_json(silent=True)) or {}
+        data = await _json_body(request)
         result, status = await self._submit_video(str(data.get("video") or ""), str(data.get("reason") or ""),
                                                   _valid_scope(str(data.get("scope") or "")), "webui", "panel")
         return jsonify(result), status
 
     async def _api_contrib_create(self):
-        data = (await request.get_json(silent=True)) or {}
+        data = await _json_body(request)
         title = str(data.get("title") or "").strip()
         body = str(data.get("content_md") or data.get("content") or "").strip()
         archive_term = str(data.get("archive_term") or "").strip()
@@ -2016,32 +2092,33 @@ class MemeWiki(Star):
         scope = _valid_scope(str(request.args.get("scope") or ""))
         period = str(request.args.get("period") or "month").strip()
         days = 30 if period in ("month", "30d") else 0
-        items = self._guess_top(scope, 10, days=days)
+        items = await asyncio.to_thread(self._guess_top, scope, 10, days=days)
         for item in items:
             name = str(item.get("name") or "")
             item["display"] = name or ("玩家 " + str(item.get("uid") or "")[:4])
         return jsonify({"status": "ok", "scope": scope, "period": period, "items": items})
 
     async def _api_alias_delete(self):
-        data = (await request.get_json(silent=True)) or {}
+        data = await _json_body(request)
         alias = str(data.get("alias") or "").strip()
         if not alias:
             return jsonify({"status": "error", "message": "缺 alias"}), 400
         scope = _valid_scope(str(data.get("scope") or ""))
-        bucket = self._aliases_groups.get(scope) if scope else self._aliases
-        if not isinstance(bucket, dict) or alias not in bucket:
+        deleted = await self._delete_saved_alias(scope, alias)
+        if deleted is None:
             return jsonify({"status": "error", "message": "没有这条别名"}), 404
-        target = self._alias_target(alias, scope, bucket=bucket)
-        bucket.pop(alias, None)
-        self._save_aliases()
-        self._invalidate_term_cache()
+        target, _count = deleted
         logger.info(f"[memewiki] 面板删除别名 {alias} -> {target} scope={scope or 'global'}")
         return jsonify({"status": "ok", "alias": alias, "target": target})
 
     async def _api_source_coverage(self):
+        payload, status = await asyncio.to_thread(self._source_coverage)
+        return jsonify(payload) if status == 200 else (jsonify(payload), status)
+
+    def _source_coverage(self) -> tuple[dict, int]:
         conn = self._db()
         if conn is None:
-            return jsonify({"status": "error", "message": "词库还没准备好"}), 503
+            return {"status": "error", "message": "词库还没准备好"}, 503
         try:
             memes = int(conn.execute("SELECT COUNT(*) FROM memes").fetchone()[0])
             built_at = ""
@@ -2057,17 +2134,17 @@ class MemeWiki(Star):
             try:
                 with_bvid = int(
                     conn.execute(
-                        "SELECT COUNT(*) FROM extras WHERE bvid != ''"
+                    "SELECT COUNT(*) FROM extras WHERE bvid != ''"
                     ).fetchone()[0]
                 )
                 with_creator = int(
                     conn.execute(
-                        "SELECT COUNT(DISTINCT creator) FROM extras WHERE creator != ''"
+                    "SELECT COUNT(DISTINCT creator) FROM extras WHERE creator != ''"
                     ).fetchone()[0]
                 )
                 with contextlib.suppress(sqlite3.Error):
                     row = conn.execute(
-                        "SELECT MAX(published) FROM extras WHERE published != ''"
+                    "SELECT MAX(published) FROM extras WHERE published != ''"
                     ).fetchone()
                     latest_published = str(row[0]) if row and row[0] else ""
                 extras = with_bvid
@@ -2077,23 +2154,21 @@ class MemeWiki(Star):
                 enabled = False
         except sqlite3.Error as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 读取出处覆盖失败: {exc}")
-            return jsonify({"status": "error", "message": "读词库失败"}), 500
+            return {"status": "error", "message": "读词库失败"}, 500
         finally:
             conn.close()
-        return jsonify(
-            {
-                "status": "ok",
-                "enabled": enabled,
-                "memes": memes,
-                "total": memes,
-                "extras": extras,
-                "with_bvid": with_bvid,
-                "with_creator": with_creator,
-                "creators": creators,
-                "latest_published": latest_published,
-                "built_at": built_at,
-            }
-        )
+        return {
+            "status": "ok",
+            "enabled": enabled,
+            "memes": memes,
+            "total": memes,
+            "extras": extras,
+            "with_bvid": with_bvid,
+            "with_creator": with_creator,
+            "creators": creators,
+            "latest_published": latest_published,
+            "built_at": built_at,
+        }, 200
 
     async def _api_miss(self):
         try:
@@ -2110,10 +2185,16 @@ class MemeWiki(Star):
         except (TypeError, ValueError):
             min_hits = 1
         min_hits = max(1, min(min_hits, 1000))
-        conn = None
-        items: list[dict] = []
         try:
-            conn = self._archive_conn()
+            items = await asyncio.to_thread(self._archive_miss_items, days, min_hits, limit)
+        except sqlite3.Error as exc:
+            logger.warning(f"[memewiki] 读取查不到的词失败: {exc}")
+            return jsonify({"status": "error", "message": "读档案失败"}), 500
+        return jsonify({"status": "ok", "items": items, "days": days, "min_hits": min_hits})
+
+    def _archive_miss_items(self, days: int, min_hits: int, limit: int) -> list[dict]:
+        items: list[dict] = []
+        with contextlib.closing(self._archive_conn()) as conn:
             now = time.time()
             sql = (
                 "SELECT term, hint, searches, updated_at, ignored_until"
@@ -2140,20 +2221,12 @@ class MemeWiki(Star):
                         "ignored": ignored_until > now,
                     }
                 )
-        except sqlite3.Error as exc:  # noqa: BLE001
-            logger.warning(f"[memewiki] 读取查不到的词失败: {exc}")
-            return jsonify({"status": "error", "message": "读档案失败"}), 500
-        finally:
-            if conn is not None:
-                conn.close()
-        return jsonify(
-            {"status": "ok", "items": items, "days": days, "min_hits": min_hits}
-        )
+        return items
 
     async def _api_miss_ignore(self):
-        data = (await request.get_json(silent=True)) or {}
+        data = await _json_body(request)
         term = str(data.get("term") or "").strip()
-        key = self._normalize_query(term)
+        key = await asyncio.to_thread(self._archive_term_key, term)
         if not key:
             return jsonify({"status": "error", "message": "缺 term"}), 400
         try:
@@ -2161,47 +2234,48 @@ class MemeWiki(Star):
         except (TypeError, ValueError):
             days = 30
         until = 0.0 if days <= 0 else time.time() + days * 86400
-        conn = None
         try:
-            conn = self._archive_conn()
-            with conn:
-                cur = conn.execute(
-                    "UPDATE archive SET ignored_until = ? WHERE term = ?", (until, key)
-                )
-            if cur.rowcount == 0:
+            if not await asyncio.to_thread(self._archive_miss_ignore, key, until):
                 return jsonify({"status": "error", "message": "档案里没有这个词"}), 404
         except sqlite3.Error as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 忽略查不到的词失败: {exc}")
             return jsonify({"status": "error", "message": "写档案失败"}), 500
-        finally:
-            if conn is not None:
-                conn.close()
         return jsonify({"status": "ok", "term": key, "ignored_until": until})
 
+    def _archive_miss_ignore(self, key: str, until: float) -> bool:
+        with contextlib.closing(self._archive_conn()) as conn, conn:
+            cur = conn.execute("UPDATE archive SET ignored_until = ? WHERE term = ?", (until, key))
+            return cur.rowcount > 0
+
     async def _api_alias_pending(self):
-        pending = self._alias_pending()
-        items = [
+        items = await asyncio.to_thread(self._alias_pending_items)
+        return jsonify({"status": "ok", "items": items, "total": len(items)})
+
+    def _alias_pending_items(self) -> list[dict]:
+        return [
             {
                 "target": target,
                 "slug": self._slug_of(target),
                 "aliases": list(aliases),
                 "count": len(aliases),
             }
-            for target, aliases in pending.items()
+            for target, aliases in self._alias_pending().items()
         ]
-        return jsonify({"status": "ok", "items": items, "total": len(pending)})
 
     async def _api_alias_upload(self):
-        data = (await request.get_json(silent=True)) or {}
+        data = await _json_body(request)
         scope = _valid_scope(str(data.get("scope") or ""))
-        targets = [str(item).strip() for item in (data.get("targets") or []) if str(item).strip()]
-        pending = self._alias_pending(targets)
+        raw_targets = data.get("targets")
+        if not isinstance(raw_targets, list):
+            return jsonify({"status": "error", "message": "targets 必须是列表"}), 400
+        targets = [str(item).strip() for item in raw_targets if str(item).strip()]
+        pending = await asyncio.to_thread(self._alias_pending, targets)
         if not pending:
             return jsonify({"status": "error", "message": "没有待上传的别名"}), 400
         blocked = self._require_contrib(scope)
         if blocked:
             return jsonify({"status": "error", "message": blocked}), 400
-        used = self._quota_count(24)
+        used = await asyncio.to_thread(self._quota_count, 24)
         if used >= 100:
             return jsonify({"status": "error", "message": "今天的投稿配额用完了（100 条/天）"}), 429
         daily = int(self._cfg("alias_upload_daily", 5) or 0)
@@ -2230,7 +2304,7 @@ class MemeWiki(Star):
         summary = self._state.get("alias_reconcile")
         if not isinstance(summary, dict):
             summary = {}
-        pending = self._alias_pending()
+        pending = await asyncio.to_thread(self._alias_pending)
         return jsonify(
             {
                 "status": "ok",
@@ -2399,6 +2473,10 @@ class MemeWiki(Star):
             except Exception as exc:  # noqa: BLE001
                 error = str(exc)
                 logger.warning(f"[memewiki] 同步失败（{trigger}）: {exc}")
+            finally:
+                finished = time.time()
+                state["finished_at"] = finished
+                state["running"] = False
             summary_data = self._sync_summary_from(raw)
             state["summary"] = summary_data
             # 结构化摘要行不再原样塞进日志，改成一句人话（面板另有字段展示细节）。
@@ -2412,15 +2490,12 @@ class MemeWiki(Star):
             progress_line = self._sync_progress_text(summary_data)
             if progress_line:
                 state["log"].append(progress_line)
-            finished = time.time()
             state["rc"] = rc
-            state["finished_at"] = finished
             state["error"] = error
-            state["running"] = False
             summary = ""
             if rc == 0 and not error:
                 try:
-                    await asyncio.to_thread(self._reload_db)
+                    await self._reload_db()
                     for table in (self._cache, self._miss_cache, self._gate_cache, self._hit_cache):
                         table.clear()
                     self._trie = None
@@ -2477,10 +2552,11 @@ class MemeWiki(Star):
             await self._migrate_flat_config()
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 迁移旧配置失败，按默认处理: {exc}")
-        # 榜单队列每 5 秒刷一次；启动时顺手清掉 400 天前的日表（年报只要 365 天）。
+        # 榜单队列每 5 秒刷一次；启动时按配置清旧日表。
         if self._stats_task is None or self._stats_task.done():
             self._stats_task = asyncio.create_task(self._stats_loop())
-        asyncio.create_task(asyncio.to_thread(self._cleanup_all))
+        if self._cleanup_task is None or self._cleanup_task.done():
+            self._cleanup_task = asyncio.create_task(asyncio.to_thread(self._cleanup_all))
         # 与 _maybe_sync() 及 schema 默认值保持一致：默认关闭
         if not self._cfg("auto_sync_enable", False):
             logger.info("[memewiki] 自动同步已关闭（auto_sync_enable=false）")
@@ -2545,7 +2621,7 @@ class MemeWiki(Star):
 
         同步脚本自己会再起 pack_data.py，只杀外层会让内部进程继续跑并把库换掉，
         所以 Windows 走 taskkill /T、POSIX 走 killpg（子进程用 start_new_session
-        单独成组）。POSIX 的 killpg 按组收，句柄已退出就没有遗留组员，照旧早返。
+        单独成组）。即使外层句柄已退出，POSIX 的进程组仍可能有存活的子孙。
 
         Windows 的 taskkill /T 是「先枚举再逐个杀」：枚举之后、外进程真正死掉之前
         才出生的孩子不在枚举结果里，父母一死它就脱树继续跑（它的 PPID 仍记着父母，
@@ -2568,23 +2644,26 @@ class MemeWiki(Star):
             return
         try:
             pid = int(getattr(proc, "pid", 0) or 0)
-        except (TypeError, ValueError):
-            pid = 0
+        except (TypeError, ValueError, OverflowError):
+            return
+        if pid <= 0:
+            return
 
         if _os.name != "nt":
-            if getattr(proc, "returncode", None) is not None:
-                return
             try:
-                _os.killpg(_os.getpgid(pid), _signal.SIGKILL)
+                try:
+                    pgid = _os.getpgid(pid)
+                except ProcessLookupError:
+                    pgid = pid  # start_new_session=True：组长已回收，但原组可能仍存在。
+                if pgid > 1 and pgid != _os.getpgrp():
+                    _os.killpg(pgid, _signal.SIGKILL)
+                    return
             except Exception:  # noqa: BLE001
                 pass
             try:
                 proc.kill()
             except Exception:  # noqa: BLE001
                 pass
-            return
-
-        if not pid:
             return
         me = _os.getpid()
 
@@ -2718,14 +2797,30 @@ class MemeWiki(Star):
         if _os.name != "nt":
             # 单独进程组，超时才能 killpg 连 pack_data 子进程一起收掉。
             kwargs["start_new_session"] = True
+        # fork 之后、返回并登记句柄之前也可能收到取消。保住创建任务才能按组收割。
+        spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            env=env,
+            **kwargs,
+        ))
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                env=env,
-                **kwargs,
-            )
+            proc = await asyncio.shield(spawn)
+        except asyncio.CancelledError:
+            self._sync_gen = int(getattr(self, "_sync_gen", 0) or 0) + 1
+
+            async def reap_when_spawned():
+                try:
+                    late_proc = await spawn
+                    await asyncio.to_thread(self._kill_sync_tree, late_proc)
+                    await asyncio.wait_for(late_proc.wait(), timeout=15)
+                except Exception:  # noqa: BLE001
+                    pass
+
+            # 热重载的等待上限可能再取消一次；迟到的收割仍应继续。
+            await asyncio.shield(reap_when_spawned())
+            raise
         except (NotImplementedError, RuntimeError) as exc:
             logger.info(f"[memewiki] 当前事件循环不支持异步子进程（{exc.__class__.__name__}），改用线程执行")
             try:
@@ -3128,34 +3223,50 @@ class MemeWiki(Star):
         cfg = self.config
         if not isinstance(cfg, dict):
             return
-        moved: list[str] = []
+        changed: dict = {}
+        cleared: list[str] = []
         for key, (group, default) in _LEGACY_CONFIG.items():
             old = cfg.get(key, _LEGACY_MISSING)
-            if old is _LEGACY_MISSING:
+            if old is _LEGACY_MISSING or old == default:
                 continue
             bucket = cfg.get(group)
             if not isinstance(bucket, dict):
                 continue
-            if old != default and bucket.get(key, default) == default:
+            if bucket.get(key, default) == default:
                 bucket[key] = old
-                moved.append(key)
-            # 旧键清回默认，避免下次重载又把旧值搬回来。
-            if old != default:
-                cfg[key] = default
-        if not moved:
+                changed[group] = bucket
+            # 分组里已有用户值时也要保存旧键的重置，避免下次重载再次搬运。
+            cfg[key] = changed[key] = default
+            cleared.append(key)
+        if not changed:
             return
+        raw = getattr(self, "_raw_config", None)
+        if raw is None:
+            raw = cfg
         try:
-            saver = getattr(cfg, "save_config_async", None)
+            if raw is not cfg:
+                from collections.abc import MutableMapping
+
+                if not isinstance(raw, MutableMapping):
+                    logger.warning("[memewiki] 宿主配置不可写，旧配置迁移仅应用到内存")
+                    return
+                raw.update(changed)
+            saver = getattr(raw, "save_config_async", None)
             if callable(saver):
-                await saver()
+                saved = await saver()
             else:
-                saver = getattr(cfg, "save_config", None)
-                if callable(saver):
-                    await asyncio.to_thread(saver)
+                saver = getattr(raw, "save_config", None)
+                if not callable(saver):
+                    logger.warning("[memewiki] 宿主配置不可保存，旧配置迁移仅应用到内存")
+                    return
+                saved = await asyncio.to_thread(saver)
+            if saved is False:
+                logger.warning("[memewiki] 宿主未提交迁移后的配置")
+                return
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 保存迁移后的配置失败: {exc}")
             return
-        logger.info(f"[memewiki] 已迁移旧扁平配置 {len(moved)} 项: {', '.join(moved)}")
+        logger.info(f"[memewiki] 已处理旧扁平配置 {len(cleared)} 项: {', '.join(cleared)}")
 
     def _setting(self, scope: str, key: str, default: Any = None) -> Any:
         """群覆盖 → 全局状态文件根键 → 插件配置，三级取值。"""
@@ -3377,6 +3488,16 @@ class MemeWiki(Star):
             self._untrack_sync_handle(handle)
 
     async def terminate(self):
+        self._guess_stopping = True
+        guesses = getattr(self, "_guess", {})
+        guess_tasks = getattr(self, "_guess_tasks", set())
+        tasks = set(guess_tasks)
+        tasks.update(st.get("task") for st in guesses.values() if isinstance(st, dict))
+        tasks.add(getattr(self, "_cleanup_task", None))
+        pending = [task for task in tasks if task is not None and not task.done()]
+        for task in pending:
+            task.cancel()
+
         # 先作废代际再收子进程，最后才取消等待任务；否则取消 communicate() 会先进入
         # _run_sync_process 的 finally 清空句柄，使热重载漏掉仍在运行的孩子。
         # 同步脚本内部还会再起 pack_data.py，只杀外层会留下它继续把库换掉，
@@ -3401,6 +3522,16 @@ class MemeWiki(Star):
                 )
         # 线程退路收不到取消：取消任务期间刚出生的 Popen 在这里补收一次。
         await self._reap_sync_procs()
+
+        if pending:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(
+                    asyncio.shield(asyncio.gather(*pending, return_exceptions=True)), timeout=5.0
+                )
+        self._cleanup_task = None
+        guess_tasks.clear()
+        guesses.clear()
+        getattr(self, "_guess_judging", set()).clear()
 
         job = getattr(self, "_archive_batch_job", None)
         if isinstance(job, dict) and job.get("status") == "running":
@@ -3688,6 +3819,14 @@ class MemeWiki(Star):
         except Exception:  # noqa: BLE001
             return -1
 
+    def _db_full_list_verified(self, path: Path) -> bool:
+        """只认打包阶段记录的完整全量标记，老库或缺损库仍走默认护栏。"""
+        try:
+            with contextlib.closing(sqlite3.connect(self._ro_uri(path), uri=True)) as conn:
+                return conn.execute("SELECT value FROM meta WHERE key='full_list_verified'").fetchone() == ("1",)
+        except sqlite3.Error:
+            return False
+
     def _db_signature(self) -> tuple:
         """两个候选库的 (路径, mtime_ns, size)，用来判断选库缓存是否还有效。"""
         sig = []
@@ -3700,7 +3839,7 @@ class MemeWiki(Star):
         return tuple(sig)
 
     def _readable_db_path(self):
-        """选择条目更多的完整词库，避免失败/截断同步覆盖随包快照。
+        """默认选条目更多的词库；确认完整的全量同步允许小幅下架。
 
         结果按「文件签名」缓存：1.7.3 每条消息都要对两个库各跑一次 COUNT(*)
         （单条消息里 _title_exists/_local_match/_prefix_index 会调十几次）。
@@ -3723,15 +3862,13 @@ class MemeWiki(Star):
                 f"\n  - 运行库 {self._db_path}"
                 f"\n  - 随包库 {self._bundled_db_path}"
                 "\n（随包库缺失通常是安装时没解压 data/；运行库缺失是还没同步过。"
-                "两者都在时取条数更多的那个。）"
+                "两者都在时默认取条数更多的那个。）"
             )
             return None
         counted = [(self._db_count(path), path) for path in candidates]
         best_count, best_path = max(counted, key=lambda item: item[0])
-        # 条数只是第一道主键（升级/冷启动沿用旧规则，绝不让「条数更少」的旧库
-        # 遮住更全的随包库）。条数打平时才看正文：一次「详情还没抓到」的增量
-        # 重建会产出同样条数但正文全空的库，若不看正文，查询会静默退化成只剩
-        # 列表摘要。条数相同即候选互换不影响覆盖范围，这是最小保守保护。
+        # 条数默认优先，防止未确认完整的旧库或冷启动截断库遮住随包库。
+        # 条数打平才看正文，避免同样条数的增量重建退化成只剩列表摘要。
         if best_count > 0:
             tied = [path for count, path in counted if count == best_count]
             if len(tied) > 1:
@@ -3761,6 +3898,11 @@ class MemeWiki(Star):
             runtime_count = next(
                 (count for count, path in counted if path == self._db_path), -1
             )
+            loss = best_count - runtime_count
+            # 沿用打包的双阈值。完整全量的小幅下架不能因随包快照而被复活。
+            if (runtime_count > 0 and 0 < loss <= 200 and loss * 100 <= best_count * 5
+                    and self._db_full_list_verified(self._db_path)):
+                return self._db_path
             if runtime_count >= 0 and runtime_count < best_count:
                 logger.warning(
                     "[memewiki] plugin_data 词库仅 "
@@ -3872,14 +4014,26 @@ class MemeWiki(Star):
             return f"这是今年 {day.month} 月的梗"
         return f"这是 {day.year} 年的梗，别当新梗说"
 
-    def _reload_db(self) -> None:
-        """同步完换库：连接不缓存，重新指向新文件即可（下次查询会重开）。"""
-        self._load_local_index()
-        # 词库换了，梗榜匹配树也要在下一条消息重建。
-        self._trie = None
-        self._trie_ready = False
-        self._scope_tries.clear()
-        self._trie_building.clear()
+    async def _reload_db(self) -> None:
+        """同步完换库；重读两张别名表时与别名修改使用同一把锁。"""
+        def reload_indexes():
+            # 防止回收读取在换库过程中根据只加载了一半的标题/别名建图。
+            lock = self.__dict__.setdefault("_recycle_index_lock", threading.RLock())
+            with lock:
+                try:
+                    self._load_local_index()
+                finally:
+                    self._invalidate_recycle_index()
+
+        async with self._aliases_lock:
+            try:
+                await _aliases_io(reload_indexes)
+            finally:
+                # 词库换了，梗榜匹配树也要在下一条消息重建。
+                self._trie = None
+                self._trie_ready = False
+                self._scope_tries.clear()
+                self._trie_building.clear()
 
     def _build_term_indexes(self, conn) -> None:
         """P2：把 extras 的别名/关键词摊成「叫法 → 标题」，离线也能精确命中。"""
@@ -3917,6 +4071,8 @@ class MemeWiki(Star):
         self._titles_lower_cache = None
         self._alias_index = {}
         self._kw_index = {}
+        self._recycle_title_slugs = {}
+        self._titles = {}
         self._aliases = self._load_aliases()
         logger.info(
             f"[memewiki] 运行环境：{platform.system()} {platform.release()} / Python "
@@ -3941,11 +4097,13 @@ class MemeWiki(Star):
                             logger.info(f"[memewiki] 出处信息 {extra[0] if extra else 0} 条")
                         except sqlite3.Error:
                             pass
+                    self._recycle_title_slugs = dict(conn.execute("SELECT title, slug FROM memes"))
                     self._build_term_indexes(conn)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f"[memewiki] 读取词库信息失败: {exc}")
                 finally:
                     conn.close()
+            self._invalidate_recycle_index()
             return
         try:
             data = json.loads(self._index_path.read_text(encoding="utf-8-sig"))
@@ -3956,6 +4114,8 @@ class MemeWiki(Star):
         except Exception as exc:
             logger.warning(f"[memewiki] 读取本地索引失败: {exc}")
             self._titles = {}
+        finally:
+            self._invalidate_recycle_index()
 
     # ---------------- 取词：直通 / 别名 / 前缀 ----------------
 
@@ -3966,6 +4126,7 @@ class MemeWiki(Star):
         「这个词其实是哪个词条」。文件不存在就当没有，别名是可选功能。
         2.0 兼容 v1 扁平表（视为全局）、v2 分组表，以及值为字符串的老格式。
         """
+        self._aliases_groups = {}
         try:
             data = json.loads(self._aliases_path.read_text(encoding="utf-8-sig"))
         except FileNotFoundError:
@@ -3997,6 +4158,7 @@ class MemeWiki(Star):
 
     def _save_aliases(self) -> None:
         """写回别名表：先留 .bak / 升级前 .v1.bak，再原子替换（同黑话表）。"""
+        self._invalidate_recycle_index()
         self._backup_previous(self._aliases_path)
         self._ensure_v1_backup(self._aliases_path)
         payload = _scoped_payload(self._aliases, self._aliases_groups)
@@ -4096,7 +4258,7 @@ class MemeWiki(Star):
 
     async def _reconcile_aliases_locked(self) -> dict:
         async with self._aliases_lock:
-            return await asyncio.to_thread(self._reconcile_aliases)
+            return await _aliases_io(self._reconcile_aliases)
 
     def _all_titles(self) -> list[str]:
         """内置词条标题全量（内存缓存）。SQLite 优先，index.json 兜底。"""
@@ -4326,7 +4488,7 @@ class MemeWiki(Star):
     async def _cand_online_fill(self, query: str, scope: str, items: list[dict],
                                 limit: int = 5) -> list[dict]:
         """本地不足 3 条时补一次在线搜索，权重最低；60 秒缓存。"""
-        if len(items) >= limit or self._recycled(query):
+        if len(items) >= limit or await self._recycled_async(query):
             return items
         now = time.time()
         cached = self._cand_online.get(query)
@@ -4341,7 +4503,10 @@ class MemeWiki(Star):
                 if isinstance(it, dict)
             ]
             pool = [it for it in pool if it["title"]]
+            now = time.time()
             self._cand_online[query] = (now + 60, pool)
+            if len(self._cand_online) > self._CAND_ONLINE_MAX:
+                _prune_timed_cache(self._cand_online, now, self._CAND_ONLINE_MAX)
         seen = {it.get("title") for it in items}
         for it in pool:
             title = it["title"]
@@ -4741,8 +4906,8 @@ class MemeWiki(Star):
             if data["tags"]:
                 lines.append("标签：" + "、".join(data["tags"]))
             if data["usage"]:
-                lines.append("【怎么用 / 怎么接】\\n" + self._clip(data["usage"], 120))
-            return "\\n".join(lines)
+                lines.append("【怎么用 / 怎么接】\n" + self._clip(data["usage"], 120))
+            return "\n".join(lines)
         lines = [f"【梗百科】{data['title']}"]
         show_source = bool(self._cfg("show_source", True))
         source = data.get("source") if isinstance(data.get("source"), dict) else {}
@@ -4814,7 +4979,7 @@ class MemeWiki(Star):
         return False
 
     async def _search_online(self, query: str, strict: bool = False, scope: str = "") -> dict | None:
-        if self._recycled(query):
+        if await self._recycled_async(query):
             return None
         data = await self._external_for_term(query, lambda: self._api_get(API_BASE, {"q": query, "limit": 5}))
         if not data:
@@ -4878,44 +5043,40 @@ class MemeWiki(Star):
         if hit_kind != "title":
             others = [it.get("title") for it in items if it.get("slug") != picked.get("slug")]
             extra = [t for t in others if t][:3] or None
-        data = self._entry_data(item, q, note, extra)
+        data = await asyncio.to_thread(self._entry_data, item, q, note, extra)
         data["hit_kind"] = hit_kind
         return data
 
     async def _local_lookup(self, query: str, strict: bool = False, scope: str = "") -> dict | None:
         """本地词库命中则秒回；命中但库里没正文时才补一次 API。"""
-        title = self._local_match(query, scope=scope)
-        if not title:
-            return None
-
-        conn = self._db()
-        if conn is not None:
+        def read_local():
+            title = self._local_match(query, scope=scope)
+            if not title:
+                return None, "", ""
+            note = "" if title.strip() == query.strip() else f"（没有同名条目，这条标题是「{title}」）\n"
+            conn = self._db()
+            if conn is None:
+                return None, self._titles.get(title, ""), note
             try:
-                row = conn.execute(
-                    "SELECT title, slug, tags, usage, origin, other, summary "
-                    "FROM memes WHERE title = ?",
-                    (title,),
-                ).fetchone()
+                with contextlib.closing(conn):
+                    row = conn.execute(
+                        "SELECT title, slug, tags, usage, origin, other, summary "
+                        "FROM memes WHERE title = ?", (title,)
+                    ).fetchone()
+                if row:
+                    data = self._db_row_data(row)
+                    if note:
+                        data["note"] = note
+                    return data, "", ""
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[memewiki] 读词库失败: {exc}")
-                row = None
-            finally:
-                conn.close()
-            if row:
-                data = self._db_row_data(row)
-                if title.strip() != query.strip():
-                    data["note"] = f"（没有同名条目，这条标题是「{title}」）\n"
-                return data
-            return None
+            return None, "", ""
 
-        slug = self._titles.get(title)
-        if not slug:
-            return None
+        data, slug, note = await asyncio.to_thread(read_local)
+        if data is not None or not slug:
+            return data
         item = await self._detail_cached(slug)
-        if not item:
-            return None
-        note = "" if title.strip() == query.strip() else f"（没有同名条目，这条标题是「{title}」）\n"
-        return self._entry_data(item, query, note)
+        return await asyncio.to_thread(self._entry_data, item, query, note) if item else None
 
     async def _find(self, query: str, strict: bool = False, scope: str = "") -> dict | None:
         if self._is_blocked(query, scope):
@@ -5015,11 +5176,9 @@ class MemeWiki(Star):
     @filter.command("梗")
     async def meme_cmd(self, event: AstrMessageEvent, term: str = ""):
         """查梗：/梗 飞八分钱（配置项 reply_mode 决定文字还是图片）"""
-        term = (term or "").strip()
-        if not term:
-            # 允许 /梗 名称 带空格：从原始消息里取
-            raw = re.sub(r"^/?梗\s*", "", (event.message_str or "").strip()).strip()
-            term = raw
+        # 框架只绑定首个 token；优先保留原消息里的完整词条名。
+        raw = (event.message_str or "").strip()
+        term = re.sub(r"^/?(?:梗|查梗|meme)\s*", "", raw, flags=re.I).strip() or (term or "").strip()
         if not term:
             yield event.plain_result("用法：/梗 <词>")
             return
@@ -5033,12 +5192,12 @@ class MemeWiki(Star):
             return
 
         # P2 三段式：精确命中 → 候选列表 → 未命中。标题包含不算精确。
-        exact = self._local_exact(term, scope)
+        exact = await asyncio.to_thread(self._local_exact, term, scope)
         if exact:
-            data = self._pick_data(exact, scope)
+            data = await asyncio.to_thread(self._pick_data, exact, scope)
             if data:
                 if exact.get("reason") == "关键词":
-                    listed = self._keyword_pick_list(term, scope, data)
+                    listed = await asyncio.to_thread(self._keyword_pick_list, term, scope, data)
                     if listed:
                         async for item in self._pick_list_reply(
                                 event, term, scope, uid, listed,
@@ -5054,7 +5213,7 @@ class MemeWiki(Star):
             items = self._pending_pick_get(scope, uid)
             index = int(term)
             if items and 1 <= index <= len(items):
-                data = self._pick_data(items[index - 1], scope)
+                data = await asyncio.to_thread(self._pick_data, items[index - 1], scope)
                 if not data:
                     yield event.plain_result("这条已经没了，重新发 /梗 词")
                     return
@@ -5066,7 +5225,7 @@ class MemeWiki(Star):
         data = await self._search_online(term, strict=True, scope=scope)
         if data:
             if data.get("hit_kind") == "keyword":
-                listed = self._keyword_pick_list(term, scope, data)
+                listed = await asyncio.to_thread(self._keyword_pick_list, term, scope, data)
                 if listed:
                     async for item in self._pick_list_reply(
                             event, term, scope, uid, listed,
@@ -5077,15 +5236,15 @@ class MemeWiki(Star):
                 yield item
             return
 
-        candidates = self._pick_candidates(term, scope)
+        candidates = await asyncio.to_thread(self._pick_candidates, term, scope)
         if len(candidates) < 3:
             candidates = await self._cand_online_fill(term, scope, candidates)
         if not candidates:
-            self._archive_put(term, "", "cmd", "miss")
+            await asyncio.to_thread(self._archive_put, term, "", "cmd", "miss")
             yield event.plain_result(f"词库里没有收录「{term}」。")
             return
         if len(candidates) == 1:
-            data = self._pick_data(candidates[0], scope)
+            data = await asyncio.to_thread(self._pick_data, candidates[0], scope)
             if data:
                 async for item in self._entry_reply(event, data):
                     yield item
@@ -5158,7 +5317,7 @@ class MemeWiki(Star):
                 "title": "群黑话",
                 "subtitle": "本群优先；全局黑话所有群可用",
                 "sections": sections,
-                "footer": "梗百科 v2.0.1 · 黑话",
+                "footer": "梗百科 v2.1.0 · 黑话",
                 "max_rows": 40,
             }
             self._metric("lookup.cmd")
@@ -5205,11 +5364,11 @@ class MemeWiki(Star):
         if not raw:
             yield event.plain_result("还差内容。格式：/黑话 [全局] <名称> <含义>")
             return
+        if not scope:
+            is_global = True  # 私聊没有本群：先定为全局，再走管理员门禁。
         if is_global and not self._may_manage(event, scope):
             yield event.plain_result(self._refuse_manage())
             return
-        if not is_global and not scope:
-            is_global = True
 
         parts = raw.split(maxsplit=1)
         name = parts[0].strip().strip("：:，,")
@@ -5324,7 +5483,7 @@ class MemeWiki(Star):
                 "title": "梗别名",
                 "subtitle": "梗别名全局可用",
                 "sections": sections,
-                "footer": "梗百科 v2.0.1 · 别名",
+                "footer": "梗百科 v2.1.0 · 别名",
                 "max_rows": 40,
             }
             self._metric("lookup.cmd")
@@ -5339,23 +5498,23 @@ class MemeWiki(Star):
                 alias = alias[2:].strip()
             if not is_global and not scope:
                 is_global = True
-            bucket = self._aliases if is_global else self._aliases_bucket(scope)
-            entry = self._alias_entry(bucket.get(alias))
+            uid, _nick = self._sender_identity(event)
+            async with self._aliases_lock:
+                bucket = self._aliases if is_global else self._aliases_groups.get(scope, {})
+                entry = self._alias_entry(bucket.get(alias))
+                allowed = bool(entry) and (self._may_manage(event, scope) or (
+                    bool(uid) and str(entry.get("author") or "") == uid
+                ))
+                if allowed:
+                    bucket.pop(alias)
+                    await self._persist_aliases()
             if not entry:
                 where = "全局" if is_global else "本群"
                 yield event.plain_result(f"{where}没有「{alias}」这条别名。")
                 return
-            uid, nick = self._sender_identity(event)
-            allowed = self._may_manage(event, scope) or (
-                bool(uid) and str(entry.get("author") or "") == uid
-            )
             if not allowed:
                 yield event.plain_result(self._refuse_manage())
                 return
-            async with self._aliases_lock:
-                bucket.pop(alias, None)
-                await asyncio.to_thread(self._save_aliases)
-            self._invalidate_term_cache()
             target = entry.get("target") or ""
             logger.info(f"[memewiki] 删除别名: {alias}（原指向 {target}）scope={scope or '-'}")
             yield event.plain_result(
@@ -5386,11 +5545,11 @@ class MemeWiki(Star):
         if alias == target:
             yield event.plain_result("叫法和标题一样，就不用加别名了。")
             return
-        if self._title_exists(alias):
+        if await asyncio.to_thread(self._title_exists, alias):
             yield event.plain_result(f"「{alias}」本身就是词库标题，直接说就能查到，不用加别名。")
             return
-        if not self._title_exists(target):
-            near = self._search_titles(target, 3)
+        if not await asyncio.to_thread(self._title_exists, target):
+            near = await asyncio.to_thread(self._search_titles, target, 3)
             hint = f"\n相近的有：{'、'.join(near)}" if near else ""
             yield event.plain_result(f"词库里没有「{target}」这个标题，别名就没法指过去。{hint}")
             return
@@ -5400,8 +5559,8 @@ class MemeWiki(Star):
             return
 
         uid, nick = self._sender_identity(event)
-        bucket = self._aliases if is_global else self._aliases_bucket(scope)
         async with self._aliases_lock:
+            bucket = self._aliases if is_global else self._aliases_bucket(scope)
             existed = alias in bucket
             bucket[alias] = {
                 "target": target,
@@ -5409,8 +5568,8 @@ class MemeWiki(Star):
                 "author_name": nick,
                 "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
             }
-            await asyncio.to_thread(self._save_aliases)
-        self._invalidate_term_cache()
+            await self._persist_aliases()
+            count = len(bucket)
         where = "全局" if is_global else "本群"
         logger.info(
             f"[memewiki] {'更新' if existed else '新增'}别名: {alias} → {target} "
@@ -5418,7 +5577,7 @@ class MemeWiki(Star):
         )
         yield event.plain_result(
             f"已{'更新' if existed else '记下'}{where}别名「{alias}」→「{target}」\n"
-            f"以后有人只说「{alias}」，就按「{target}」这条词条理解。共 {len(bucket)} 条{where}别名。"
+            f"以后有人只说「{alias}」，就按「{target}」这条词条理解。共 {count} 条{where}别名。"
             + self._actor_suffix(event, scope)
         )
 
@@ -5436,7 +5595,7 @@ class MemeWiki(Star):
             for part in re.split(r"[,，、\s]+", alias_arg)
             if part.strip()
         ]
-        pending = self._alias_pending(targets)
+        pending = await asyncio.to_thread(self._alias_pending, targets)
         if not pending:
             if targets:
                 yield event.plain_result(
@@ -5463,11 +5622,11 @@ class MemeWiki(Star):
                 return
             if not targets:
                 targets = [str(item) for item in (cached[1].get("targets") or [])]
-                pending = self._alias_pending(targets)
+                pending = await asyncio.to_thread(self._alias_pending, targets)
                 if not pending:
                     yield event.plain_result("这批别名状态变了，没有可上传的了。")
                     return
-        used = self._quota_count(24)
+        used = await asyncio.to_thread(self._quota_count, 24)
         if used >= 100:
             yield event.plain_result("今天的投稿配额用完了（100 条/天），明天再试。")
             return
@@ -5484,7 +5643,10 @@ class MemeWiki(Star):
             )
             return
         if not confirmed:
-            self._contrib_confirm[key] = (time.monotonic() + 120, {"targets": targets})
+            now = time.monotonic()
+            self._contrib_confirm[key] = (now + 120, {"targets": targets})
+            if len(self._contrib_confirm) > self._CONTRIB_CONFIRM_MAX:
+                _prune_timed_cache(self._contrib_confirm, now, self._CONTRIB_CONFIRM_MAX)
             lines = ["将上传这些全局别名（一条词条一次请求）："]
             for target, aliases in pending.items():
                 head = "、".join(aliases[:6])
@@ -5508,10 +5670,15 @@ class MemeWiki(Star):
         skipped: list[str] = []
         failed: list[str] = []
         stop_reason = ""
-        touched = False
+        queued: dict[tuple[str, str], str] = {}
+
+        def record_queued(request_id, idem, target, slug):
+            self._submission_add(request_id, idem, "alias", target, scope, "queued", slug)
+            self._quota_add("alias", uid)
+
         for target, aliases in pending.items():
-            slug = self._slug_of(target)
-            if self._recycled(target) or (slug and self._recycled(slug)):
+            slug = await asyncio.to_thread(self._slug_of, target)
+            if await asyncio.to_thread(self._terms_recycled, (target, slug)):
                 skipped.append(f"{target}（已在档案回收站）")
                 continue
             if not slug:
@@ -5586,20 +5753,8 @@ class MemeWiki(Star):
                 break
             if st == 202:
                 request_id = str(resp.get("request_id") or "")
-                self._submission_add(request_id, idem, "alias", target, scope, "queued", slug)
-                now = time.strftime("%Y-%m-%d %H:%M:%S")
-                touched = True
-                for alias in added:
-                    entry = self._alias_entry(self._aliases.get(alias))
-                    if not entry:
-                        continue
-                    entry["upload"] = {
-                        "state": "queued",
-                        "request_id": request_id,
-                        "at": now,
-                    }
-                    self._aliases[alias] = entry
-                self._quota_add("alias", uid)
+                await asyncio.to_thread(record_queued, request_id, idem, target, slug)
+                queued.update(((target, alias), request_id) for alias in added)
                 ok += 1
                 continue
             if 400 <= st < 500:
@@ -5607,10 +5762,23 @@ class MemeWiki(Star):
                 continue
             stop_reason = "站方暂时不可用，已停止"
             break
-        if touched:
+        if queued:
             async with self._aliases_lock:
-                await asyncio.to_thread(self._save_aliases)
-            self._invalidate_term_cache()
+                now = time.strftime("%Y-%m-%d %H:%M:%S")
+                touched = False
+                for (target, alias), request_id in queued.items():
+                    entry = self._alias_entry(self._aliases.get(alias))
+                    upload = entry.get("upload")
+                    # 上游等待期间可能已经换目标或提交；只标记仍待上传的原指向。
+                    if entry.get("target") != target or entry.get("stale"):
+                        continue
+                    if isinstance(upload, dict) and str(upload.get("state") or "local") != "local":
+                        continue
+                    entry["upload"] = {"state": "queued", "request_id": request_id, "at": now}
+                    self._aliases[alias] = entry
+                    touched = True
+                if touched:
+                    await self._persist_aliases()
         return {
             "ok": ok,
             "skipped": skipped,
@@ -5673,90 +5841,27 @@ class MemeWiki(Star):
             yield event.plain_result(self._refuse_manage())
             return
         title, body = self._parse_upload(raw)
-        err = self._validate_contribution(title, body)
-        if err:
-            yield event.plain_result(err)
-            return
-        blocked = self._require_contrib(scope)
-        if blocked:
-            yield event.plain_result(blocked)
-            return
         uid, _nick = self._sender_identity(event)
-        quota = self._contrib_quota_block(uid)
-        if quota:
-            yield event.plain_result(quota)
+        result, status = await self._contrib_create_core(
+            title=title,
+            body=body,
+            scope=scope,
+            reason="群友在群里找不到这个词，提交给梗百科",
+            quota_uid=uid,
+            source="command",
+        )
+        if status != 200:
+            yield event.plain_result(result["message"])
             return
-        hit = await asyncio.to_thread(self._local_match, title, scope)
-        if hit:
-            yield event.plain_result(f"词库里已经有了：《{hit}》。直接发 /梗 {hit} 看看。")
-            return
-        state, item = await self._public_lookup(title)
-        if state == "hit":
-            slug = str(item.get("slug") or "") if isinstance(item, dict) else ""
-            if slug:
-                with contextlib.suppress(Exception):
-                    await self._detail_cached(slug)
+        short = result["short_id"]
+        if result.get("duplicate"):
+            yield event.plain_result(f"这条你已经提交过了（编号 {short}），还在等审核。")
+        else:
             yield event.plain_result(
-                f"站上已经收录了「{title}」，不用重复投稿。发 /梗 {title} 试试。"
+                "已提交，等待审核（编号 %s）。\n"
+                "审核通过后发 /梗 就能查到；跟进进度发 /梗投稿 状态 %s" % (short, short)
             )
-            return
-        if state == "error":
-            yield event.plain_result("现在连不上梗Wiki，60 秒后再试（这次没有提交）。")
-            return
-        token = str(self._read_credentials().get("token") or "")
-        idem = hashlib.sha256(os.urandom(16)).hexdigest()[:40]
-        payload = {
-            "kind": "create",
-            "changes": {"title": title, "content_md": body, "tags_csv": ""},
-            "reason": "群友在群里找不到这个词，提交给梗百科",
-        }
-        status, data = await self._wiki_request(
-            "POST",
-            INTEGRATION_ENTRY_PATH,
-            payload,
-            token=token,
-            idem=idem,
-            timeout=15.0,
-        )
-        if status in (401, 403):
-            self._mark_token_invalid()
-            yield event.plain_result("投稿凭证失效了，请管理员重新领取后再试。")
-            return
-        if status == 429:
-            yield event.plain_result("站方限流了（429），过一会儿再试；这次没有提交。")
-            return
-        if status == 409:
-            yield event.plain_result("这个标题正在审核或已存在，先别重复提交。")
-            return
-        if status == 202:
-            request_id = str(data.get("request_id") or "")
-            if bool(data.get("duplicate")):
-                old = self._submission_find_idem(idem)
-                if old:
-                    request_id = str(old.get("request_id") or request_id)
-            self._submission_add(
-                request_id, idem, "create", title, scope, "queued", content_md=body
-            )
-            self._quota_add("create", uid)
-            short = self._short_id(request_id)
-            if bool(data.get("duplicate")):
-                yield event.plain_result(
-                    f"这条你已经提交过了（编号 {short}），还在等审核。"
-                )
-            else:
-                yield event.plain_result(
-                    "已提交，等待审核（编号 %s）。\n"
-                    "审核通过后发 /梗 就能查到；跟进进度发 /梗投稿 状态 %s" % (short, short)
-                )
-            logger.info(f"[memewiki] 投稿已提交 request={request_id} title={title} by {uid}")
-            return
-        if status == 0 or status >= 500:
-            yield event.plain_result("站方暂时不可用，这次没有提交成功，60 秒后再试。")
-            return
-        message = str(data.get("detail") or data.get("message") or "").strip()
-        yield event.plain_result(
-            "提交失败（HTTP %d）%s" % (status, f"：{message}" if message else "")
-        )
+        logger.info(f"[memewiki] 投稿已提交 request={result['request_id']} title={title} by {uid}")
 
     @filter.command("梗关键词")
     async def contribute_keyword_cmd(self, event: AstrMessageEvent):
@@ -5774,7 +5879,7 @@ class MemeWiki(Star):
         if not title or not words:
             yield event.plain_result("格式：/梗关键词 <词库标题>=<相关词1,相关词2>，一次最多 5 个。")
             return
-        if not self._title_exists(title):
+        if not await asyncio.to_thread(self._title_exists, title):
             yield event.plain_result(f"词库里没有「{title}」这条，先在本地收录再补关键词。")
             return
         if len(words) > 5:
@@ -5788,11 +5893,22 @@ class MemeWiki(Star):
         if blocked:
             yield event.plain_result(blocked)
             return
-        slug = self._slug_of(title)
+        uid, _nick = self._sender_identity(event)
+        quota = await asyncio.to_thread(self._contrib_quota_block, uid)
+        if quota:
+            yield event.plain_result(quota)
+            return
+        slug = await asyncio.to_thread(self._slug_of, title)
         if not slug:
             yield event.plain_result("本地查不到这个词条的 slug，没法提交修改。")
             return
+        if await asyncio.to_thread(self._terms_recycled, (title, slug)):
+            yield event.plain_result("词条已回收，本次未提交关键词。")
+            return
         state, item = await self._public_lookup(title)
+        if await asyncio.to_thread(self._terms_recycled, (title, slug)):
+            yield event.plain_result("词条已回收，本次未提交关键词。")
+            return
         if state == "error":
             yield event.plain_result("现在连不上梗Wiki，60 秒后再试（这次没有提交）。")
             return
@@ -5826,7 +5942,11 @@ class MemeWiki(Star):
             token=token,
             idem=idem,
             timeout=15.0,
+            terms=(title, slug),
         )
+        if data.get("recycle_blocked"):
+            yield event.plain_result("词条已回收或删除/同步锁忙，本次未提交关键词。")
+            return
         if status in (401, 403):
             self._mark_token_invalid()
             yield event.plain_result("投稿凭证失效了，请管理员重新领取后再试。")
@@ -5836,9 +5956,10 @@ class MemeWiki(Star):
             return
         if status == 202:
             request_id = str(data.get("request_id") or "")
-            uid, _nick = self._sender_identity(event)
-            self._submission_add(request_id, idem, "keyword", title, scope, "queued", slug)
-            self._quota_add("keyword", uid)
+            await asyncio.to_thread(
+                self._submission_add, request_id, idem, "keyword", title, scope, "queued", slug
+            )
+            await asyncio.to_thread(self._quota_add, "keyword", uid)
             short = self._short_id(request_id)
             yield event.plain_result(
                 f"关键词已提交，等待审核（编号 {short}）。跟进发 /梗投稿 状态 {short}"
@@ -5871,7 +5992,10 @@ class MemeWiki(Star):
         return record
 
     def _feedback_keep(self, scope: str, uid: str, record: dict) -> None:
-        self._feedback_pending[f"{scope}|{uid}"] = (time.time(), record)
+        now = time.time()
+        self._feedback_pending[f"{scope}|{uid}"] = (now, record)
+        if len(self._feedback_pending) > self._FEEDBACK_PENDING_MAX:
+            _prune_timed_cache(self._feedback_pending, now - self._FEEDBACK_TTL, self._FEEDBACK_PENDING_MAX)
 
     def _feedback_drop(self, scope: str, uid: str) -> None:
         self._feedback_pending.pop(f"{scope}|{uid}", None)
@@ -6055,6 +6179,9 @@ class MemeWiki(Star):
         """提交一条反馈修改，返回 (HTTP 状态, 给用户的话, request_id)。"""
         token = str(self._read_credentials().get("token") or "")
         slug = record["slug"]
+        terms = (record["title"], slug)
+        if await asyncio.to_thread(self._terms_recycled, terms):
+            return 409, "词条已回收，本次未提交反馈。", ""
         changes: dict = {}
         if record.get("usage_new") or record.get("origin_new"):
             md, err = await self._feedback_content_md(slug, record)
@@ -6078,7 +6205,10 @@ class MemeWiki(Star):
             token=token,
             idem=idem,
             timeout=15.0,
+            terms=terms,
         )
+        if data.get("recycle_blocked"):
+            return 409, "词条已回收或删除/同步锁忙，本次未提交反馈。", ""
         if status in (401, 403):
             self._mark_token_invalid()
             return status, "投稿凭证失效了，请管理员重新领取后再试。", ""
@@ -6086,10 +6216,11 @@ class MemeWiki(Star):
             return status, "站方限流了（429），过一会儿再试；这次没有提交。", ""
         if status == 202:
             request_id = str(data.get("request_id") or "")
-            self._submission_add(
-                request_id, idem, "feedback", record["title"], record.get("scope") or "", "queued", slug
+            await asyncio.to_thread(
+                self._submission_add, request_id, idem, "feedback", record["title"],
+                record.get("scope") or "", "queued", slug
             )
-            self._quota_add("feedback", uid)
+            await asyncio.to_thread(self._quota_add, "feedback", uid)
             short = self._short_id(request_id)
             logger.info(
                 f"[memewiki] 反馈修改已提交 request={request_id} title={record['title']}"
@@ -6101,6 +6232,10 @@ class MemeWiki(Star):
         return status, "提交失败（HTTP %d）%s" % (status, f"：{message}" if message else ""), ""
 
     async def _feedback_submit(self, event: AstrMessageEvent, scope: str, uid: str, record: dict):
+        blocked = self._require_contrib(scope)
+        if blocked:
+            yield event.plain_result(blocked)
+            return
         record["scope"] = scope
         _status, message, _rid = await self._feedback_send_core(record, uid)
         yield event.plain_result(message)
@@ -6110,7 +6245,15 @@ class MemeWiki(Star):
         """反馈词条问题：/梗反馈 <词条> <问题>（或 <词条>=<新正文>）"""
         raw = re.sub(r"^/?梗反馈\s*", "", (event.message_str or "").strip()).strip()
         scope = self._scope_of(event)
-        uid, nick = self._sender_identity(event)
+        if not self._contribute_on(scope):
+            yield event.plain_result(
+                "投稿回流没开。管理员可在插件配置里打开「开启投稿回流」（contribute_enable）。"
+            )
+            return
+        if not self._contribute_admin(event, scope):
+            yield event.plain_result(self._refuse_manage())
+            return
+        uid, _nick = self._sender_identity(event)
 
         if raw in ("确认", "确定", "提交", "确认提交"):
             record = self._feedback_take(scope, uid)
@@ -6126,11 +6269,6 @@ class MemeWiki(Star):
             yield event.plain_result("已取消，没有提交。")
             return
 
-        if not self._contribute_on(scope):
-            yield event.plain_result(
-                "投稿回流没开。管理员可在插件配置里打开「开启投稿回流」（contribute_enable）。"
-            )
-            return
         if not raw:
             yield event.plain_result(
                 "用法：/梗反馈 <词条> <哪里不对>（来源或用法写错都行）\n"
@@ -6139,17 +6277,17 @@ class MemeWiki(Star):
             )
             return
 
-        title, note, direct = self._feedback_split(raw)
+        title, note, direct = await asyncio.to_thread(self._feedback_split, raw)
         if not title:
             yield event.plain_result("没认出词条名。格式：/梗反馈 <词条> <哪里不对>")
             return
         row = await asyncio.to_thread(self._entry_row, title)
         if row is None:
-            near = self._search_titles(title, 3)
+            near = await asyncio.to_thread(self._search_titles, title, 3)
             hint = f"\n相近的有：{'、'.join(near)}" if near else ""
             yield event.plain_result(f"词库里没有「{title}」这条。{hint}")
             return
-        data = self._db_row_data(row)
+        data = await asyncio.to_thread(self._db_row_data, row)
         if not data.get("slug"):
             yield event.plain_result(f"「{title}」没有 slug，改不了站上词条。")
             return
@@ -6157,10 +6295,13 @@ class MemeWiki(Star):
         if blocked:
             yield event.plain_result(blocked)
             return
-        if self._quota_count(24) >= 100:
+        if await asyncio.to_thread(self._terms_recycled, (title, data["slug"])):
+            yield event.plain_result("词条已回收，本次不整理或提交反馈。")
+            return
+        if await asyncio.to_thread(self._quota_count, 24) >= 100:
             yield event.plain_result("今天的投稿配额用完了（全接入方 100 条/天），明天再试。")
             return
-        if self._quota_count(24, uid) >= 10:
+        if await asyncio.to_thread(self._quota_count, 24, uid) >= 10:
             yield event.plain_result("你今天反馈得有点多（上限 10 条），明天再试。")
             return
 
@@ -6237,6 +6378,9 @@ class MemeWiki(Star):
         record = self._feedback_take(scope, uid)
         if not record:
             return
+        if action == "confirm" and not self._contribute_admin(event, scope):
+            yield event.plain_result(self._refuse_manage())
+            return
         self._feedback_drop(scope, uid)
         try:
             event.stop_event()
@@ -6271,7 +6415,7 @@ class MemeWiki(Star):
             if not prefix:
                 yield event.plain_result("用法：/梗投稿 状态 <编号前几位>")
                 return
-            rows = self._submission_by_prefix(prefix)
+            rows = await asyncio.to_thread(self._submission_by_prefix, prefix)
             if not rows:
                 yield event.plain_result(f"本地没有编号以「{prefix}」开头的投稿。")
                 return
@@ -6310,7 +6454,7 @@ class MemeWiki(Star):
             review_note = str(data.get("review_note") or "").strip()[:600]
             if record.get("kind") == "video":
                 review_note = self._video_status_note(data)
-            self._submission_update(request_id, new_status, entry_slug, review_note)
+            await asyncio.to_thread(self._submission_update, request_id, new_status, entry_slug, review_note)
             label = self._status_label(new_status)
             lines = [
                 f"编号 {self._short_id(request_id)}《{record.get('title')}》：{label}",
@@ -6331,7 +6475,7 @@ class MemeWiki(Star):
                 lines.append("这条已结束；需要的话重新提交。")
             yield event.plain_result("\n".join(lines))
             return
-        rows = self._submission_recent(10)
+        rows = await asyncio.to_thread(self._submission_recent, 10)
         if not rows:
             yield event.plain_result(
                 "还没有投稿记录。发 /梗上传 <标题>=<正文> 试一条（进人工审核）。"
@@ -6355,7 +6499,12 @@ class MemeWiki(Star):
     # ---------------- P3 猜梗 ----------------
 
     def _guess_on(self, scope: str) -> bool:
-        return self._truthy(self._setting(scope, "guess", True), True)
+        value = self._group_setting(scope, "guess", None)
+        if value is None:
+            value = self._state.get("guess")
+        if value is None:
+            value = self._cfg("guess_enable", True)
+        return self._truthy(value, True)
 
     def _guess_seconds(self) -> int:
         try:
@@ -6433,6 +6582,8 @@ class MemeWiki(Star):
 
     async def _guess_on_message(self, event: AstrMessageEvent) -> None:
         """局内只认 @bot 的作答；普通群聊、已匹配命令继续原路由。"""
+        if getattr(self, "_guess_stopping", False):
+            return
         scope = self._scope_of(event)
         if not scope:
             return
@@ -6590,6 +6741,7 @@ class MemeWiki(Star):
     def _guess_ranking(self, scored: list[dict]) -> list[dict]:
         """一人多个作答取最高分；手速只给最早拿到 ≥2 分的人，且至少两人得分。"""
         by_uid: dict[str, dict] = {}
+        qualified_at: dict[str, tuple[float, int]] = {}
         for item in scored:
             uid = str(item.get("uid") or "")
             if not uid:
@@ -6597,14 +6749,15 @@ class MemeWiki(Star):
             best = by_uid.get(uid)
             if best is None or item["score"] > best["score"]:
                 by_uid[uid] = dict(item)
-        eligible = [item for item in by_uid.values() if item["score"] >= 2]
-        bonus_ok = len([item for item in by_uid.values() if item["score"] >= 1]) >= 2
-        fastest = min(eligible, key=lambda item: (item["ts"], item["seq"])) if eligible else None
+            if item["score"] >= 2:
+                stamp = (item["ts"], item["seq"])
+                if uid not in qualified_at or stamp < qualified_at[uid]:
+                    qualified_at[uid] = stamp
+        bonus_ok = sum(item["score"] >= 1 for item in by_uid.values()) >= 2
+        fastest = min(qualified_at, key=qualified_at.__getitem__) if bonus_ok and qualified_at else None
         ranked: list[dict] = []
-        for item in by_uid.values():
-            total = int(item["score"]) + (
-                1 if bonus_ok and fastest is not None and item is fastest else 0
-            )
+        for uid, item in by_uid.items():
+            total = int(item["score"]) + (1 if uid == fastest else 0)
             ranked.append({**item, "total": total})
         ranked.sort(key=lambda item: (-item["total"], item["ts"], item["seq"]))
         return ranked
@@ -6756,7 +6909,7 @@ class MemeWiki(Star):
             # 空局只公布答案，不构造参赛人、不调用判分或保存积分。
             scored = await self._judge_round(data, answers) if answers else []
             ranked = self._guess_ranking(scored) if answers else []
-            spec, text = self._guess_result_spec(data, scored, ranked)
+            spec, text = await asyncio.to_thread(self._guess_result_spec, data, scored, ranked)
             async for result in self._rich(event, spec, text, "quiz_result"):
                 await self._guess_send(state, result)
             if ranked:
@@ -6773,6 +6926,8 @@ class MemeWiki(Star):
     @filter.command("猜梗")
     async def guess_cmd(self, event: AstrMessageEvent, arg: str = ""):
         """开一局猜梗；群里开局，管理员可开关。"""
+        if getattr(self, "_guess_stopping", False):
+            return
         scope = self._scope_of(event)
         raw = re.sub(r"^/?猜梗\s*", "", (event.message_str or "").strip()).strip()
         if not scope:
@@ -6827,8 +6982,10 @@ class MemeWiki(Star):
         finally:
             if self._guess.get(scope) is reservation:
                 self._guess.pop(scope, None)
+        if getattr(self, "_guess_stopping", False):
+            return
         if not data:
-            yield event.plain_result("抽不到题，可能词库还没同步，发 /梗同步 更新一下。")
+            yield event.plain_result("抽不到题，可能词库还没同步，请管理员在 WebUI 梗百科面板的「同步」页更新词库。")
             return
         seconds = self._guess_seconds()
         starter_uid, _ = self._sender_identity(event)
@@ -6849,14 +7006,21 @@ class MemeWiki(Star):
         try:
             spec, text = self._guess_quiz_spec(data, seconds)
             async for item in self._rich(event, spec, text, "quiz"):
+                if self._guess.get(scope) is not state or getattr(self, "_guess_stopping", False):
+                    return
                 yield item
+            if self._guess.get(scope) is not state or getattr(self, "_guess_stopping", False):
+                return
             # 渲染/发送题面不占答题时间，也不能在题面前公布答案。
             state["deadline"] = time.monotonic() + seconds
             state["starting"] = False
             recent = self._guess_recent.setdefault(scope, deque(maxlen=20))
             recent.append(str(data.get("title") or ""))
             rounds.append(now)
-            state["task"] = asyncio.create_task(self._guess_finish(scope))
+            task = state["task"] = asyncio.create_task(self._guess_finish(scope))
+            tasks = self.__dict__.setdefault("_guess_tasks", set())
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
             ready = True
         finally:
             if not ready and self._guess.get(scope) is state:
@@ -6908,17 +7072,9 @@ class MemeWiki(Star):
             if not uid:
                 yield event.plain_result("识别不到你的身份，换个号再试。")
                 return
-            conn = self._community()
-            try:
-                cur = conn.execute(
-                    "DELETE FROM guess_score WHERE scope = ? AND uid = ?",
-                    (scope, self._guess_hash(scope, uid)),
-                )
-                conn.commit()
-            finally:
-                conn.close()
+            removed = await asyncio.to_thread(self._guess_score_delete, scope, uid)
             yield event.plain_result(
-                "已清除你的猜梗积分。" if cur.rowcount else "你还没在这个群玩过猜梗。"
+                "已清除你的猜梗积分。" if removed else "你还没在这个群玩过猜梗。"
             )
             return
         rows = await asyncio.to_thread(self._guess_top, scope, 10)
@@ -6949,6 +7105,12 @@ class MemeWiki(Star):
         async def guess_watch(self, event: AstrMessageEvent):
             await self._guess_on_message(event)
 
+    def _guess_score_delete(self, scope: str, uid: str) -> bool:
+        with contextlib.closing(self._community()) as conn, conn:
+            cur = conn.execute("DELETE FROM guess_score WHERE scope=? AND uid=?",
+                               (scope, self._guess_hash(scope, uid)))
+            return cur.rowcount > 0
+
     # ---------------- 检索存档 ----------------
 
     @filter.command("梗档案", alias={"梗档案列表"})
@@ -6968,7 +7130,8 @@ class MemeWiki(Star):
                 # QQ 同一消息重复投递复用同一事务回执，避免重排后误删下一条。
                 message_id = str(getattr(getattr(event, "message_obj", None), "message_id", "") or "")
                 request_id = json.dumps([scope, uid, message_id, raw], ensure_ascii=False) if message_id else ""
-                removed = self._archive_delete([selector], by_name=by_name, request_id=request_id)
+                removed = await asyncio.to_thread(self._archive_delete, [selector],
+                                                  by_name=by_name, request_id=request_id)
                 yield event.plain_result(f"已移入回收站 {len(removed)} 条。剩余编号重新连续排列；回收站词不再联网或 LLM 整理。")
             except (ValueError, sqlite3.Error) as exc:
                 yield event.plain_result(f"删除失败：{exc}")
@@ -6984,7 +7147,9 @@ class MemeWiki(Star):
             target = target.strip()
             by_name = target.startswith("按名 ")
             try:
-                term = self._archive_resolve(target[3:].strip() if by_name else target, by_name=by_name)["term"]
+                entry = await asyncio.to_thread(self._archive_resolve,
+                                                target[3:].strip() if by_name else target, by_name=by_name)
+                term = entry["term"]
             except ValueError as exc:
                 yield event.plain_result(str(exc))
                 return
@@ -7010,14 +7175,17 @@ class MemeWiki(Star):
                 if raw in ("确认", "confirm", "清空 确认"):
                     yield event.plain_result("没有待确认的清空操作（或已超过 30 秒）。")
                     return
-                self._pending_confirm[key] = (time.time()+30, "archive_clear")
+                now = time.time()
+                self._pending_confirm[key] = (now + 30, "archive_clear")
+                if len(self._pending_confirm) > self._PENDING_CONFIRM_MAX:
+                    _prune_timed_cache(self._pending_confirm, now, self._PENDING_CONFIRM_MAX)
                 yield event.plain_result("将把全部梗档案移入回收站，永久停止这些词的联网和 LLM 整理。30 秒内再次发送 /梗档案 清空 确认。")
                 return
             if raw not in ("确认", "confirm", "清空 确认"):
                 yield event.plain_result("请发送 /梗档案 清空 确认，或等待 30 秒取消。")
                 return
             self._pending_confirm.pop(key, None)
-            removed = self._archive_clear()
+            removed = await asyncio.to_thread(self._archive_clear)
             yield event.plain_result(f"已移入回收站 {removed} 条梗档案。" if removed >= 0 else "清空失败，旧档案保留。")
             return
         if raw.startswith("上传"):
@@ -7049,8 +7217,8 @@ class MemeWiki(Star):
                 yield event.plain_result(str(exc))
                 return
             term = str(entry["term"])
-            material = self._archive_material(term) or {}
-            if self._recycled(term) or not material:
+            material = await asyncio.to_thread(self._archive_material, term) or {}
+            if await asyncio.to_thread(self._recycled, term) or not material:
                 yield event.plain_result(f"「{term}」已回收，不能投稿。")
                 return
             body = str(material.get("hint") or entry["hint"] or "").strip()
@@ -7092,7 +7260,8 @@ class MemeWiki(Star):
         if not is_page:
             by_name = raw.startswith("按名 ")
             try:
-                entry = self._archive_resolve(raw[3:].strip() if by_name else raw, by_name=by_name)
+                entry, material = await asyncio.to_thread(self._archive_item,
+                                                          raw[3:].strip() if by_name else raw, by_name=by_name)
             except ValueError as exc:
                 yield event.plain_result(str(exc))
                 return
@@ -7100,7 +7269,7 @@ class MemeWiki(Star):
                 yield event.plain_result(f"「{entry['term']}」当时没搜到结果。")
                 return
             sections = self._split_sections(entry["hint"])
-            material = self._archive_material(entry["term"]) or {}
+            material = material or {}
             data = {"title":entry["term"], "tags":["梗档案"],
                     "origin":sections.get("origin", ""), "usage":sections.get("usage") or entry["hint"],
                     "other":"", "extra":[], "slug":"", "source":{},
@@ -7122,7 +7291,7 @@ class MemeWiki(Star):
                     for it in payload["items"]]},
                     {"type":"note", "text":"翻页：/梗档案 翻页 2；详情：/梗档案 2 或词名；数字词名：/梗档案 按名 666"},
                     {"type":"note", "text":"编号最早入库=1（并列按词键），删除后重排；管理员：/梗档案 删除 编号或词；数字名称用 删除 按名 666"}],
-                "footer":"梗百科 v2.0.1 · 梗档案"}
+                "footer":"梗百科 v2.1.0 · 梗档案"}
         self._metric("lookup.cmd")
         async for item in self._rich(event, spec, self._spec_to_text(spec), "archive"):
             yield item
@@ -7253,7 +7422,7 @@ class MemeWiki(Star):
                     continue  # 外层已经有同名小标题，正文里重复的不再画
                 if kind == "li":
                     line = "· " + line
-                # 正文不再做行内加粗（主人要求）：只去掉 ** 标记，按普通文字折行。
+                # 正文不做行内加粗：只去掉 ** 标记，按普通文字折行。
                 line = "".join(seg for seg, _bold in _md_inline_runs(line))
                 lines = wrap(line, font_body, inner)
                 if not lines:
@@ -7394,8 +7563,7 @@ class MemeWiki(Star):
     # 明显是闲聊/问状态的整句，别当梗去查（线上高频误报词）
     _CHAT_PHRASES = {
         "我是谁", "错了", "情绪", "接下一句", "你也学一个", "今天看什么", "到底多少了",
-        "搜出来了吗", "来点贴吧评价", "都是同龄人", "你同事", "道德这么高",
-        "这是谁的手臂", "比我能串", "宝宝你醒了", "中国人能不能飞", "你现在什么人格",
+        "搜出来了吗",
     }
     # 带这些成分的多半是整句想问句，不是词条
     _SENTENCE_WORDS = re.compile(
@@ -7405,7 +7573,7 @@ class MemeWiki(Star):
         "在吗", "在不在", "哈哈", "哈哈哈", "笑死", "好的", "好吧", "晚安", "早安",
         "睡觉", "吃饭", "干嘛", "没事", "收到", "谢谢", "好耶", "草", "典", "乐",
     }
-    _WAKE_WORDS = ("小鲸鱼", "大鲸鱼", "大肥鲸", "小肥鲸", "大肥鱼", "奶鱼", "鲸鱼", "deepseek", "ds")
+    _WAKE_WORDS = ()
     # 带这些成分的多半是「你/我」开头的整句，不是词条
     _PRONOUN_WORDS = ("自己", "你们", "我们", "他们", "她们", "咱们", "大家", "别人")
     # 明显是操作/闲聊请求的动词。它们可能很短，却不是梗词条；过去会把
@@ -7463,8 +7631,7 @@ class MemeWiki(Star):
     # 1.7.3 把它们写成类属性，全进程共用一个 dict，既没有上限也从不清理。
 
     # 首尾这些字符一律不算词的一部分。过去只在“剥掉唤醒词”那条分支里 strip，
-    # 导致「飞八分钱。」能触发、「奶鱼 飞八分钱」也能触发，而「飞八分钱。」不带唤醒词
-    # 时 `_BARE_PATTERN` 直接被句号挡掉——同一个词能不能查全看有没有喊名字，纯属漏洞。
+    # 导致同一个词能否命中取决于有没有唤醒词；统一去掉首尾标点。
     _EDGE_CHARS = " \t\r\n，,。.！!？?:：；;、~～…\"'“”‘’「」『』（）()[]【】{}<>《》"
 
     # 开头的 @提及：1.7.3 用 `^(@\S+\s*)+`，\S+ 是贪婪的，「@小明什么梗」这种没有空格的
@@ -7482,9 +7649,23 @@ class MemeWiki(Star):
             t = t[1:].lstrip()
         return t
 
+    def _wake_words(self) -> tuple[str, ...]:
+        words = self._WAKE_WORDS  # 非空时优先使用显式覆盖（如单测）。
+        if not words:
+            try:
+                words = self.context.get_config().get("wake_prefix", ())
+            except Exception:  # noqa: BLE001
+                return ()
+        if isinstance(words, str):
+            words = (words,)
+        if not isinstance(words, (list, tuple)):
+            return ()
+        prefixes = (w.strip() for w in words if isinstance(w, str) and any(c.isalnum() for c in w))
+        return tuple(sorted(prefixes, key=len, reverse=True))
+
     def _clean_text(self, text: str) -> str:
         t = self._strip_mentions(text)
-        for w in self._WAKE_WORDS:                  # 去掉唤醒词
+        for w in self._wake_words():
             if not t.startswith(w):
                 continue
             rest = t[len(w):]
@@ -7727,7 +7908,7 @@ class MemeWiki(Star):
 
     async def _search_fallback(self, event: AstrMessageEvent, query: str) -> str:
         """只用 AstrBot 已配置的搜索；插件自己不再维护 key。"""
-        if self._recycled(query) or not self._allow_plugin_search(self._search_mode()):
+        if await self._recycled_async(query) or not self._allow_plugin_search(self._search_mode()):
             return ""
         text = await self._astrbot_search(event, query)
         if text:
@@ -7754,7 +7935,8 @@ class MemeWiki(Star):
     def _save_state(self) -> None:
         try:
             # 1.7.3 直接 write_text：写到一半断电/被杀会留下半截 JSON，下次启动全丢。
-            _write_text(self._state_path, json.dumps(self._state, ensure_ascii=False, indent=2))
+            with self._state_write_lock:
+                _write_text(self._state_path, json.dumps(self._state, ensure_ascii=False, indent=2))
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 保存开关状态失败: {exc}")
 
@@ -7809,10 +7991,6 @@ class MemeWiki(Star):
 
     def _write_credentials(self, data: dict) -> None:
         _write_text(self._credentials_path, json.dumps(data, ensure_ascii=False, indent=2))
-        try:
-            os.chmod(_fs_path(self._credentials_path), 0o600)
-        except OSError:
-            pass
 
     def _mark_token_invalid(self) -> None:
         data = self._read_credentials()
@@ -7876,6 +8054,13 @@ class MemeWiki(Star):
 
     # ---- 凭证与站方接口 ----
 
+    def _terms_recycled(self, terms: tuple[str, ...]) -> bool:
+        try:
+            return any(self._recycled(term) for term in terms if term)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            logger.warning(f"[memewiki] 回收站读取失败，本次不外调: {exc}")
+            return True
+
     async def _wiki_request(
         self,
         method: str,
@@ -7887,48 +8072,78 @@ class MemeWiki(Star):
         idem: str = "",
         timeout: float = 10.0,
         terms: tuple[str, ...] = (),
+        archive_version: tuple[str, str] | None = None,
     ) -> tuple[int, dict]:
-        """调站方接口，返回 (HTTP 状态, JSON)。网络异常返回 (0, {...})。"""
+        """调站方接口；本地 recycle_blocked 表示请求确定未发出（或 GET 结果已丢弃）。"""
         url = WIKI_ORIGIN + path
         headers = {"User-Agent": UA, "Accept": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
         if idem:
             headers["Idempotency-Key"] = idem
-        session = await self._get_session()
-        for attempt in range(2):
+        is_post = method == "POST"
+        blocked = "词条已回收或删除/同步锁忙，本次未请求"
+
+        def check_before_request() -> str:
+            if self._terms_recycled(terms):
+                return blocked
+            if not is_post:
+                return ""
+            # 最终提交只在短锁内放行；退出文件锁后发起请求，不持锁等待网络。
             try:
                 with self._term_permit(*terms) as allowed:
                     if not allowed:
-                        return 0, {"error": "词条已回收或删除/同步锁忙，本次未请求", "recycle_blocked": True}
-                    async with session.request(
-                        method,
-                        url,
-                        json=payload,
-                        params=params,
-                        headers=headers,
-                        timeout=aiohttp.ClientTimeout(total=timeout),
-                    ) as resp:
-                        text = await resp.text()
-                        data: dict = {}
-                        if text:
-                            try:
-                                parsed = json.loads(text)
-                            except ValueError:
-                                data = {"raw": text[:300]}
-                            else:
-                                data = parsed if isinstance(parsed, dict) else {"raw": parsed}
-                        status = resp.status
-                # 退避不持许可；下一次真实 HTTP 尝试重新检查 target/slug。
-                if status >= 500 and attempt == 0:
-                    await asyncio.sleep(0.5)
-                    continue
-                return status, data
+                        return blocked
+                    if archive_version is not None:
+                        term, version = archive_version
+                        material = self._archive_material(term)
+                        if not material or material["version"] != version:
+                            return "档案已回收或更新，本次未提交审核"
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                logger.warning(f"[memewiki] 投稿许可不可用: {exc}")
+                return blocked
+            return ""
+
+        if terms and await asyncio.to_thread(self._terms_recycled, terms):
+            return 0, {"error": blocked, "recycle_blocked": True}
+        session = await self._get_session()
+        previous = None
+        for attempt in range(2):
+            if terms:
+                denied = await asyncio.to_thread(check_before_request)
+                if denied:
+                    # 首次 POST 若已尝试，后一次被拦也不能声称「未发送」。
+                    if is_post and previous is not None:
+                        return previous
+                    return 0, {"error": denied, "recycle_blocked": True}
+            try:
+                async with session.request(
+                    method,
+                    url,
+                    json=payload,
+                    params=params,
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=timeout),
+                ) as resp:
+                    text = await resp.text()
+                    data: dict = {}
+                    if text:
+                        try:
+                            parsed = json.loads(text)
+                        except ValueError:
+                            data = {"raw": text[:300]}
+                        else:
+                            data = parsed if isinstance(parsed, dict) else {"raw": parsed}
+                            data.pop("recycle_blocked", None)  # 该标记只能由本地门禁发出。
+                    status = resp.status
             except Exception as exc:  # noqa: BLE001
-                if attempt == 0:
-                    await asyncio.sleep(0.5)
-                    continue
-                return 0, {"error": f"{type(exc).__name__}: {exc}"}
+                status, data = 0, {"error": f"{type(exc).__name__}: {exc}"}
+            if not is_post and terms and await asyncio.to_thread(self._terms_recycled, terms):
+                return 0, {"error": blocked, "recycle_blocked": True}
+            if attempt == 1 or 0 < status < 500:
+                return status, data
+            previous = status, data
+            await asyncio.sleep(0.5)
         return 0, {"error": "请求失败"}
 
     async def _public_lookup(self, title: str) -> tuple[str, dict | None]:
@@ -7938,7 +8153,7 @@ class MemeWiki(Star):
         调用方必须放弃上传——宁可让人再发一次，也不赌出一个重复词条。
         """
         status, data = await self._external_for_term(title, lambda: self._wiki_request(
-            "GET", PUBLIC_MEMES_PATH, params={"q": title, "limit": 5}, timeout=8.0
+            "GET", PUBLIC_MEMES_PATH, params={"q": title, "limit": 5}, timeout=8.0, terms=(title,)
         ), (0, {}))
         if status == 0:
             return "error", None
@@ -7954,62 +8169,58 @@ class MemeWiki(Star):
     # ---- 本地投稿库 ----
 
     def _submissions_conn(self):
-        self._data_dir.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self._submissions_path), timeout=5)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS submissions (
-                    request_id TEXT PRIMARY KEY,
-                    idem_key   TEXT NOT NULL,
-                    kind       TEXT NOT NULL,
-                    title      TEXT NOT NULL,
-                    scope      TEXT NOT NULL,
-                    status     TEXT NOT NULL,
-                    entry_slug TEXT NOT NULL DEFAULT '',
-                    review_note TEXT NOT NULL DEFAULT '',
-                    content_md TEXT NOT NULL DEFAULT '',
-                    source     TEXT NOT NULL DEFAULT 'command',
-                    created_at REAL NOT NULL,
-                    checked_at REAL NOT NULL DEFAULT 0
-                );
-                CREATE TABLE IF NOT EXISTS video_operations (
-                    video TEXT PRIMARY KEY, idem_key TEXT NOT NULL, reason TEXT NOT NULL,
-                    scope TEXT NOT NULL, uid TEXT NOT NULL, request_id TEXT NOT NULL DEFAULT '',
-                    status TEXT NOT NULL DEFAULT 'pending', created_at REAL NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS quota (
-                    kind TEXT NOT NULL,
-                    ts   REAL NOT NULL,
-                    uid  TEXT NOT NULL DEFAULT ''
-                );
-                CREATE INDEX IF NOT EXISTS idx_submissions_created
-                    ON submissions(created_at);
-                CREATE INDEX IF NOT EXISTS idx_quota_ts ON quota(ts);
-                """
+        return self._store_conn(self._submissions_path, self._init_submissions_schema, row_factory=sqlite3.Row)
+
+    @staticmethod
+    def _init_submissions_schema(conn: sqlite3.Connection) -> None:
+        conn.executescript(
+            """
+            BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS submissions (
+                request_id TEXT PRIMARY KEY,
+                idem_key   TEXT NOT NULL,
+                kind       TEXT NOT NULL,
+                title      TEXT NOT NULL,
+                scope      TEXT NOT NULL,
+                status     TEXT NOT NULL,
+                entry_slug TEXT NOT NULL DEFAULT '',
+                review_note TEXT NOT NULL DEFAULT '',
+                content_md TEXT NOT NULL DEFAULT '',
+                source     TEXT NOT NULL DEFAULT 'command',
+                created_at REAL NOT NULL,
+                checked_at REAL NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS video_operations (
+                video TEXT PRIMARY KEY, idem_key TEXT NOT NULL, reason TEXT NOT NULL,
+                scope TEXT NOT NULL, uid TEXT NOT NULL, request_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending', created_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS quota (
+                kind TEXT NOT NULL,
+                ts   REAL NOT NULL,
+                uid  TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_submissions_created
+                ON submissions(created_at);
+            CREATE INDEX IF NOT EXISTS idx_quota_ts ON quota(ts);
+            """
+        )
+        cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(quota)")}
+        if "uid" not in cols:
+            conn.execute("ALTER TABLE quota ADD COLUMN uid TEXT NOT NULL DEFAULT ''")
+        sub_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(submissions)")}
+        if "source" not in sub_cols:
+            conn.execute(
+                "ALTER TABLE submissions ADD COLUMN source TEXT NOT NULL DEFAULT 'command'"
             )
-            cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(quota)")}
-            if "uid" not in cols:
-                conn.execute("ALTER TABLE quota ADD COLUMN uid TEXT NOT NULL DEFAULT ''")
-            sub_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(submissions)")}
-            if "source" not in sub_cols:
-                conn.execute(
-                    "ALTER TABLE submissions ADD COLUMN source TEXT NOT NULL DEFAULT 'command'"
-                )
-            if "review_note" not in sub_cols:
-                conn.execute(
-                    "ALTER TABLE submissions ADD COLUMN review_note TEXT NOT NULL DEFAULT ''"
-                )
-            if "content_md" not in sub_cols:
-                conn.execute(
-                    "ALTER TABLE submissions ADD COLUMN content_md TEXT NOT NULL DEFAULT ''"
-                )
-        except sqlite3.Error as exc:  # noqa: BLE001
-            logger.warning(f"[memewiki] 初始化投稿库失败: {exc}")
-        return conn
+        if "review_note" not in sub_cols:
+            conn.execute(
+                "ALTER TABLE submissions ADD COLUMN review_note TEXT NOT NULL DEFAULT ''"
+            )
+        if "content_md" not in sub_cols:
+            conn.execute(
+                "ALTER TABLE submissions ADD COLUMN content_md TEXT NOT NULL DEFAULT ''"
+            )
 
     def _submission_find_idem(self, idem: str) -> dict | None:
         if not idem:
@@ -8124,7 +8335,7 @@ class MemeWiki(Star):
     def _submission_prune_synced(self) -> int:
         """词库更新成功后，只删「已确认进站」的投稿记录。
 
-        主人要求：上传的梗先在本地留着，等下一次词库更新证明站上真的收录了再删。
+        上传的梗先在本地留着，等下一次词库更新确认站上已收录再删。
         判据是更新后的 memes 表：
         - `create`：标题已出现在词库 → 收录成功，删记录；
         - `alias` / `keyword`：状态为 approved 且 entry_slug 已在词库 → 删记录。
@@ -8234,11 +8445,22 @@ class MemeWiki(Star):
         keywords=None,
     ) -> tuple[dict, int]:
         """新词条投稿的共用核心：档案门禁、查重、站方回执只此一份。"""
-        material = self._archive_material(archive_term) if archive_term else None
-        if archive_term and (
-            self._recycled(archive_term) or not material or material["version"] != version
-        ):
-            return {"status": "error", "message": "档案已回收或更新，请重新打开后投稿"}, 409
+        terms = (archive_term, title)
+
+        def checked_material() -> tuple[bool, dict | None]:
+            if self._terms_recycled(terms):
+                return False, None
+            if not archive_term:
+                return True, None
+            material = self._archive_material(archive_term)
+            return bool(material and material["version"] == version), material
+
+        conflict = (
+            "档案已回收或更新，请重新打开后投稿" if archive_term else "词条已回收，本次未提交审核"
+        )
+        allowed, material = await asyncio.to_thread(checked_material)
+        if not allowed:
+            return {"status": "error", "message": conflict}, 409
         try:
             picked_tags = metadata_values(
                 tags if tags is not None else (material["tags"] if material else []), "标签"
@@ -8255,7 +8477,7 @@ class MemeWiki(Star):
         blocked = self._require_contrib(scope)
         if blocked:
             return {"status": "error", "message": blocked}, 400
-        quota = self._contrib_quota_block(quota_uid)
+        quota = await asyncio.to_thread(self._contrib_quota_block, quota_uid)
         if quota:
             return {"status": "error", "message": quota}, 429
         hit = await asyncio.to_thread(self._local_match, title, scope)
@@ -8267,10 +8489,9 @@ class MemeWiki(Star):
             )
         else:
             state, item = await self._public_lookup(title)
-        if archive_term:
-            current = self._archive_material(archive_term)
-            if self._recycled(archive_term) or not current or current["version"] != version:
-                return {"status": "error", "message": "档案已回收或更新，本次未提交审核"}, 409
+        allowed, _ = await asyncio.to_thread(checked_material)
+        if not allowed:
+            return {"status": "error", "message": conflict}, 409
         if state == "hit":
             slug = str(item.get("slug") or "") if isinstance(item, dict) else ""
             if slug:
@@ -8306,8 +8527,12 @@ class MemeWiki(Star):
             token=token,
             idem=idem,
             timeout=15.0,
-            terms=(archive_term, title),
+            terms=terms,
+            archive_version=(archive_term, version) if archive_term else None,
         )
+        if resp.get("recycle_blocked"):
+            message = str(resp.get("error") or "词条已回收或删除/同步锁忙，本次未提交审核")
+            return {"status": "error", "message": message}, 409
         if status in (401, 403):
             self._mark_token_invalid()
             return {"status": "error", "message": "投稿凭证失效"}, 401
@@ -8319,10 +8544,11 @@ class MemeWiki(Star):
             request_id = str(resp.get("request_id") or "")
             duplicate = bool(resp.get("duplicate"))
             if duplicate:
-                old = self._submission_find_idem(idem)
+                old = await asyncio.to_thread(self._submission_find_idem, idem)
                 if old:
                     request_id = str(old.get("request_id") or request_id)
-            self._submission_add(
+            await asyncio.to_thread(
+                self._submission_add,
                 request_id,
                 idem,
                 "create",
@@ -8332,7 +8558,7 @@ class MemeWiki(Star):
                 source=source,
                 content_md=body,
             )
-            self._quota_add("create", quota_uid)
+            await asyncio.to_thread(self._quota_add, "create", quota_uid)
             return {
                 "status": "ok",
                 "request_id": request_id,
@@ -8344,6 +8570,68 @@ class MemeWiki(Star):
             return {"status": "error", "message": "站方暂时不可用，这次没提交成功"}, 502
         message = str(resp.get("detail") or resp.get("message") or "").strip()
         return {"status": "error", "message": message or f"站方返回 {status}"}, 400
+
+    def _video_prepare(self, video: str, reason: str, scope: str, uid: str) -> tuple[dict | None, int | None, str]:
+        """持久化一个新幂等操作及其配额；重试原操作不再预占。"""
+        with contextlib.closing(self._submissions_conn()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM video_operations WHERE video=?", (video,)).fetchone()
+            if row:
+                return dict(row), None, ""
+            quota = self._contrib_quota_block(uid)
+            if quota:
+                return None, None, quota
+            now = time.time()
+            count = conn.execute(
+                "SELECT COUNT(*) FROM video_operations WHERE created_at>=?", (now - 86400,)
+            ).fetchone()[0]
+            if count >= 20:
+                return None, None, "视频投稿本地24小时上限20条（含受理未知的保留操作），稍后再试"
+            idem = hashlib.sha256(os.urandom(16)).hexdigest()[:40]
+            conn.execute(
+                "INSERT INTO video_operations(video,reason,scope,uid,idem_key,created_at) VALUES(?,?,?,?,?,?)",
+                (video, reason, scope, uid, idem, now),
+            )
+            quota_rowid = conn.execute(
+                "INSERT INTO quota(kind,ts,uid) VALUES('video',?,?)", (now, uid)
+            ).lastrowid
+            op = {"video": video, "reason": reason, "scope": scope, "uid": uid, "idem_key": idem,
+                  "created_at": now, "request_id": "", "status": "pending"}
+            return op, quota_rowid, ""
+
+    def _video_drop_unissued(self, op: dict, quota_rowid: int) -> None:
+        """仅回滚由本次调用新建且确定未发出的操作及其对应额度。"""
+        with contextlib.closing(self._submissions_conn()) as conn, conn:
+            removed = conn.execute(
+                "DELETE FROM video_operations WHERE video=? AND idem_key=? AND status='pending' AND request_id=''",
+                (op["video"], op["idem_key"]),
+            ).rowcount
+            if removed:
+                conn.execute(
+                    "DELETE FROM quota WHERE rowid=? AND kind='video' AND ts=? AND uid=?",
+                    (quota_rowid, op["created_at"], op["uid"]),
+                )
+
+    def _video_record_receipt(self, op: dict, rid: str, source: str) -> None:
+        """接受回执与操作状态在同一事务写入；无受理编号的明确拒绝仅标记操作。"""
+        with contextlib.closing(self._submissions_conn()) as conn, conn:
+            if not rid:
+                conn.execute(
+                    "UPDATE video_operations SET status='blocked' WHERE video=? AND idem_key=? AND status='pending'",
+                    (op["video"], op["idem_key"]),
+                )
+                return
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "INSERT OR IGNORE INTO submissions(request_id,idem_key,kind,title,scope,status,source,content_md,created_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                (rid, op["idem_key"], "video", op["video"], op["scope"], "queued", source,
+                 json.dumps({"video": op["video"], "reason": op["reason"]}, ensure_ascii=False), time.time()),
+            )
+            conn.execute(
+                "UPDATE video_operations SET request_id=?,status='queued' WHERE video=? AND idem_key=?",
+                (rid, op["video"], op["idem_key"]),
+            )
 
     async def _submit_video(self, video: str, reason: str, scope: str, uid: str, source: str) -> tuple[dict, int]:
         """一次显式投稿的key/body先落盘；未知受理状态只用原请求重试。"""
@@ -8359,49 +8647,41 @@ class MemeWiki(Star):
             video = match.group(1)
         if not 1 <= len(reason) <= 2000:
             return {"status":"error", "message":"提交理由须为 1–2000 字"}, 400
-        if self._recycled(video):
+        if await asyncio.to_thread(self._terms_recycled, (video,)):
             return {"status":"error", "message":"该视频关联档案已回收，本次不提交"}, 409
         lock = getattr(self, "_video_submit_lock", None)
         if lock is None:
             self._video_submit_lock = lock = asyncio.Lock()
         async with lock:
-            with contextlib.closing(self._submissions_conn()) as conn, conn:
-                conn.execute("BEGIN IMMEDIATE")
-                row = conn.execute("SELECT * FROM video_operations WHERE video=?", (video,)).fetchone()
-                if row:
-                    op = dict(row)
-                    if op["request_id"]:
-                        short = self._short_id(op["request_id"])
-                        return {"status":"ok", "duplicate":True, "request_id":op["request_id"], "short_id":short,
-                                "message":f"该BV已经提交（编号 {short}），不重复投递。跟进：/梗投稿 状态 {short}"}, 200
-                    if op["status"] != "pending":
-                        return {"status":"error", "message":"该BV上次被站方拒绝或冲突，本地保留记录，请先核查；不强制重跑。"}, 409
-                    # 相同BV重试忽略新理由，绝不变更原body或幂等键。
-                else:
-                    quota = self._contrib_quota_block(uid)
-                    if quota:
-                        return {"status":"error", "message":quota}, 429
-                    count = conn.execute("SELECT COUNT(*) FROM video_operations WHERE created_at>=?", (time.time()-86400,)).fetchone()[0]
-                    if count >= 20:
-                        return {"status":"error", "message":"视频投稿本地24小时上限20条（含受理未知的保留操作），稍后再试"}, 429
-                    op = {"video":video, "reason":reason, "scope":scope, "uid":uid,
-                          "idem_key":hashlib.sha256(os.urandom(16)).hexdigest()[:40]}
-                    conn.execute("INSERT INTO video_operations(video,reason,scope,uid,idem_key,created_at) VALUES(?,?,?,?,?,?)",
-                                 (video,reason,scope,uid,op["idem_key"],time.time()))
-                    # 保守预占额度：网络丢回执也不重复记账或绕过额度。
-                    conn.execute("INSERT INTO quota(kind,ts,uid) VALUES('video',?,?)", (time.time(),uid))
+            # 工作线程不能被 CancelledError 中断；若还未提交就取消，收完预占再回滚。
+            reserve = asyncio.create_task(asyncio.to_thread(self._video_prepare, video, reason, scope, uid))
+            try:
+                op, quota_rowid, quota = await asyncio.shield(reserve)
+            except asyncio.CancelledError:
+                op, quota_rowid, _ = await reserve
+                if op is not None and quota_rowid is not None:
+                    await asyncio.to_thread(self._video_drop_unissued, op, quota_rowid)
+                raise
+            if op is None:
+                return {"status":"error", "message":quota}, 429
+            if op["request_id"]:
+                short = self._short_id(op["request_id"])
+                return {"status":"ok", "duplicate":True, "request_id":op["request_id"], "short_id":short,
+                        "message":f"该BV已经提交（编号 {short}），不重复投递。跟进：/梗投稿 状态 {short}"}, 200
+            if op["status"] != "pending":
+                return {"status":"error", "message":"该BV上次被站方拒绝或冲突，本地保留记录，请先核查；不强制重跑。"}, 409
+            # 相同BV重试忽略新理由，绝不变更原body或幂等键。
             token = str(self._read_credentials().get("token") or "")
             code, data = await self._wiki_request("POST", INTEGRATION_VIDEO_PATH,
                         {"video":op["video"], "reason":op["reason"]}, token=token, idem=op["idem_key"],
                         timeout=15.0, terms=(video,))
+            if data.get("recycle_blocked"):
+                if quota_rowid is not None:
+                    await asyncio.to_thread(self._video_drop_unissued, op, quota_rowid)
+                return {"status":"error", "message":"该视频关联档案已回收或删除/同步锁忙，本次未提交"}, 409
             if code == 202 and str(data.get("request_id") or ""):
                 rid = str(data["request_id"])
-                with contextlib.closing(self._submissions_conn()) as conn, conn:
-                    conn.execute("BEGIN IMMEDIATE")
-                    conn.execute("INSERT OR IGNORE INTO submissions(request_id,idem_key,kind,title,scope,status,source,content_md,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                                 (rid,op["idem_key"],"video",video,op["scope"],"queued",source,
-                                  json.dumps({"video":op["video"], "reason":op["reason"]}, ensure_ascii=False),time.time()))
-                    conn.execute("UPDATE video_operations SET request_id=?,status='queued' WHERE video=?", (rid,video))
+                await asyncio.to_thread(self._video_record_receipt, op, rid, source)
                 short = self._short_id(rid)
                 return {"status":"ok", "request_id":rid, "short_id":short, "duplicate":bool(data.get("duplicate")),
                         "message":f"站方已受理BV解析（编号 {short}），不代表生成完成或发布。跟进：/梗投稿 状态 {short}"}, 200
@@ -8413,8 +8693,7 @@ class MemeWiki(Star):
             elif code == 0 or code >= 500 or code == 202:
                 message = "本次受理状态未知，未当作成功；再次提交相同BV将用原key和原理由重试，请勿换入口重复投递。"
             else:
-                with contextlib.closing(self._submissions_conn()) as conn, conn:
-                    conn.execute("UPDATE video_operations SET status='blocked' WHERE video=?", (video,))
+                await asyncio.to_thread(self._video_record_receipt, op, "", source)
                 message = f"站方拒绝或数据冲突（HTTP {code}），未当作成功，不强制重跑。"
             return {"status":"error", "message":message}, (code if code in (401,403,409,429) else 502 if code == 0 or code >= 500 or code == 202 else 400)
 
@@ -8494,15 +8773,20 @@ class MemeWiki(Star):
         """待上传的全局别名：upload.state 缺失按 local 算；群别名不上传。"""
         wanted = {str(t).strip() for t in (targets or []) if str(t).strip()}
         pending: dict[str, list[str]] = {}
-        for alias, value in self._aliases.items():
+        try:
+            path = getattr(self, "_archive_path", None)
+            tombstones = self._recycle_tombstones(path) if path else frozenset()
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning(f"[memewiki] 无法读取待传别名的回收键: {exc}")
+            return pending
+        for alias, value in self._aliases.copy().items():
             entry = self._alias_entry(value)
             target = str(entry.get("target") or "")
-            if not target or entry.get("stale") or self._recycled(target):
+            if (not target or entry.get("stale") or (wanted and target not in wanted)
+                    or not self._recycle_keys(target).isdisjoint(tombstones)):
                 continue
             upload = entry.get("upload") if isinstance(entry.get("upload"), dict) else {}
             if str(upload.get("state") or "local") != "local":
-                continue
-            if wanted and target not in wanted:
                 continue
             pending.setdefault(target, []).append(alias)
         return {target: sorted(aliases) for target, aliases in sorted(pending.items())}
@@ -8680,8 +8964,14 @@ class MemeWiki(Star):
             ordered = sorted(self._hit_cache.items(), key=lambda kv: kv[1][0])
             self._hit_cache = dict(ordered[-300:])
 
+    _CAND_ONLINE_MAX = 256
+    _FEEDBACK_PENDING_MAX = 256
+    _CONTRIB_CONFIRM_MAX = 256
+    _PENDING_CONFIRM_MAX = 256
+    _REPORT_CACHE_MAX = 32
+
     def _cache_sweep(self, now: float) -> None:
-        """三张内存缓存的统一清理：先删过期项，仍然超上限就按过期时间淘汰。
+        """内存缓存的统一清理：先删过期项，仍然超上限就按时间戳淘汰。
 
         1.7.3 这三张表都没有淘汰机制（`_remember_hit` 里那个 400 上限也只是
         「有过期项才清」），一个活跃群里各种稀奇古怪的词刷上几天就会一直涨。
@@ -8707,6 +8997,17 @@ class MemeWiki(Star):
             if len(self._hit_cache) > 400:
                 ordered = sorted(self._hit_cache.items(), key=lambda kv: kv[1][0])
                 self._hit_cache = dict(ordered[-300:])
+        _prune_timed_cache(self._cand_online, now, self._CAND_ONLINE_MAX)
+        _prune_timed_cache(self._feedback_pending, now - self._FEEDBACK_TTL, self._FEEDBACK_PENDING_MAX)
+        _prune_timed_cache(self._contrib_confirm, time.monotonic(), self._CONTRIB_CONFIRM_MAX)
+        _prune_timed_cache(self._pending_confirm, now, self._PENDING_CONFIRM_MAX)
+        if self._report_cache:
+            ttl = self._report_cache_seconds()
+            with self._report_cache_lock:
+                if ttl > 0:
+                    _prune_timed_cache(self._report_cache, now - ttl, self._REPORT_CACHE_MAX)
+                else:
+                    self._report_cache.clear()
 
     # ---------------- 联网结果留档（search_archive.db） ----------------
     #
@@ -8738,9 +9039,59 @@ class MemeWiki(Star):
     def _archive_miss_ttl(self) -> float:
         return self._archive_days(self._cfg("archive_miss_ttl_days", 3), 3.0)
 
+    @staticmethod
+    def _sqlite_file_stamp(path: Path) -> tuple | None:
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            return None
+        return stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+    def _store_conn(self, path: Path, initialize, *, row_factory=None) -> sqlite3.Connection:
+        """WAL 持久化；相同数据库不重复建表，也不为普通 checkpoint 重跑迁移。"""
+        lock = getattr(self, "_db_schema_lock", None)
+        if lock is None:
+            lock = self.__dict__.setdefault("_db_schema_lock", threading.Lock())
+        with lock:
+            schemas = self.__dict__.setdefault("_db_schemas", {})
+            stamp = self._sqlite_file_stamp(path)
+            previous = schemas.get(path)
+            if stamp is None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(path), timeout=5.0)
+            conn.row_factory = row_factory
+            try:
+                conn.execute("PRAGMA synchronous=NORMAL")
+                current = self._sqlite_file_stamp(path)
+                if current is None:
+                    raise sqlite3.OperationalError("database file disappeared while opening")
+                if not previous or stamp is None or previous[0][:2] != current[:2]:
+                    schema_ok = False
+                elif previous[0] == current:
+                    return conn
+                else:
+                    # 文件被写入也会更新 mtime；只有结构变化才迁移，读连接不写数据。
+                    schema_ok = previous[1] == conn.execute("PRAGMA schema_version").fetchone()[0]
+                if not schema_ok:
+                    schemas.pop(path, None)
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    initialize(conn)
+                    conn.commit()
+                version = conn.execute("PRAGMA schema_version").fetchone()[0]
+                final = self._sqlite_file_stamp(path)
+                if final is not None and current[:2] == final[:2]:
+                    schemas[path] = (final, version)
+                return conn
+            except BaseException:
+                conn.close()
+                raise
+
     def _archive_conn(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self._archive_path), timeout=5.0)
-        conn.execute("PRAGMA journal_mode=WAL")
+        return self._store_conn(self._archive_path, self._init_archive_schema)
+
+    @staticmethod
+    def _init_archive_schema(conn: sqlite3.Connection) -> None:
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             "CREATE TABLE IF NOT EXISTS archive ("
             " term TEXT PRIMARY KEY,"          # 归一化后的查询词
@@ -8751,24 +9102,13 @@ class MemeWiki(Star):
             " updated_at REAL NOT NULL,"
             " hits INTEGER NOT NULL DEFAULT 0)"
         )
-        # 2.0 年报要统计「最想问却没查到」：老库没有 searches 列，幂等补上。
-        try:
-            cols = {row[1] for row in conn.execute("PRAGMA table_info(archive)")}
-            if "searches" not in cols:
-                conn.execute(
-                    "ALTER TABLE archive ADD COLUMN searches INTEGER NOT NULL DEFAULT 0"
-                )
-                conn.commit()
-            if "ignored_until" not in cols:
-                # P5 面板「查不到的词」可忽略 30 天：到点前不再用 miss 短路联网。
-                conn.execute(
-                    "ALTER TABLE archive ADD COLUMN ignored_until REAL NOT NULL DEFAULT 0"
-                )
-                conn.commit()
-        except sqlite3.Error as exc:  # noqa: BLE001
-            logger.warning(f"[memewiki] 档案表迁移失败（按旧结构继续）: {exc}")
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(archive)")}
+        if "searches" not in cols:
+            conn.execute("ALTER TABLE archive ADD COLUMN searches INTEGER NOT NULL DEFAULT 0")
+        if "ignored_until" not in cols:
+            conn.execute("ALTER TABLE archive ADD COLUMN ignored_until REAL NOT NULL DEFAULT 0")
         for name in ("raw_hint", "original_source", "material_kind", "tags_json", "keywords_json"):
-            if name not in {r[1] for r in conn.execute("PRAGMA table_info(archive)")}:
+            if name not in cols:
                 conn.execute(f"ALTER TABLE archive ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
         conn.execute("CREATE TABLE IF NOT EXISTS archive_recycle (term TEXT PRIMARY KEY, "
                      "payload TEXT NOT NULL, deleted_at REAL NOT NULL)")
@@ -8777,62 +9117,112 @@ class MemeWiki(Star):
         conn.execute("CREATE TABLE IF NOT EXISTS archive_delete_requests (request_id TEXT PRIMARY KEY, result TEXT NOT NULL)")
         conn.execute("UPDATE archive SET raw_hint=hint, original_source=source, material_kind='legacy' "
                      "WHERE raw_hint='' AND hint<>'' AND material_kind=''")
-        conn.commit()
-        return conn
 
     @staticmethod
     def _recycle_key(value: str) -> str:
         return recycle_key(value)
 
-    def _recycle_keys(self, query: str) -> set[str]:
-        # 同一标题的规范化形式、全局/各群别名与旧索引共用去重词键。
-        values = {str(query or "")}
-        tables = [getattr(self, "_aliases", {})]
-        tables += list(getattr(self, "_aliases_groups", {}).values())
-        mappings = []
-        for table in tables:
-            for alias, entry in (table or {}).items():
-                target = self._alias_entry(entry).get("target") or ""
-                if target:
-                    mappings.append((alias, target))
-        for attr in ("_alias_index",):
-            for alias, targets in (getattr(self, attr, {}) or {}).items():
-                for target in targets if isinstance(targets, (list, tuple, set)) else [targets]:
-                    if isinstance(target, str):
-                        mappings.append((alias, target))
-        titles = getattr(self, "_titles", {}) or {}
-        mappings += [(title, slug) for title, slug in titles.items() if isinstance(slug, str)]
-        keys = {self._recycle_key(v) for v in values} - {""}
-        for _ in range(8):
-            extra = {self._recycle_key(b) for a, b in mappings if self._recycle_key(a) in keys}
-            extra |= {self._recycle_key(a) for a, b in mappings if self._recycle_key(b) in keys}
-            if extra <= keys:
-                break
-            keys |= extra - {""}
-        return keys
+    def _invalidate_recycle_index(self) -> None:
+        # 事件循环内只换代，不等待工作线程读库或构建等价图。
+        self._recycle_index_generation = object()
+
+    def _recycle_keys(self, query: str) -> frozenset[str]:
+        key = self._recycle_key(query)
+        if not key:
+            return frozenset()
+        lock = getattr(self, "_recycle_index_lock", None)
+        if lock is None:
+            lock = self.__dict__.setdefault("_recycle_index_lock", threading.RLock())
+        with lock:
+            while True:
+                generation = getattr(self, "_recycle_index_generation", None)
+                tables = tuple(getattr(self, attr, None) for attr in (
+                    "_aliases", "_aliases_groups", "_alias_index", "_titles", "_recycle_title_slugs"))
+                snapshot = getattr(self, "_recycle_index", None)
+                if (snapshot is None or snapshot[0] is not generation
+                        or any(a is not b for a, b in zip(snapshot[1], tables))):
+                    snapshot = self._recycle_index = (generation, tables, self._build_recycle_index(tables))
+                if generation is getattr(self, "_recycle_index_generation", None):
+                    return snapshot[2].get(key, frozenset((key,)))
+
+    def _build_recycle_index(self, tables: tuple) -> dict[str, frozenset[str]]:
+        aliases, groups, upstream, titles, slugs = tables
+        graph: dict[str, set[str]] = {}
+        def link(a, b):
+            a, b = self._recycle_key(a), self._recycle_key(b)
+            if a and b and a != b:
+                graph.setdefault(a, set()).add(b)
+                graph.setdefault(b, set()).add(a)
+        for table in [aliases, *(groups or {}).copy().values()]:
+            for alias, entry in (table or {}).copy().items():
+                link(alias, self._alias_entry(entry).get("target"))
+        for alias, targets in (upstream or {}).copy().items():
+            for target in targets if isinstance(targets, (list, tuple, set)) else [targets]:
+                if isinstance(target, str):
+                    link(alias, target)
+        for table in (titles, slugs):
+            for title, slug in (table or {}).copy().items():
+                if isinstance(slug, str):
+                    link(title, slug)
+        index: dict[str, frozenset[str]] = {}
+        for key in graph:
+            if key in index:
+                continue
+            keys, todo = {key}, [key]
+            while todo:
+                extra = graph[todo.pop()] - keys
+                keys.update(extra)
+                todo.extend(extra)
+            shared = frozenset(keys)
+            index.update((key, shared) for key in keys)
+        return index
+
+    def _recycle_tombstones(self, path: Path) -> frozenset[str]:
+        lock = self.__dict__.setdefault("_recycle_snapshot_lock", threading.Lock())
+        with lock:
+            def signature():
+                return path, self._sqlite_file_stamp(path), self._sqlite_file_stamp(Path(f"{path}-wal"))
+            stamp = signature()
+            snapshot = getattr(self, "_recycle_snapshot", None)
+            if snapshot is not None and snapshot[0] == stamp:
+                return snapshot[1]
+            keys = frozenset(read_tombstones(path))
+            # 读期间如果别的进程提交或 checkpoint，不能缓存到新的文件戳下。
+            if signature() == stamp:
+                self._recycle_snapshot = (stamp, keys)
+            return keys
 
     def _recycled(self, query: str, conn=None) -> bool:
-        if not getattr(self, "_archive_path", None):
+        path = getattr(self, "_archive_path", None)
+        if not path:
             return False
         keys = self._recycle_keys(query)
         if not keys:
             return False
-        if conn is None:
-            with contextlib.closing(self._archive_conn()) as db:
-                return self._recycled(query, db)
-        return any(conn.execute("SELECT 1 FROM archive_recycle_keys WHERE key=?", (key,)).fetchone()
-                   for key in keys)
+        if conn is not None:
+            # SQLite 写事务内始终复核，不信任进程内快照。
+            return not keys.isdisjoint(read_tombstones(path, conn=conn))
+        try:
+            return not keys.isdisjoint(self._recycle_tombstones(path))
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning(f"[memewiki] 回收站读取失败，本次跳过外调: {exc}")
+            return True
+
+    async def _recycled_async(self, query: str) -> bool:
+        return bool(getattr(self, "_archive_path", None)) and await asyncio.to_thread(self._recycled, query)
 
     @contextlib.contextmanager
     def _term_permit(self, *terms: str):
-        """逐次请求/线程写盘共用许可；持文件锁，不在网络期间持 SQLite 事务。"""
+        """仅为本地落盘或正式提交的前置复核持短锁，网络等待不在锁内。"""
         values = [str(term) for term in terms if term]
         with contextlib.ExitStack() as stack:
             try:
                 path = getattr(self, "_archive_path", None)
+                allowed = True
                 if values and path:
                     stack.enter_context(recycle_lock(path))
-                allowed = not any(self._recycled(term) for term in values)
+                    keys = read_tombstones(path)
+                    allowed = all(self._recycle_keys(term).isdisjoint(keys) for term in values)
             except (OSError, ValueError, sqlite3.Error) as exc:
                 logger.warning(f"[memewiki] 回收站许可不可用，本次丢弃请求/新缓存: {exc}")
                 allowed = False
@@ -8840,22 +9230,23 @@ class MemeWiki(Star):
 
     async def _external_for_term(self, query: str, factory, default=None):
         # 延迟构造请求：创建任务和真正调用之间还会复查墓碑。
-        if self._recycled(query):
+        if await self._recycled_async(query):
             return default
         async def invoke():
-            if self._recycled(query):
+            if await self._recycled_async(query):
                 return default
             return await factory()
         task = asyncio.create_task(invoke())
         registry = getattr(self, "_term_external_tasks", None)
         if registry is None:
             self._term_external_tasks = registry = {}
-        registry[task] = query
+        self._term_external_loop = task.get_loop()
+        registry[task] = self._recycle_key(query)
         try:
             result = await task
-            return default if self._recycled(query) else result
+            return default if await self._recycled_async(query) else result
         except asyncio.CancelledError:
-            if self._recycled(query):
+            if await self._recycled_async(query):
                 return default
             raise
         finally:
@@ -8864,6 +9255,7 @@ class MemeWiki(Star):
     def _archive_delete(self, selectors: list[str], by_name: bool = False, request_id: str = "") -> list[str]:
         if not selectors:
             raise ValueError("请选择档案")
+        deleted_keys: set[str] = set()
         # 必须在同一写事务内先解析所有编号再删除，不能边删边重编号。
         with recycle_lock(self._archive_path), contextlib.closing(self._archive_conn()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -8882,16 +9274,33 @@ class MemeWiki(Star):
             for term, row in picked.items():
                 conn.execute("INSERT OR IGNORE INTO archive_recycle VALUES(?,?,?)",
                              (term, json.dumps(row, ensure_ascii=False), time.time()))
-                for key in self._recycle_keys(term):
+                keys = self._recycle_keys(term)
+                deleted_keys.update(keys)
+                for key in keys:
                     conn.execute("INSERT OR IGNORE INTO archive_recycle_keys VALUES(?,?)", (key, term))
                 conn.execute("DELETE FROM archive WHERE term=?", (term,))
             if request_id:
                 conn.execute("INSERT INTO archive_delete_requests VALUES(?,?)", (request_id, json.dumps(list(picked), ensure_ascii=False)))
-        # 事件循环内同步提交后取消本插件仍在途任务；无法撤回已发给服务商的请求。
-        for task, query in list(getattr(self, "_term_external_tasks", {}).items()):
-            if self._recycled(query):
-                task.cancel()
+        if picked:
+            with self.__dict__.setdefault("_recycle_snapshot_lock", threading.Lock()):
+                self._recycle_snapshot = None
+            loop = getattr(self, "_term_external_loop", None)
+            if loop is not None and not loop.is_closed():
+                # 删除可能在线程中提交；任务注册表只在事件循环读写。
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(self._cancel_recycled_requests, deleted_keys)
         return list(picked)
+
+    def _cancel_recycled_requests(self, keys: set[str]) -> None:
+        for task, key in list(getattr(self, "_term_external_tasks", {}).items()):
+            if key in keys:
+                task.cancel()
+
+    def _archive_item(self, selector: str, *, by_name: bool) -> tuple[dict, dict | None]:
+        with contextlib.closing(self._archive_conn()) as conn, conn:
+            conn.execute("BEGIN")
+            row = self._archive_resolve(selector, by_name=by_name, conn=conn)
+            return row, self._archive_material(row["term"], conn)
 
     def _archive_material(self, term: str, conn=None) -> dict | None:
         if conn is None:
@@ -8984,10 +9393,15 @@ class MemeWiki(Star):
                                               getattr(summary, "tag_catalog_state", None)),
             keywords=getattr(summary, "keywords", []), guard=guard)
 
-    async def _archive_preview(self, term: str, direction: str, version: str = "", draft: str | None = None) -> dict | None:
-        if not direction.strip() or len(direction.strip()) > 2000 or self._recycled(term):
+    def _live_archive_material(self, term: str) -> dict | None:
+        if self._recycled(term):
             return None
-        material = self._archive_material(term)
+        return self._archive_material(term)
+
+    async def _archive_preview(self, term: str, direction: str, version: str = "", draft: str | None = None) -> dict | None:
+        if not direction.strip() or len(direction.strip()) > 2000:
+            return None
+        material = await asyncio.to_thread(self._live_archive_material, term)
         if not material or (version and material["version"] != version):
             return None
         draft = material["hint"] if draft is None else draft
@@ -8997,16 +9411,17 @@ class MemeWiki(Star):
         sources = []
         if urls:
             sources = await self._external_for_term(
-                term, lambda: fetch_correction_sources(urls, lambda: self._term_permit(term)), default=[])
-            current = self._archive_material(term)
-            if self._recycled(term) or not current or current["version"] != material["version"]:
+                term, lambda: fetch_correction_sources(
+                    urls, lambda: contextlib.nullcontext(not self._recycled(term))), default=[])
+            current = await asyncio.to_thread(self._live_archive_material, term)
+            if not current or current["version"] != material["version"]:
                 return None
             if not sources:
                 raise SourceReadError("没有取得指定网页正文")
         summary = await self._summarize_search(term, material["raw"], direction,
                                                correction={"material":material, "draft":draft, "sources":sources})
-        current = self._archive_material(term)
-        if (not summary or not self._summary_hint_usable(summary) or self._recycled(term)
+        current = await asyncio.to_thread(self._live_archive_material, term)
+        if (not summary or not self._summary_hint_usable(summary)
                 or not current or current["version"] != material["version"]):
             return None
         produced_tags = [str(tag).strip() for tag in (getattr(summary, "tags", []) or []) if str(tag).strip()]
@@ -9063,11 +9478,18 @@ class MemeWiki(Star):
     def _archive_save_material(self, term: str, raw: str, source: str) -> None:
         with contextlib.closing(self._archive_conn()) as conn, conn:
             conn.execute("UPDATE archive SET raw_hint=?,original_source=?,material_kind='raw' WHERE term=?",
-                         (raw[:12000], source, self._normalize_query(term)))
+                         (raw[:12000], source, self._archive_term_key(term)))
+
+    def _archive_term_key(self, query: str) -> str:
+        # 普通标题沿用已有档案键；纯符号和单字重复词不应变为空或互相覆盖。
+        text = (query or "").strip()
+        if text and (not any(c.isalnum() for c in text) or len(set(text)) == 1):
+            return text
+        return self._normalize_query(text)
 
     def _archive_get(self, query: str, max_age: float | None = None) -> dict | None:
         """按词取留档；max_age 为 None 表示不管多旧都要（过期判断交给调用方）。"""
-        key = self._normalize_query(query)
+        key = self._archive_term_key(query)
         if not key:
             return None
         try:
@@ -9075,11 +9497,18 @@ class MemeWiki(Star):
             # 只管 commit/rollback，**不会 close**，于是每次 /梗档案 查询都泄漏一个
             # 连接（Windows 上还会把 db 文件锁住）。外层 closing 负责关。
             with contextlib.closing(self._archive_conn()) as conn, conn:
-                row = conn.execute(
+                sql = (
                     "SELECT term, hint, source, status, created_at, updated_at, hits, searches,"
-                    " ignored_until FROM archive WHERE term = ?",
-                    (key,),
-                ).fetchone()
+                    " ignored_until FROM archive WHERE term = ?"
+                )
+                row = conn.execute(sql, (key,)).fetchone()
+                if row is None:
+                    # 旧档案可能用的是折叠后的键。只读复用，不改键或绕过墓碑。
+                    legacy = self._normalize_query(query)
+                    if legacy and legacy != key:
+                        row = conn.execute(sql, (legacy,)).fetchone()
+                        if row is not None and (self._recycled(query) or self._recycled(legacy)):
+                            return None
         except sqlite3.Error as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 读取档案失败: {exc}")
             return None
@@ -9132,7 +9561,7 @@ class MemeWiki(Star):
                      raw_hint: str | None = None, original_source: str = "") -> bool:
         if not self._archive_enabled():
             return False
-        key = self._normalize_query(query)
+        key = self._archive_term_key(query)
         if not key:
             return False
         now = time.time()
@@ -9175,8 +9604,6 @@ class MemeWiki(Star):
 
     def _schedule_search_summary(self, query: str, ref: str, scope: str) -> None:
         """后台把联网搜索结果整理成来源+用法，不阻塞当前回复。"""
-        if self._recycled(query):
-            return
         key = (scope, query)
         existing = self._summary_tasks.get(key)
         if existing is not None and not existing.done():
@@ -9210,47 +9637,57 @@ class MemeWiki(Star):
         提示，绝不把「取不到目录」当成「站方没有这个标签」而静默改成自造标签。
         单次响应最多约 1000 条且没有 offset，所以未命中只代表「本页目录里没有」。
         """
-        now = time.time()
-        cache = getattr(self, "_tag_cache", None)
-        if isinstance(cache, dict):
-            ttl = tag_catalog.CACHE_TTL if cache.get("ok") else 120.0
-            if now - float(cache.get("at") or 0.0) < ttl:
-                return cache
-        cache_path = self._tag_catalog_path()
-        try:
-            loaded = tag_catalog.load_cache(cache_path, now) if cache_path is not None else None
-        except OSError:
-            loaded = None
-        if loaded:
-            total = loaded.get("total")
-            entry = {"names": loaded["tags"], "table": tag_catalog.canonical_map(loaded["tags"]),
-                     "ok": True, "note": "", "total": total, "at": float(loaded["fetched_at"]),
-                     "complete": self._catalog_complete(total, loaded["tags"])}
-            self._tag_cache = entry
-            return entry
-        payload, note = None, ""
-        try:
-            payload = await self._api_get(WIKI_ORIGIN + tag_catalog.TAGS_PATH, dict(tag_catalog.TAGS_QUERY))
-        except Exception as exc:  # noqa: BLE001 — 目录只是增强信息，失败不能影响整理
-            note = f"分类目录获取失败（{type(exc).__name__}）"
-        items = payload.get("items") if isinstance(payload, dict) else None
-        names = tag_catalog.clean_tags(items)
-        if not names:
-            entry = {"names": [], "table": {}, "ok": False, "at": now, "total": None, "complete": False,
-                     "note": (note or "分类目录未取到") + "；本次保留原标签，不按目录自造"}
-            self._tag_cache = entry
-            return entry
-        total = payload.get("count")
-        entry = {"names": names, "table": tag_catalog.canonical_map(names),
-                 "ok": True, "note": "", "total": total, "at": now,
-                 "complete": self._catalog_complete(total, names)}
-        self._tag_cache = entry
-        if cache_path is not None:
+        lock = getattr(self, "_tag_catalog_lock", None)
+        if lock is None:
+            lock = self._tag_catalog_lock = asyncio.Lock()
+        async with lock:
+            now = time.time()
+            cache = getattr(self, "_tag_cache", None)
+            if isinstance(cache, dict):
+                ttl = tag_catalog.CACHE_TTL if cache.get("ok") else 120.0
+                if now - float(cache.get("at") or 0.0) < ttl:
+                    return cache
+            cache_path = self._tag_catalog_path()
             try:
-                tag_catalog.write_cache(cache_path, tag_catalog.dump_cache(names, total, now))
+                loaded = (
+                    await asyncio.to_thread(tag_catalog.load_cache, cache_path, now)
+                    if cache_path is not None else None
+                )
             except OSError:
-                pass
-        return entry
+                loaded = None
+            if loaded:
+                total = loaded.get("total")
+                entry = {"names": loaded["tags"], "table": tag_catalog.canonical_map(loaded["tags"]),
+                         "ok": True, "note": "", "total": total, "at": float(loaded["fetched_at"]),
+                         "complete": self._catalog_complete(total, loaded["tags"])}
+                self._tag_cache = entry
+                return entry
+            payload, note = None, ""
+            try:
+                payload = await self._api_get(WIKI_ORIGIN + tag_catalog.TAGS_PATH, dict(tag_catalog.TAGS_QUERY))
+            except Exception as exc:  # noqa: BLE001 — 目录只是增强信息，失败不能影响整理
+                note = f"分类目录获取失败（{type(exc).__name__}）"
+            now = time.time()
+            items = payload.get("items") if isinstance(payload, dict) else None
+            names = tag_catalog.clean_tags(items)
+            if not names:
+                entry = {"names": [], "table": {}, "ok": False, "at": now, "total": None, "complete": False,
+                         "note": (note or "分类目录未取到") + "；本次保留原标签，不按目录自造"}
+                self._tag_cache = entry
+                return entry
+            total = payload.get("count")
+            entry = {"names": names, "table": tag_catalog.canonical_map(names),
+                     "ok": True, "note": "", "total": total, "at": now,
+                     "complete": self._catalog_complete(total, names)}
+            self._tag_cache = entry
+            if cache_path is not None:
+                try:
+                    await asyncio.to_thread(
+                        tag_catalog.write_cache, cache_path, tag_catalog.dump_cache(names, total, now),
+                    )
+                except OSError:
+                    pass
+            return entry
 
     # 提示词里展示的分类名是「本次取到的目录」的子集：后端接受规则与提示必须同源，
     # 不能让模型以为清单外的分类都等于站方没有。
@@ -9380,12 +9817,14 @@ class MemeWiki(Star):
         return result
 
     async def _archive_search_summary(self, query: str, ref: str, scope: str) -> None:
+        if await self._recycled_async(query):
+            return
         try:
             summary = await self._summarize_search(query, ref)
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[memewiki] 联网档案后台任务异常: {exc}")
             summary = ""
-        if self._recycled(query):
+        if await self._recycled_async(query):
             return
         hint = summary or self._humanize_search(ref, SEARCH_CLIP)
         if summary:
@@ -9407,7 +9846,7 @@ class MemeWiki(Star):
 
     def _archive_touch(self, query: str) -> None:
         """记一次复用（只加计数，不动 updated_at，免得「多少天前」越用越新）。"""
-        key = self._normalize_query(query)
+        key = self._archive_term_key(query)
         if not key:
             return
         try:
@@ -9466,9 +9905,9 @@ class MemeWiki(Star):
             return []
         return [
             {
-                "term": str(row["term"] or ""),
-                "searches": int(row["searches"] or 1),
-                "updated_at": float(row["updated_at"] or 0),
+                "term": str(row[0] or ""),
+                "searches": int(row[1] or 1),
+                "updated_at": float(row[2] or 0),
             }
             for row in rows
         ]
@@ -9583,8 +10022,9 @@ class MemeWiki(Star):
             logger.warning(f"[memewiki] 年度报告档案统计失败: {exc}")
         return data
 
-    def _annual_summary(self, scope: str, year: int) -> str:
-        data = self._annual_data(scope, year)
+    def _annual_summary(self, scope: str, year: int, data: dict | None = None) -> str:
+        if data is None:
+            data = self._annual_data(scope, year)
         lines = [f"{data['label']} · {year} 年度梗报告"]
         if data["mentions"] <= 0:
             lines.append("这一年群里还没捕捉到梗，多聊点带梗的，明年再来看看。")
@@ -9602,13 +10042,20 @@ class MemeWiki(Star):
         lines.append("只统计词库已知梗，不记录聊天原文。")
         return "\n".join(lines)
 
+    def _report_cache_seconds(self) -> int:
+        try:
+            return max(0, int(self._cfg("report_cache_minutes", 10) or 0)) * 60
+        except (TypeError, ValueError, OverflowError):
+            return 600
+
     def _render_annual_report(self, scope: str, year: int) -> Path:
-        minutes = int(self._cfg("report_cache_minutes", 10) or 0)
-        cached = self._report_cache.get((scope, year))
+        ttl = self._report_cache_seconds()
+        with self._report_cache_lock:
+            cached = self._report_cache.get((scope, year)) if ttl > 0 else None
         if (
             cached
             and cached[1].exists()
-            and (minutes <= 0 or time.time() - cached[0] < minutes * 60)
+            and time.time() - cached[0] < ttl
         ):
             return cached[1]
 
@@ -9726,7 +10173,7 @@ class MemeWiki(Star):
                 y += line_h(font_small) + 12
 
         _dashed_line(draw, PAD, total - PAD - 26, W - PAD, total - PAD - 26)
-        footer = "梗百科 v2.0.1 · 年度报告"
+        footer = "梗百科 v2.1.0 · 年度报告"
         _draw_text(draw, (PAD, total - PAD - 20), footer, font_small, _INK_FAINT)
 
         self._cards_dir.mkdir(parents=True, exist_ok=True)
@@ -9740,8 +10187,11 @@ class MemeWiki(Star):
                 p.unlink(missing_ok=True)
         except Exception:  # noqa: BLE001
             pass
-        if minutes > 0:
-            self._report_cache[(scope, year)] = (time.time(), path)
+        if ttl > 0:
+            now = time.time()
+            with self._report_cache_lock:
+                self._report_cache[(scope, year)] = (now, path)
+                _prune_timed_cache(self._report_cache, now - ttl, self._REPORT_CACHE_MAX)
         return path
 
     # ---------------- 2.0：community.db / 屏蔽梗 ----------------
@@ -9752,86 +10202,80 @@ class MemeWiki(Star):
         和 memes.db 分开：词库每次同步会整体重建，群数据不能被一起冲掉。
         调用方用完必须 close()；Windows 上不缓存常驻句柄。
         """
-        self._data_dir.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self._community_path), timeout=5)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS group_meta (
-                    scope TEXT PRIMARY KEY,
-                    label TEXT NOT NULL DEFAULT '',
-                    first_seen REAL NOT NULL DEFAULT 0,
-                    last_seen REAL NOT NULL DEFAULT 0,
-                    msg_count INTEGER NOT NULL DEFAULT 0
-                );
-                CREATE TABLE IF NOT EXISTS group_labels (
-                    scope TEXT PRIMARY KEY,
-                    label TEXT NOT NULL,
-                    updated_at REAL NOT NULL DEFAULT 0
-                );
-                CREATE TABLE IF NOT EXISTS term_daily (
-                    scope TEXT NOT NULL,
-                    term TEXT NOT NULL,
-                    day TEXT NOT NULL,
-                    hits INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (scope, term, day)
-                );
-                CREATE TABLE IF NOT EXISTS term_meta (
-                    scope TEXT NOT NULL,
-                    term TEXT NOT NULL,
-                    first_ts REAL NOT NULL,
-                    last_ts REAL NOT NULL,
-                    total INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (scope, term)
-                );
-                CREATE INDEX IF NOT EXISTS idx_term_daily_scope_day
-                    ON term_daily(scope, day);
-                CREATE TABLE IF NOT EXISTS metric_daily (
-                    day TEXT NOT NULL,
-                    key TEXT NOT NULL,
-                    value INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (day, key)
-                );
-                CREATE TABLE IF NOT EXISTS sync_log (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    started_at REAL NOT NULL,
-                    finished_at REAL NOT NULL,
-                    trigger TEXT NOT NULL DEFAULT '',
-                    rc INTEGER NOT NULL DEFAULT 0,
-                    summary TEXT NOT NULL DEFAULT ''
-                );
-                CREATE TABLE IF NOT EXISTS guess_score (
-                    scope TEXT NOT NULL,
-                    uid TEXT NOT NULL,
-                    name TEXT NOT NULL DEFAULT '',
-                    score INTEGER NOT NULL DEFAULT 0,
-                    rounds INTEGER NOT NULL DEFAULT 0,
-                    best INTEGER NOT NULL DEFAULT 0,
-                    last_ts REAL NOT NULL DEFAULT 0,
-                    PRIMARY KEY (scope, uid)
-                );
-                """
+        return self._store_conn(self._community_path, self._init_community_schema, row_factory=sqlite3.Row)
+
+    @staticmethod
+    def _init_community_schema(conn: sqlite3.Connection) -> None:
+        conn.executescript(
+            """
+            BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS group_meta (
+                scope TEXT PRIMARY KEY,
+                label TEXT NOT NULL DEFAULT '',
+                first_seen REAL NOT NULL DEFAULT 0,
+                last_seen REAL NOT NULL DEFAULT 0,
+                msg_count INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS group_labels (
+                scope TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                updated_at REAL NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS term_daily (
+                scope TEXT NOT NULL,
+                term TEXT NOT NULL,
+                day TEXT NOT NULL,
+                hits INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (scope, term, day)
+            );
+            CREATE TABLE IF NOT EXISTS term_meta (
+                scope TEXT NOT NULL,
+                term TEXT NOT NULL,
+                first_ts REAL NOT NULL,
+                last_ts REAL NOT NULL,
+                total INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (scope, term)
+            );
+            CREATE INDEX IF NOT EXISTS idx_term_daily_scope_day
+                ON term_daily(scope, day);
+            CREATE TABLE IF NOT EXISTS metric_daily (
+                day TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (day, key)
+            );
+            CREATE TABLE IF NOT EXISTS sync_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                started_at REAL NOT NULL,
+                finished_at REAL NOT NULL,
+                trigger TEXT NOT NULL DEFAULT '',
+                rc INTEGER NOT NULL DEFAULT 0,
+                summary TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS guess_score (
+                scope TEXT NOT NULL,
+                uid TEXT NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
+                score INTEGER NOT NULL DEFAULT 0,
+                rounds INTEGER NOT NULL DEFAULT 0,
+                best INTEGER NOT NULL DEFAULT 0,
+                last_ts REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY (scope, uid)
+            );
+            """
+        )
+        # 旧规则把句子里出现的「6」也计进梗榜，那批计数已经失真；
+        # 一次性清掉单字母/数字的旧账，之后只由「整条消息就是它」重新累计。
+        if int(conn.execute("PRAGMA user_version").fetchone()[0] or 0) < 2:
+            conn.execute(
+                "DELETE FROM term_daily WHERE length(term) = 1"
+                " AND term GLOB '[0-9A-Za-z]'"
             )
-            # 旧规则把句子里出现的「6」也计进梗榜，那批计数已经失真；
-            # 一次性清掉单字母/数字的旧账，之后只由「整条消息就是它」重新累计。
-            if int(conn.execute("PRAGMA user_version").fetchone()[0] or 0) < 2:
-                conn.execute(
-                    "DELETE FROM term_daily WHERE length(term) = 1"
-                    " AND term GLOB '[0-9A-Za-z]'"
-                )
-                conn.execute(
-                    "DELETE FROM term_meta WHERE length(term) = 1"
-                    " AND term GLOB '[0-9A-Za-z]'"
-                )
-                conn.execute("PRAGMA user_version = 2")
-            conn.commit()
-        except Exception:
-            conn.close()
-            raise
-        return conn
+            conn.execute(
+                "DELETE FROM term_meta WHERE length(term) = 1"
+                " AND term GLOB '[0-9A-Za-z]'"
+            )
+            conn.execute("PRAGMA user_version = 2")
 
     def _is_blocked(self, term: str, scope: str = "") -> bool:
         """屏蔽功能已在 2026-11-08 移除，保留空实现给旧调用点。"""
@@ -9859,19 +10303,20 @@ class MemeWiki(Star):
             label = str(event.get_group_name() or "")[:80]
         except Exception:  # noqa: BLE001
             label = ""
-        entry = self._group_seen_buffer.get(scope)
-        if entry is None:
-            self._group_seen_buffer[scope] = {
-                "label": label,
-                "first_seen": now,
-                "last_seen": now,
-                "msg_count": 1,
-            }
-        else:
-            entry["last_seen"] = now
-            entry["msg_count"] = int(entry.get("msg_count") or 0) + 1
-            if label and not entry.get("label"):
-                entry["label"] = label
+        with self._ranking_lock():
+            entry = self._group_seen_buffer.get(scope)
+            if entry is None:
+                self._group_seen_buffer[scope] = {
+                    "label": label,
+                    "first_seen": now,
+                    "last_seen": now,
+                    "msg_count": 1,
+                }
+            else:
+                entry["last_seen"] = now
+                entry["msg_count"] = int(entry.get("msg_count") or 0) + 1
+                if label and not entry.get("label"):
+                    entry["label"] = label
 
     def _trie_terms_for(self, scope: str) -> tuple[_TermTrie, _TermTrie | None]:
         """建全局树与该群小树；只读内存，调用方放进 to_thread。
@@ -10005,29 +10450,32 @@ class MemeWiki(Star):
         return re.sub(r"@[^\s@]+", " ", text).strip()
 
     def _ranking_lock(self):
+        lock = getattr(self, "_rank_mem_lock", None)
+        return lock if lock is not None else self.__dict__.setdefault("_rank_mem_lock", threading.Lock())
+
+    def _ranking_db_lock(self):
         lock = getattr(self, "_rank_write_lock", None)
-        if lock is None:
-            self._rank_write_lock = lock = threading.RLock()
-        return lock
+        return lock if lock is not None else self.__dict__.setdefault("_rank_write_lock", threading.RLock())
 
     def _ranking_delete(self, scope: str, term: str = "") -> int:
         if not scope:
             raise ValueError("请先选择一个群")
         # 与后台刷盘互斥，清掉旧缓冲后删除数据库，防止在途刷盘写回。
-        with self._ranking_lock():
-            self._flush_stats_blocking()
+        with self._ranking_db_lock():
+            self._flush_stats_locked()
             with contextlib.closing(self._community()) as conn, conn:
                 args = (scope, term) if term else (scope,)
                 where = "scope=? AND term=?" if term else "scope=?"
                 count = conn.execute("SELECT COUNT(*) FROM term_daily WHERE " + where, args).fetchone()[0]
                 conn.execute("DELETE FROM term_daily WHERE " + where, args)
                 conn.execute("DELETE FROM term_meta WHERE " + where, args)
-            self._rank_buffer = {k:v for k,v in self._rank_buffer.items()
-                                 if k[0] != scope or (term and k[1] != term)}
+            with self._ranking_lock():
+                self._rank_buffer = {k: v for k, v in self._rank_buffer.items()
+                                     if k[0] != scope or (term and k[1] != term)}
             return int(count)
 
     async def _api_ranking_delete(self):
-        data = (await request.get_json(silent=True)) or {}
+        data = await _json_body(request)
         scope = _valid_scope(str(data.get("scope") or ""))
         term = str(data.get("term") or "").strip()
         if not scope or (not term and data.get("clear") is not True):
@@ -10038,7 +10486,10 @@ class MemeWiki(Star):
             token = str(data.get("token") or "")
             if not pending or pending[0] < time.time() or not token or token != pending[1]:
                 token = os.urandom(16).hex()
-                self._pending_confirm[key] = (time.time()+30, token)
+                now = time.time()
+                self._pending_confirm[key] = (now + 30, token)
+                if len(self._pending_confirm) > self._PENDING_CONFIRM_MAX:
+                    _prune_timed_cache(self._pending_confirm, now, self._PENDING_CONFIRM_MAX)
                 return jsonify({"status":"confirm", "token":token, "message":"再次点击确认清空本群梗榜"})
             self._pending_confirm.pop(key, None)
         removed = await asyncio.to_thread(self._ranking_delete, scope, term)
@@ -10073,8 +10524,11 @@ class MemeWiki(Star):
                 if self._is_blocked(term, scope):
                     continue
                 key = (scope, term, day)
-                self._rank_buffer[key] = self._rank_buffer.get(key, 0) + 1
-        if len(self._rank_buffer) > 200 and not self._stats_flushing:
+                with self._ranking_lock():
+                    self._rank_buffer[key] = self._rank_buffer.get(key, 0) + 1
+        with self._ranking_lock():
+            flush = len(self._rank_buffer) > 200
+        if flush and not self._stats_flushing:
             try:
                 asyncio.get_running_loop().create_task(self._flush_stats())
             except RuntimeError:
@@ -10084,25 +10538,20 @@ class MemeWiki(Star):
         """指标只加内存；由 _flush_stats 统一写 metric_daily。"""
         if not key:
             return
-        today = _day_str()
-        if today != self._metric_day:
-            # 跨天且上一批还没刷：直接换桶，最多丢 5 秒的计数。
-            self._metric_day = today
-            self._metrics = {}
-        self._metrics[key] = self._metrics.get(key, 0) + int(value)
+        bucket = (_day_str(), key)
+        with self._ranking_lock():
+            self._metrics[bucket] = self._metrics.get(bucket, 0) + int(value)
 
     def _flush_stats_blocking(self) -> None:
-        with self._ranking_lock():
+        with self._ranking_db_lock():
             self._flush_stats_locked()
 
     def _flush_stats_locked(self) -> None:
-        rank = self._rank_buffer
-        seen = self._group_seen_buffer
-        metrics = self._metrics
-        metric_day = self._metric_day
-        self._rank_buffer = {}
-        self._group_seen_buffer = {}
-        self._metrics = {}
+        # 调用方持 DB 写锁，只在换桶和失败合并时占用内存锁。
+        with self._ranking_lock():
+            rank, self._rank_buffer = self._rank_buffer, {}
+            seen, self._group_seen_buffer = self._group_seen_buffer, {}
+            metrics, self._metrics = self._metrics, {}
         if not rank and not seen and not metrics:
             return
         now = time.time()
@@ -10145,28 +10594,30 @@ class MemeWiki(Star):
                             int(info.get("msg_count") or 0),
                         ),
                     )
-                for key, value in metrics.items():
+                for (day, key), value in metrics.items():
                     conn.execute(
                         "INSERT INTO metric_daily(day, key, value) VALUES(?,?,?) "
                         "ON CONFLICT(day, key) DO UPDATE SET "
                         "value = value + excluded.value",
-                        (metric_day, key, int(value)),
+                        (day, key, int(value)),
                     )
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[memewiki] 榜单/指标落库失败，缓冲已并回: {exc}")
-            for key, value in rank.items():
-                self._rank_buffer[key] = self._rank_buffer.get(key, 0) + value
-            for scope, info in seen.items():
-                old = self._group_seen_buffer.get(scope)
-                if old is None:
-                    self._group_seen_buffer[scope] = dict(info)
-                else:
-                    old["msg_count"] = int(old.get("msg_count") or 0) + int(info.get("msg_count") or 0)
-                    old["last_seen"] = max(float(old.get("last_seen") or 0), float(info.get("last_seen") or 0))
-                    if not old.get("label"):
-                        old["label"] = info.get("label") or ""
-            for key, value in metrics.items():
-                self._metrics[key] = self._metrics.get(key, 0) + value
+            with self._ranking_lock():
+                for key, value in rank.items():
+                    self._rank_buffer[key] = self._rank_buffer.get(key, 0) + value
+                for scope, info in seen.items():
+                    old = self._group_seen_buffer.get(scope)
+                    if old is None:
+                        self._group_seen_buffer[scope] = dict(info)
+                    else:
+                        old["msg_count"] = int(old.get("msg_count") or 0) + int(info.get("msg_count") or 0)
+                        old["first_seen"] = min(old["first_seen"], info["first_seen"])
+                        old["last_seen"] = max(float(old.get("last_seen") or 0), float(info.get("last_seen") or 0))
+                        if not old.get("label"):
+                            old["label"] = info.get("label") or ""
+                for key, value in metrics.items():
+                    self._metrics[key] = self._metrics.get(key, 0) + value
         finally:
             if conn is not None:
                 conn.close()
@@ -10193,7 +10644,8 @@ class MemeWiki(Star):
                 logger.warning(f"[memewiki] 榜单后台上报异常: {exc}")
 
     def _cleanup_all(self) -> None:
-        self._cleanup_community(400)
+        keep_days = max(7, int(self._cfg("ranking_keep_days", 400) or 400))
+        self._cleanup_community(keep_days)
 
     def _cleanup_community(self, keep_days: int = 400) -> None:
         cutoff = _day_str(time.time() - max(1, keep_days) * 86400)
@@ -10284,7 +10736,10 @@ class MemeWiki(Star):
                 if arg in ("确认", "清空 确认"):
                     yield event.plain_result("没有待确认的清榜操作。")
                     return
-                self._pending_confirm[key] = (time.time()+30, "rank_clear")
+                now = time.time()
+                self._pending_confirm[key] = (now + 30, "rank_clear")
+                if len(self._pending_confirm) > self._PENDING_CONFIRM_MAX:
+                    _prune_timed_cache(self._pending_confirm, now, self._PENDING_CONFIRM_MAX)
                 yield event.plain_result("清空本群所有梗榜统计。30 秒内再次发送 /梗榜 清空 确认；不影响档案、词库或其它群。")
                 return
             if arg not in ("确认", "清空 确认"):
@@ -10323,7 +10778,7 @@ class MemeWiki(Star):
                 },
                 {"type": "note", "text": "只统计词库已知梗，不记录聊天原文。"},
             ],
-            "footer": "梗百科 v2.0.1 · 群梗榜",
+            "footer": "梗百科 v2.1.0 · 群梗榜",
         }
         self._metric("lookup.cmd")
         async for item in self._rich(event, spec, self._spec_to_text(spec), "rank"):
@@ -10506,7 +10961,7 @@ class MemeWiki(Star):
                 return line_h(font_small) * max(1, len(wrap(op[1], font_small, inner))) + 10
             return line_h(font_body) * max(1, len(wrap(op[1], font_body, inner))) + 8
 
-        footer = str(spec.get("footer") or "梗百科 v2.0.1")
+        footer = str(spec.get("footer") or "梗百科 v2.1.0")
         total_h = PAD + sum(measure(op) for op in ops) + 34 + PAD
         img = _paper_image(W, total_h)
         draw = ImageDraw.Draw(img)
@@ -10699,7 +11154,7 @@ class MemeWiki(Star):
 
         title = str(spec.get("title") or "")
         subtitle = str(spec.get("subtitle") or "")
-        footer = str(spec.get("footer") or "梗百科 v2.0.1")
+        footer = str(spec.get("footer") or "梗百科 v2.1.0")
         head_h = PAD
         if title:
             head_h += line_h(font_title) + 12
@@ -10805,9 +11260,9 @@ class MemeWiki(Star):
             )
         return {
             "title": "梗百科指令帮助",
-            "subtitle": "v2.0.1 · 带「管理员」的指令受 /梗权限 控制",
+            "subtitle": "v2.1.0 · 带「管理员」的指令受 /梗权限 控制",
             "sections": sections,
-            "footer": "梗百科 v2.0.1",
+            "footer": "梗百科 v2.1.0",
             "columns": 2,
         }
 
@@ -10849,7 +11304,7 @@ class MemeWiki(Star):
                 return
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[memewiki] 年报图片渲染失败，回退文字: {exc}")
-        yield event.plain_result(self._annual_summary(scope, year))
+        yield event.plain_result(self._annual_summary(scope, year, data))
 
     @staticmethod
     def _is_self(event) -> bool:
@@ -11022,7 +11477,7 @@ class MemeWiki(Star):
         `candidates` 非空时把它们写进同一句 prompt，让模型能认出
         「消息其实是某个长标题的前半截」——不额外发请求，只是多几行字。
         """
-        if self._recycled(query):
+        if await self._recycled_async(query):
             return False, ""
         if self._gate_mode() != "llm":
             return None, ""
@@ -11179,7 +11634,7 @@ class MemeWiki(Star):
                 )
         # 唯一前缀候选：说「杂鱼」其实指的是「杂鱼健身」。只在只有一个候选时才猜，
         # 两个以上交给守门人挑（见 prefetch_meme），免得把不相干的条目塞进去。
-        cands = self._prefix_candidates(query, limit=2, scope=scope)
+        cands = await asyncio.to_thread(self._prefix_candidates, query, limit=2, scope=scope)
         if len(cands) == 1:
             data = await self._local_lookup(cands[0], strict=True, scope=scope)
             if data:
@@ -11218,13 +11673,13 @@ class MemeWiki(Star):
             #    不再过形状判断。线上 702/6683 条标题因为太长/带标点/带空格被
             #    _extract_meme_query 挡在外面（「16加8减肥法（曲解版）」「.jpg」
             #    「Hey, you!」），一次主键查询就能修掉。
-            cleaned = self._clean_text(raw)
-            direct = ""
-            for cand in ((raw or "").strip(), cleaned):
-                if cand and self._title_exists(cand):
-                    direct = cand
-                    break
-            query = direct or self._extract_meme_query(raw)
+            def local_query():
+                for cand in ((raw or "").strip(), self._clean_text(raw)):
+                    if cand and self._title_exists(cand):
+                        return cand, cand
+                return "", self._extract_meme_query(raw)
+
+            direct, query = await asyncio.to_thread(local_query)
             style = self._style_of(scope)
             # plain（不懂梗）：只有整句正好是标题、或明确在问梗时才查；闲聊不注入。
             if style == "plain" and not (direct or self._asked_term(raw)):
@@ -11244,7 +11699,7 @@ class MemeWiki(Star):
                 )
                 return
             # 直通命中时别折叠：它已经是完整标题（「BanBanBan」「OIOIOI」不是重复打字）。
-            query = direct or self._normalize_query(query)
+            query = direct or await asyncio.to_thread(self._normalize_query, query)
             mode = self._search_mode()
             now = time.time()
             self._cache_sweep(now)
@@ -11274,15 +11729,15 @@ class MemeWiki(Star):
                     )
                 return
 
-            if self._recycled(query):
+            if await self._recycled_async(query):
                 return
 
             # ①.5 检索存档：这个词以前联网查过，结果还留着 → 直接复用。
             #     不过闸门（不需要判断还要不要查，因为已经不花钱了）、不联网。
             if self._archive_enabled():
-                arch = self._archive_get(query, self._archive_ttl())
+                arch = await asyncio.to_thread(self._archive_get, query, self._archive_ttl())
                 if arch and arch["status"] == "ok" and arch["hint"]:
-                    self._archive_touch(query)
+                    await asyncio.to_thread(self._archive_touch, query)
                     hint = self._budget_hint(
                         self._archive_hint(query, arch["hint"], arch["age"], arch["source"]),
                         remaining,
@@ -11307,7 +11762,7 @@ class MemeWiki(Star):
             #    「不该查」的代价只是等闸门那一下（默认 1.2s，可配）。
             # ②.5 前缀候选（「妈妈」→「妈妈契约」）：只喂给已有的守门人调用，
             #      不额外发请求；守门人挑中哪条就直接用本地词条。
-            cands = [] if direct else self._prefix_candidates(query, scope=scope)
+            cands = [] if direct else await asyncio.to_thread(self._prefix_candidates, query, scope=scope)
             verdict = self._worth_search(raw, query)
             if verdict is False:
                 local = self._local_term_block(query, raw, scope=scope)
@@ -11402,7 +11857,7 @@ class MemeWiki(Star):
         命中就返回词条注入块；没命中按模式返回「可以自己搜」的提示或 ""。
         这个协程可能被闸门取消，所以**不要在这里写 req**，只返回文本。
         """
-        if self._recycled(query):
+        if await self._recycled_async(query):
             return ""
         # ③ 10 分钟内的重复查询：搜到过就复用结果，没搜到就别再联网。
         #    群里连着刷「杂鱼」「杂鱼杂鱼」「666」时，这一段能省掉大半搜索。
@@ -11424,7 +11879,7 @@ class MemeWiki(Star):
             return ""
         # ③.5 存档里记过「搜过没结果」：短期内不再重复搜，省一次网络请求。
         if self._archive_enabled() and self._archive_miss_ttl() > 0:
-            neg = self._archive_get(query, self._archive_miss_ttl())
+            neg = await asyncio.to_thread(self._archive_get, query, self._archive_miss_ttl())
             if neg and neg["status"] == "miss":
                 logger.info(
                     f"[memewiki] 存档记录：{neg['age'] / 3600:.0f} 小时前搜过没结果，跳过联网: {query}"
@@ -11445,7 +11900,7 @@ class MemeWiki(Star):
             # 主对话照常继续；10 分钟内同词也不会重复联网。
             logger.info(f"[memewiki] 预查网络较慢，已静默跳过（>{FAST_TIMEOUT}s）: {query}")
             return ""
-        if self._recycled(query):
+        if await self._recycled_async(query):
             return ""
         cost_ms = (time.time() - t0) * 1000
         if not text or text.startswith(MISS_SENTINEL):
@@ -11458,7 +11913,7 @@ class MemeWiki(Star):
                 logger.info(f"[memewiki] 预查未命中: {query}，交给模型自己搜")
                 return self._miss_hint(query, scope=scope)
             ref = await self._search_fallback(event, query)
-            if self._recycled(query):
+            if await self._recycled_async(query):
                 return ""
             if ref:
                 self._remember_hit(query, ref, now, scope=scope)
@@ -11470,7 +11925,7 @@ class MemeWiki(Star):
                 self._metric("prefetch.online")
                 return self._search_hint(query, ref)
             # 存档里还有更早的「搜到过」，虽然过期了，总比什么都没有强
-            stale = self._archive_get(query, None) if self._archive_enabled() else None
+            stale = await asyncio.to_thread(self._archive_get, query) if self._archive_enabled() else None
             if stale and stale["status"] == "ok" and stale["hint"]:
                 logger.info(
                     f"[memewiki] 这次没搜到，回退 {stale['age'] / 86400:.0f} 天前的存档: {query}"
@@ -11479,7 +11934,7 @@ class MemeWiki(Star):
                     query, stale["hint"], stale["age"], stale["source"], stale=True
                 )
             # 确实没结果：记一笔，短期（默认 3 天）内不再重复搜
-            self._archive_put(query, "", "miss", status="miss")
+            await asyncio.to_thread(self._archive_put, query, "", "miss", status="miss")
             if mode == "auto":
                 logger.info(
                     f"[memewiki] 预查未命中: {query} ({cost_ms:.0f}ms)，搜索也没结果，提示模型自己搜"
@@ -11491,5 +11946,5 @@ class MemeWiki(Star):
             return ""
         logger.info(f"[memewiki] 预查命中: {query} ({len(text)} 字, {cost_ms:.0f}ms)")
         self._metric("prefetch.online")
-        self._archive_put(query, text, "dict")
+        await asyncio.to_thread(self._archive_put, query, text, "dict")
         return self._dict_hint(query, text, scope=scope)

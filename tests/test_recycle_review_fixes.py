@@ -150,26 +150,22 @@ class ReviewFixTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(status,0)
                 self.assertTrue(data["recycle_blocked"])
         self.assertEqual(self.calls,[])
-    async def test_alias_request_holds_file_lock_not_sqlite_transaction(self):
-        checked = []
-        def enter():
-            start = time.monotonic()
-            with self.assertRaisesRegex(ValueError,"本次未删除"): self.delete()
-            self.assertLess(time.monotonic()-start,0.5)
-            self.assertTrue(self.p._archive_put("其它正常词","材料","search"))
-            checked.append(True)
-        self.response = lambda method:Response(200,{"items":[{"title":"测试梗","aliases":[]}]},enter) if method=="GET" else Response(202,{"request_id":"offline-1"},enter)
+    async def test_alias_get_does_not_hold_file_lock_and_deletion_blocks_post(self):
+        async def enter():
+            self.assertEqual(await asyncio.to_thread(self.delete), ["测试梗"])
+            self.assertTrue(await asyncio.to_thread(self.p._archive_put, "其它正常词", "材料", "search"))
+        self.response = lambda method: Response(200, {"items": [{"title": "测试梗", "aliases": []}]}, enter)
         result = await self.upload()
-        self.assertEqual((result["ok"],len(checked)),(1,2))
-        self.assertEqual([call[0] for call in self.calls],["GET","POST"])
-        self.p._quota_add.assert_called_once()
-        self.delete()
-    async def test_alias_lock_busy_skips_without_external_request(self):
+        self.assertEqual(result["ok"], 0)
+        self.assertEqual([call[0] for call in self.calls], ["GET"])
+        self.p._quota_add.assert_not_called()
+    async def test_alias_post_lock_busy_skips_write_request(self):
         with self.p._term_permit("unrelated") as allowed:
             self.assertTrue(allowed)
             result = await self.upload()
-        self.assertEqual(self.calls,[])
+        self.assertEqual([call[0] for call in self.calls], ["GET"])
         self.assertEqual(result["ok"],0)
+        self.p._quota_add.assert_not_called()
         self.assertIn("锁忙",result["skipped"][0])
         self.assertIsNotNone(self.p._archive_get("测试梗"))
     async def test_detail_delete_while_thread_queued_discards_new_response(self):

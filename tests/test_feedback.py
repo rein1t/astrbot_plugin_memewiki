@@ -77,6 +77,9 @@ class _Event:
     def get_sender_name(self):
         return "小明"
 
+    def is_admin(self):
+        return True
+
     def plain_result(self, text):
         return ("plain", text)
 
@@ -297,6 +300,9 @@ class ContentMdGuardTests(unittest.TestCase):
 
 
 class _WatchEvent:
+    def is_admin(self):
+        return True
+
     def __init__(self, text: str):
         self.message_str = text
         self.unified_msg_origin = "test:GroupMessage:1"

@@ -320,13 +320,14 @@ class ArchiveBatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.hint_of("甲"), SUMMARY, "生成不合格绝不能覆盖旧正文")
 
     async def test_source_read_error_is_reported_per_entry(self):
-        from correction_source import SourceReadError
-
         self.put("甲")
-        self.p._summarize_search = self.fake_summary(SourceReadError("没有取得指定网页正文"))
+        self.p._summarize_search = mock.AsyncMock()
+        fetch = mock.AsyncMock(return_value=[])
+        with mock.patch.dict(probe_globals(), {"fetch_correction_sources": fetch}):
+            _, payload = await self.run_batch({"direction": "按 https://example.com/a 重新核对"})
 
-        _, payload = await self.run_batch({"direction": "按 https://example.com/a 重新核对"})
-
+        fetch.assert_awaited_once()
+        self.p._summarize_search.assert_not_awaited()
         self.assertEqual(payload["done"], [])
         self.assertIn("指定网页未能取材", payload["failed"][0]["reason"])
         self.assertEqual(self.hint_of("甲"), SUMMARY)

@@ -11,8 +11,11 @@
 """
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import re
+import tempfile
 import time
 import unicodedata
 from pathlib import Path
@@ -121,11 +124,27 @@ def dump_cache(names, total=None, now: float | None = None) -> dict:
 
 def write_cache(path: Path, payload: dict) -> None:
     """原子写缓存；失败只影响下次重新取，不影响本次整理。"""
+    tmp = None
     try:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(path)
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, prefix=".tag-catalog-", suffix=".tmp", delete=False,
+            mode="w", encoding="utf-8", newline="\n",
+        ) as handle:
+            tmp = Path(handle.name)
+            json.dump(payload, handle, ensure_ascii=False)
+        for attempt in range(4):
+            try:
+                tmp.replace(path)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 3:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
     except OSError:
         pass
+    finally:
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)

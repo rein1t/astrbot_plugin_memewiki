@@ -26,6 +26,7 @@ import urllib.parse
 from collections import deque
 from datetime import datetime
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -112,9 +113,20 @@ def _load_main_probes():
         "_archive_ttl", "_archive_miss_ttl", "_archive_days", "_split_sections",
         "_detail_file", "_write_detail_cache", "_term_permit", "_detail_cached", "_cand_online_fill", "_astrbot_search", "_gate_llm", "_network_stage",
         "lookup", "_local_detail", "_humanize_search", "_json_pairs", "_one_line", "_search_hint",
-        "_pick_readable_db_path", "_db_count", "_db_body_rows", "_db_signature",
+        "_pick_readable_db_path", "_db_count", "_db_body_rows", "_db_full_list_verified", "_db_signature",
         "_readable_db_path", "_db_warn_once",
         "_sync_budget", "_sync_cmd", "_sync_summary_from", "_sync_progress_text",
+        "_store_conn", "_sqlite_file_stamp", "_init_archive_schema", "_init_community_schema", "_init_submissions_schema",
+        "_recycle_tombstones", "_recycled_async", "_build_recycle_index", "_invalidate_recycle_index", "_cancel_recycled_requests",
+        "_archive_term_key", "_archive_item", "_live_archive_material", "_archive_touch", "_archive_miss_top",
+        "_metrics_snapshot", "_metrics_trend", "_ranking_db_lock", "_source_coverage", "_archive_miss_items",
+        "_api_source_coverage", "_api_miss", "_api_miss_ignore", "_archive_miss_ignore", "_guess_score_delete", "_alias_pending_items",
+        "_api_stats", "_archive_stats", "_api_alias_pending", "_api_alias_reconcile", "_api_guess_top", "_search_fallback",
+        "_wake_words", "slang_cmd", "contribute_upload_cmd", "contribute_keyword_cmd", "_terms_recycled",
+        "_video_prepare", "_video_drop_unissued", "_video_record_receipt",
+        "_json_body", "_aliases_io", "_load_font", "_prune_timed_cache", "_persist_aliases", "_delete_saved_alias",
+        "_report_cache_seconds", "_api_aliases_save", "_api_aliases_delete", "_api_alias_delete", "_api_report",
+        "_reload_db", "_save_state", "_cache_sweep", "_invalidate_term_cache",
     }
     wanted_constants = {
         "_EDGE_CHARS", "_AT_MENTION", "_WAKE_WORDS", "_ASK_PATTERN",
@@ -136,8 +148,9 @@ def _load_main_probes():
         "PLUGIN_DIR", "SYNC_SCRIPT", "SYNC_HARD_TIMEOUT", "SYNC_TIMEOUT_MSG",
         "SYNC_BUDGET_DEFAULT", "SYNC_BUDGET_MIN", "SYNC_BUDGET_MAX", "SYNC_SUMMARY_PREFIX",
         "CATALOG_PROMPT_NAMES", "CATALOG_PROMPT_CHARS",
+        "_CAND_ONLINE_MAX", "_FEEDBACK_TTL", "_FEEDBACK_PENDING_MAX", "_CONTRIB_CONFIRM_MAX", "_PENDING_CONFIRM_MAX", "_REPORT_CACHE_MAX",
     }
-    helpers = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted_methods]
+    helpers = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in wanted_methods]
     module_classes = [
         n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "_TermTrie"
     ]
@@ -186,7 +199,8 @@ def _load_main_probes():
     ns = {"__file__": str(MAIN_PATH), "sys": sys, "parse_summary":draft.parse_summary, "tag_catalog": catalog, "metadata_values":draft.metadata_values, "SourceReadError":source.SourceReadError, "correction_urls":source.correction_urls, "fetch_correction_sources":source.fetch_correction_sources,"recycle_key": guard.recycle_key, "recycle_lock": guard.recycle_lock, "os": os, "Path": Path, "contextlib": contextlib, "time": time,
           "re": re, "urllib": urllib, "threading": threading, "unicodedata": unicodedata, "sqlite3": sqlite3, "asyncio": asyncio, "json": json,
           "hashlib": hashlib, "datetime": datetime, "deque": deque, "logger": mock.Mock(),
-          "htmllib": htmllib,
+          "htmllib": htmllib, "lru_cache": lru_cache, "tempfile": tempfile,
+          "read_tombstones": guard.read_tombstones,
           "parsedate_to_datetime": parsedate_to_datetime,
           "Image": Image, "ImageDraw": ImageDraw, "ImageFont": ImageFont,
           "_font": lambda *a, **k: ImageFont.load_default(),
@@ -219,6 +233,7 @@ class MainQueryTests(unittest.TestCase):
         p = Probe()
         p._titles = {}
         p._title_exists = lambda value: value in {"阿一古", "已取餐"}
+        p._WAKE_WORDS = ("ds",)
         self.assertEqual(p._clean_text("@小明 ds阿一古"), "阿一古")
         self.assertEqual(p._clean_text("dssq"), "dssq")
         self.assertEqual(p._extract_meme_query("阿一古是什么意思"), "阿一古")
@@ -282,7 +297,7 @@ class MainPersistenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(OSError, "simulated replace failure"):
                     Probe._write_text(path, "new content")
             self.assertEqual(path.read_bytes(), b"old content")
-            self.assertFalse(path.with_name(path.name + ".tmp").exists())
+            self.assertEqual(list(path.parent.glob("*.tmp")), [])
 
     def test_long_path_write_replace_and_cleanup(self):
         # Exercise actual open/replace, not a mocked _fs_path. Build a long path

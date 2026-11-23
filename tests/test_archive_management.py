@@ -136,7 +136,12 @@ class ArchiveManagementTests(unittest.IsolatedAsyncioTestCase):
         self.put("Test梗"); self.p._archive_delete(["Test梗"],by_name=True)
         for q in ("ＴＥＳＴ梗","test梗!","Test梗Test梗","叫法","群叫法","test-slug"):
             self.assertTrue(self.p._recycled(q),q)
-        self.p._aliases["后来别名"] = "Test梗"
+        self.p._aliases_lock = asyncio.Lock()
+        self.p._aliases_path = Path(self.tmp.name) / "aliases.json"
+        self.p._backup_previous = self.p._ensure_v1_backup = lambda path: None
+        with route(self.p._api_aliases_save, {"alias": "后来别名", "target": "Test梗"}):
+            saved = await self.p._api_aliases_save()
+        self.assertEqual(saved["status"], "ok")
         self.assertTrue(self.p._recycled("后来别名"))
         self.assertFalse(self.p._recycled("其它词"))
     async def test_prompt_reaches_provider_and_raw_source_preserved(self):
@@ -208,20 +213,18 @@ class ArchiveManagementTests(unittest.IsolatedAsyncioTestCase):
             _,resolved=sync.fetch_details(data,{"测试词":"old"},0,refresh={"old"})
         self.assertIn("old",resolved)
         self.assertEqual(old.read_text(encoding="utf-8"),"旧词库正文")
-    async def test_sync_lock_busy_delete_is_fast_and_does_not_hold_sqlite(self):
+    async def test_sync_network_allows_delete_and_discards_late_detail(self):
         sync = load_sync_module(); data=Path(self.tmp.name)
         self.p._archive_path=data/"search_archive.db"; self.put("测试词")
-        def response(url):
-            started=time.monotonic()
-            with self.assertRaisesRegex(ValueError,"本次未删除"):
-                self.p._archive_delete(["测试词"],by_name=True)
-            self.assertLess(time.monotonic()-started,0.5)
-            self.assertTrue(self.p._archive_put("其它词",SUMMARY,"search"))
-            return {"item":{"title":"测试词","usage":"详情"}}
-        with mock.patch.object(sync,"api_get",side_effect=response):
-            sync.fetch_details(data,{"测试词":"test"},0,refresh={"test"})
-        self.assertIsNotNone(self.p._archive_material("测试词"))
-        self.p._archive_delete(["测试词"],by_name=True)
+        def response(url, **kwargs):
+            self.assertEqual(self.p._archive_delete(["测试词"], by_name=True), ["测试词"])
+            self.assertTrue(self.p._archive_put("其它词", SUMMARY, "search"))
+            return {"item": {"title": "测试词", "usage": "详情"}}
+        with mock.patch.object(sync, "api_get", side_effect=response) as get:
+            sync.fetch_details(data, {"测试词": "test"}, 0, refresh={"test"})
+        get.assert_called_once()
+        self.assertIsNone(self.p._archive_material("测试词"))
+        self.assertFalse((data / "details/test.json").exists())
         self.assertTrue(self.p._recycled("测试词"))
     async def test_sync_delete_between_response_and_write_discards_result(self):
         sync=load_sync_module(); data=Path(self.tmp.name)

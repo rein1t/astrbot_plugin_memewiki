@@ -55,7 +55,7 @@ Lifecycle = ns['Lifecycle']
 # 把孙进程 pid 写进文件，然后自己长睡。用来验证收树是否真的收干净。
 CHILD_WITH_GRANDCHILD = (
     "import subprocess,sys,time\n"
-    "g=subprocess.Popen([sys.executable,'-c','import time;time.sleep(120)'])\n"
+    "g=subprocess.Popen([sys.executable, '-B','-c','import time;time.sleep(120)'])\n"
     "open(sys.argv[1],'w').write(str(g.pid))\n"
     "time.sleep(120)\n"
 )
@@ -124,7 +124,7 @@ class SyncLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_normal_child_exit_preserves_utf8_output_and_clears_handle(self):
         obj = self.instance()
-        cmd = [sys.executable, '-c', "print('同步完成')"]
+        cmd = [sys.executable, '-B', '-c', "print('同步完成')"]
         rc, text = await obj._run_sync_process(cmd, dict(os.environ, PYTHONIOENCODING='utf-8'))
         self.assertEqual(rc, 0)
         self.assertIn('同步完成', text)
@@ -132,21 +132,21 @@ class SyncLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_nonzero_return_code_is_preserved(self):
         rc, _ = await self.instance()._run_sync_process(
-            [sys.executable, '-c', 'raise SystemExit(7)'], dict(os.environ))
+            [sys.executable, '-B', '-c', 'raise SystemExit(7)'], dict(os.environ))
         self.assertEqual(rc, 7)
 
     async def test_unsupported_async_subprocess_uses_blocking_fallback(self):
         obj = self.instance()
         with patch.object(asyncio, 'create_subprocess_exec', side_effect=NotImplementedError):
             rc, text = await obj._run_sync_process(
-                [sys.executable, '-c', "print('fallback')"], dict(os.environ))
+                [sys.executable, '-B', '-c', "print('fallback')"], dict(os.environ))
         self.assertEqual(rc, 0)
         self.assertIn('fallback', text)
 
     async def test_terminate_kills_inflight_sync_child_before_discarding_handle(self):
         obj = self.instance()
         task = asyncio.create_task(obj._run_sync_process(
-            [sys.executable, '-c', 'import time; time.sleep(60)'], dict(os.environ)))
+            [sys.executable, '-B', '-c', 'import time; time.sleep(60)'], dict(os.environ)))
         obj._sync_task = task
         proc = None
         try:
@@ -185,7 +185,7 @@ class SyncLifecycleTests(unittest.IsolatedAsyncioTestCase):
         pidfile = Path(self.id().replace('.', '_') + '_cancel.pid')
         pidfile = Path(tempfile.gettempdir()) / pidfile
         task = asyncio.create_task(obj._run_sync_process(
-            [sys.executable, '-c', CHILD_WITH_GRANDCHILD, str(pidfile)], dict(os.environ)))
+            [sys.executable, '-B', '-c', CHILD_WITH_GRANDCHILD, str(pidfile)], dict(os.environ)))
         obj._sync_task = task
         grandchild = 0
         try:
@@ -211,7 +211,7 @@ class SyncLifecycleTests(unittest.IsolatedAsyncioTestCase):
         obj = self.instance()
         pidfile = Path(tempfile.gettempdir()) / (self.id().replace('.', '_') + '_term.pid')
         task = asyncio.create_task(obj._run_sync_process(
-            [sys.executable, '-c', CHILD_WITH_GRANDCHILD, str(pidfile)], dict(os.environ)))
+            [sys.executable, '-B', '-c', CHILD_WITH_GRANDCHILD, str(pidfile)], dict(os.environ)))
         obj._sync_task = task
         grandchild = 0
         try:
@@ -238,7 +238,7 @@ class SyncLifecycleTests(unittest.IsolatedAsyncioTestCase):
         obj._sync_gen = 7
         rc, text = await asyncio.to_thread(
             obj._run_sync_process_blocking,
-            [sys.executable, '-c', CHILD_WITH_GRANDCHILD, str(pidfile)],
+            [sys.executable, '-B', '-c', CHILD_WITH_GRANDCHILD, str(pidfile)],
             dict(os.environ), 0)
         grandchild = read_pidfile(pidfile)
         try:
@@ -272,12 +272,12 @@ class SyncLifecycleTests(unittest.IsolatedAsyncioTestCase):
         # 外层起完孙进程、写下 pid 就退出，模拟「句柄已死、树还没收干净」。
         child = (
             "import subprocess,sys,time\n"
-            "g=subprocess.Popen([sys.executable,'-c','import time;time.sleep(120)'])\n"
+            "g=subprocess.Popen([sys.executable, '-B','-c','import time;time.sleep(120)'])\n"
             "open(sys.argv[1],'w').write(str(g.pid))\n"
             "time.sleep(0.05)\n"
         )
         proc = subprocess.Popen(
-            [sys.executable, "-c", child, str(pidfile)],
+            [sys.executable, '-B', "-c", child, str(pidfile)],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             env=dict(os.environ, PYTHONIOENCODING="utf-8"))
         grandchild = 0
@@ -317,7 +317,7 @@ class SyncLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(TimeoutError) as caught:
                     await asyncio.wait_for(
                         obj._run_sync_process(
-                            [sys.executable, "-c", CHILD_WITH_GRANDCHILD, str(pidfile)],
+                            [sys.executable, '-B', "-c", CHILD_WITH_GRANDCHILD, str(pidfile)],
                             dict(os.environ, PYTHONIOENCODING="utf-8")),
                         timeout=60)
             self.assertIn("已强制结束", str(caught.exception))

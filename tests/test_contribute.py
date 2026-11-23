@@ -291,7 +291,7 @@ class PublicLookupTests(unittest.IsolatedAsyncioTestCase):
     async def test_hit_requires_exact_title_or_alias(self):
         p = Probe()
 
-        async def fake(method, path, payload=None, *, params=None, token="", idem="", timeout=10.0):
+        async def fake(method, path, payload=None, *, params=None, token="", idem="", timeout=10.0, terms=()):
             return 200, {"items": [{"title": "别的"}, {"title": "康神开播了"}]}
 
         p._wiki_request = fake
@@ -302,7 +302,7 @@ class PublicLookupTests(unittest.IsolatedAsyncioTestCase):
     async def test_no_exact_is_miss(self):
         p = Probe()
 
-        async def fake(method, path, payload=None, *, params=None, token="", idem="", timeout=10.0):
+        async def fake(method, path, payload=None, *, params=None, token="", idem="", timeout=10.0, terms=()):
             return 200, {"items": [{"title": "康神开播了（切片）"}]}
 
         p._wiki_request = fake
@@ -311,13 +311,13 @@ class PublicLookupTests(unittest.IsolatedAsyncioTestCase):
     async def test_404_is_miss_and_network_error_is_error(self):
         p = Probe()
 
-        async def missing(method, path, payload=None, *, params=None, token="", idem="", timeout=10.0):
+        async def missing(method, path, payload=None, *, params=None, token="", idem="", timeout=10.0, terms=()):
             return 404, {}
 
         p._wiki_request = missing
         self.assertEqual((await p._public_lookup("x"))[0], "miss")
 
-        async def broken(method, path, payload=None, *, params=None, token="", idem="", timeout=10.0):
+        async def broken(method, path, payload=None, *, params=None, token="", idem="", timeout=10.0, terms=()):
             return 0, {"error": "timeout"}
 
         p._wiki_request = broken

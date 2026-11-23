@@ -209,7 +209,7 @@
   .log { background: rgba(120,105,80,.08); border-radius: 2px; }
   .hint { color: #7a7466; }
   .wrap::after {
-    content: "AstrBot · memewiki 2.0.1";
+    content: "AstrBot · memewiki 2.1.0";
     position: absolute; right: 28px; bottom: 12px;
     font: 10px Consolas, ui-monospace, monospace;
     color: #8b8577; letter-spacing: .08em;
@@ -397,7 +397,7 @@
       <div class="hint" id="rankHint"></div>
       <div class="tableWrap" style="margin-top:10px;">
         <table><thead><tr><th style="width:52px">#</th><th style="width:190px">词</th><th>次数</th><th style="width:100px">标记</th><th style="width:70px">操作</th></tr></thead>
-        <tbody id="rankBody"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody></table>
+        <tbody id="rankBody"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody></table>
       </div>
       <div class="status" id="rankStatus"></div>
     </div>
@@ -659,6 +659,9 @@
     if (qScope !== null) scope = qScope;
   } catch (e) { /* 老浏览器忽略 */ }
   var activeTab = "dashboard";
+  var scopeRevision = 0;
+  var scopedLoadSeq = Object.create(null);
+  var dashInFlight = 0;
   var archiveOrder = "desc";
   var archivePage = 1;
   var archiveQuery = "";
@@ -668,6 +671,8 @@
   var archiveLoadSeq = 0;
   var rankPeriod = "week";
   var syncTimer = null;
+  var syncLoadSeq = 0;
+  var syncStarting = false;
   var dashTimer = null;
   var flashTimer = null;
 
@@ -746,6 +751,12 @@
     var sep = path.indexOf("?") >= 0 ? "&" : "?";
     return path + sep + "scope=" + encodeURIComponent(scope);
   }
+  function beginScopedLoad(key) {
+    var seq = (scopedLoadSeq[key] || 0) + 1;
+    scopedLoadSeq[key] = seq;
+    var revision = scopeRevision;
+    return function () { return revision === scopeRevision && seq === scopedLoadSeq[key]; };
+  }
   function isGroup() { return !!scope; }
   function scopeLabel() {
     var opt = $("scope").selectedOptions && $("scope").selectedOptions[0];
@@ -767,11 +778,23 @@
     btn.classList.remove("armed");
     if (btn.dataset.label) btn.textContent = btn.dataset.label;
   }
-  function confirmInline(btn, onYes, label) {
+  function confirmInline(btn, onYes, label, restoreButton) {
+    // 已在执行，不再次布防，也不覆盖调用方的进行中提示。
+    if (btn.disabled) return true;
     if (btn.dataset.armed === "1") {
       if (Date.now() - Number(btn.dataset.armedAt || 0) < 350) return false;
       disarm(btn);
-      onYes();
+      btn.disabled = true;
+      function restore() {
+        if (restoreButton) restoreButton();
+        else btn.disabled = false;
+      }
+      try {
+        Promise.resolve(onYes()).finally(restore).catch(function (e) { console.error(e); });
+      } catch (e) {
+        restore();
+        throw e;
+      }
       return true;
     }
     if (!btn.dataset.label) btn.dataset.label = btn.textContent;
@@ -795,12 +818,15 @@
       return '<option value="' + esc(it.scope) + '">' + esc(label) + '</option>';
     }).join("");
     var found = items.some(function (it) { return it.scope === scope; });
-    if (!found) scope = "";
+    if (!found && scope) { scope = ""; scopeRevision += 1; }
     sel.value = scope;
     updateScopeHints();
   }
 
   function activate(tab) {
+    if (activeTab === "archive" && tab !== "archive") stopArcBatchPoll();
+    if (activeTab === "sync" && tab !== "sync") stopSyncPoll();
+    arcBatchPaused = tab !== "archive";
     activeTab = tab;
     Array.prototype.forEach.call(document.querySelectorAll("#tabs button"), function (b) {
       b.classList.toggle("active", b.dataset.tab === tab);
@@ -817,7 +843,7 @@
     else if (tab === "terms") loadTerms();
     else if (tab === "aliases") loadAliases();
     else if (tab === "ranking") { loadRanking(); loadGuessTop(); }
-    else if (tab === "archive") loadArchive();
+    else if (tab === "archive") { loadArchive(); loadArcBatchState(); }
     else if (tab === "sync") loadSync();
     else if (tab === "contribute") loadContribute();
     else if (tab === "groupnames") loadGroupNames();
@@ -826,8 +852,11 @@
   /* ---------------- 仪表盘 ---------------- */
 
   async function loadDashboard() {
+    var current = beginScopedLoad("dashboard");
+    dashInFlight += 1;
     try {
       var payload = unwrap(await api("GET", withScope("stats?days=14")));
+      if (!current()) return;
       var db = payload.db || {};
       $("dbCount").textContent = db.count == null ? "–" : db.count;
       $("dbHint").textContent = (db.bundled ? "随包词库" : "运行词库") + " · " + fmtSize(db.size) + (db.mtime ? " · 更新于 " + fmtTime(db.mtime) : "");
@@ -873,7 +902,9 @@
         return '<div style="display:flex;gap:8px;padding:4px 0;"><span style="width:18px;color:var(--muted);">' + (i + 1) + '</span><span style="flex:1;font-weight:600;">' + esc(m.term) + '</span><span>' + (m.searches || 1) + " 次</span></div>";
       }).join("") : '<div class="empty">最近没有查不到的词。</div>';
     } catch (e) {
-      flash("仪表盘加载失败：" + (e.message || e), "err");
+      if (current()) flash("仪表盘加载失败：" + (e.message || e), "err");
+    } finally {
+      dashInFlight -= 1;
     }
   }
 
@@ -882,9 +913,11 @@
   var termItems = [];
 
   async function loadTerms() {
+    var current = beginScopedLoad("terms");
     try {
       $("termBody").innerHTML = '<tr><td colspan="4" class="empty">加载中…</td></tr>';
       var payload = unwrap(await api("GET", withScope("terms")));
+      if (!current()) return;
       var items = (payload && payload.items) || [];
       termItems = items;
       $("termCount").textContent = items.length;
@@ -895,6 +928,7 @@
           '<button class="del" data-name="' + esc(it.name) + '">删除</button></td></tr>';
       }).join("") : '<tr><td colspan="4" class="empty">还没有黑话</td></tr>';
     } catch (e) {
+      if (!current()) return;
       $("termBody").innerHTML = '<tr><td colspan="4" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
     }
   }
@@ -962,13 +996,15 @@
     if (!btn) return;
     var name = btn.getAttribute("data-name");
     var ok = confirmInline(btn, async function () {
+      var revision = scopeRevision;
       try {
-        await api("POST", "terms/delete", { scope: scope, name: name });
+        var p = unwrap(await api("POST", "terms/delete", { scope: scope, name: name }));
+        if (!p || p.status !== "ok") throw new Error(p && p.message || "删除失败");
+        if (revision !== scopeRevision) return;
         setStatus($("termStatus"), "已删除「" + name + "」", "ok");
         await loadTerms();
       } catch (e) {
-        setStatus($("termStatus"), "删除失败：" + (e.message || e), "err");
-        btn.disabled = false;
+        if (revision === scopeRevision) setStatus($("termStatus"), "删除失败：" + (e.message || e), "err");
       }
     });
     if (!ok) setStatus($("termStatus"), "再点一次确认删除「" + name + "」");
@@ -979,9 +1015,11 @@
   var aliasItems = [];
 
   async function loadAliases() {
+    var current = beginScopedLoad("aliases");
     try {
       $("aliasBody").innerHTML = '<tr><td colspan="3" class="empty">加载中…</td></tr>';
       var payload = unwrap(await api("GET", withScope("aliases")));
+      if (!current()) return;
       var items = (payload && payload.items) || [];
       aliasItems = items;
       $("aliasCount").textContent = items.length;
@@ -991,6 +1029,7 @@
           '<button class="del" data-alias="' + esc(it.alias) + '">删除</button></td></tr>';
       }).join("") : '<tr><td colspan="3" class="empty">还没有别名</td></tr>';
     } catch (e) {
+      if (!current()) return;
       $("aliasBody").innerHTML = '<tr><td colspan="3" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
     }
   }
@@ -1071,13 +1110,15 @@
     if (!btn) return;
     var alias = btn.getAttribute("data-alias");
     var ok = confirmInline(btn, async function () {
+      var revision = scopeRevision;
       try {
-        await api("POST", "aliases/delete", { scope: scope, alias: alias });
+        var p = unwrap(await api("POST", "aliases/delete", { scope: scope, alias: alias }));
+        if (!p || p.status !== "ok") throw new Error(p && p.message || "删除失败");
+        if (revision !== scopeRevision) return;
         setStatus($("aliasStatus"), "已删除「" + alias + "」", "ok");
         await loadAliases();
       } catch (e) {
-        setStatus($("aliasStatus"), "删除失败：" + (e.message || e), "err");
-        btn.disabled = false;
+        if (revision === scopeRevision) setStatus($("aliasStatus"), "删除失败：" + (e.message || e), "err");
       }
     });
     if (!ok) setStatus($("aliasStatus"), "再点一次确认删除「" + alias + "」");
@@ -1086,13 +1127,16 @@
   /* ---------------- 梗榜 ---------------- */
 
   async function loadRanking() {
+    var current = beginScopedLoad("ranking");
     if (!isGroup()) {
       $("rankBody").innerHTML = '<tr><td colspan="5" class="empty">请先在顶部选一个群</td></tr>';
+      setStatus($("rankStatus"), "");
       return;
     }
     try {
       $("rankBody").innerHTML = '<tr><td colspan="5" class="empty">加载中…</td></tr>';
       var payload = unwrap(await api("GET", withScope("ranking?period=" + encodeURIComponent(rankPeriod))));
+      if (!current()) return;
       var rows = (payload && payload.items) || [];
       var max = rows.length ? Math.max.apply(null, rows.map(function (r) { return r.hits || 0; })) : 1;
       $("rankBody").innerHTML = rows.length ? rows.map(function (r, i) {
@@ -1104,6 +1148,7 @@
       var terms = payload.terms || 0;
       setStatus($("rankStatus"), rows.length ? "共捕捉 " + total + " 次，涉及 " + terms + " 个梗。" : "");
     } catch (e) {
+      if (!current()) return;
       $("rankBody").innerHTML = '<tr><td colspan="5" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
     }
   }
@@ -1143,21 +1188,24 @@
         var result = unwrap(await api("POST", "ranking/delete", { scope: scope, term: btn.dataset.term }));
         if (result.status === "error") throw new Error(result.message);
         await loadRanking();
-      } catch (e) { setStatus($("rankStatus"), "删除失败：" + (e.message || e), "err"); btn.disabled = false; }
+      } catch (e) { setStatus($("rankStatus"), "删除失败：" + (e.message || e), "err"); }
     });
   });
 
   /* ---------------- 档案 ---------------- */
 
-  /* 跨页累计的勾选集合：按词名记，翻页不清空，点「清空选择」或取消勾选才移除。 */
-  var arcSelected = {};
+  /* 跨页累计的勾选集合：按词名记，翻页不清空，删除成功或取消勾选后移除。 */
+  var arcSelected = Object.create(null);
   var arcBatchTimer = null;
-  var arcBatchLast = null;
+  var arcBatchSeq = 0;
+  var arcBatchPaused = false;
+  var arcBatchAction = false;
+  var arcBatchRunning = false;
   /* 进度轮询间隔（毫秒）：整轮在后台跑，面板每 1.2 秒问一次状态。 */
   var ARC_BATCH_POLL_MS = 1200;
 
   function arcSelectionTerms() {
-    var seen = {};
+    var seen = Object.create(null);
     var out = [];
     function push(term) {
       if (!term || Object.prototype.hasOwnProperty.call(seen, term)) return;
@@ -1186,6 +1234,16 @@
       });
       all.checked = total > 0 && hit === total;
     }
+  }
+
+  function clearArchiveSelection(terms) {
+    var removed = new Set(terms);
+    terms.forEach(function (term) { delete arcSelected[term]; });
+    Array.prototype.forEach.call(document.querySelectorAll(".arc-select:checked"), function (cb) {
+      var item = (window.__arcItems || [])[Number(cb.dataset.idx)];
+      if (item && removed.has(item.term)) cb.checked = false;
+    });
+    syncArcSelectionInfo();
   }
 
   function syncArchivePager() {
@@ -1441,13 +1499,37 @@
       } finally {
         if (arcEditor === editor) { editor.submitting = false; btn.textContent = "提交站方审核"; syncArchiveEditor(); }
       }
-    }, "确认提交审核");
+    }, "确认提交审核", syncArchiveEditor);
   });
 
   function selectedArchiveTerms() { return arcSelectionTerms(); }
 
   function stopArcBatchPoll() {
-    if (arcBatchTimer) { clearTimeout(arcBatchTimer); arcBatchTimer = null; }
+    // 同时让已经发出的状态读取失效，防止迟到的响应重新挂轮询。
+    if (arcBatchTimer !== null) { clearTimeout(arcBatchTimer); arcBatchTimer = null; }
+    return ++arcBatchSeq;
+  }
+
+  function arcBatchVisible() { return !arcBatchPaused && !document.hidden; }
+
+  function isBusyResponse(result) {
+    // bridge 有时只传回 HTTP 状态；明确的业务错误（如档案未开启）不是 busy。
+    var response = (result && result.response) || result;
+    var p = unwrap(response);
+    if (p && p.status === "busy") return true;
+    if (p && p.status === "error") return false;
+    var code = response && (response.statusCode || response.status || response.code);
+    return Number(code) === 409 || /\b409\b/.test(String(result && (result.message || result) || ""));
+  }
+  async function postBackgroundJob(path, body) {
+    var result;
+    try {
+      result = await api("POST", path, body);
+    } catch (e) {
+      if (!isBusyResponse(e)) throw e;
+      return { status: "busy" };
+    }
+    return isBusyResponse(result) ? { status: "busy" } : unwrap(result);
   }
 
   function arcBatchStatusText(p) {
@@ -1465,28 +1547,37 @@
   }
 
   function renderArcBatch(p) {
-    var failed = (p && p.failed) || [];
-    setStatus($("arcStatus"), arcBatchStatusText(p), failed.length ? "warn" : (p && p.running ? "" : "ok"));
-    var stop = $("arcBatchCancel");
-    if (stop) stop.hidden = !(p && p.running);
+    var failed = p.failed || [];
+    arcBatchRunning = p.running === true;
+    setStatus($("arcStatus"), arcBatchStatusText(p), failed.length ? "warn" : (arcBatchRunning ? "" : "ok"));
+    $("arcBatchCancel").hidden = !arcBatchRunning;
   }
 
   function pollArcBatch() {
-    stopArcBatchPoll();
-    arcBatchTimer = setTimeout(async function () {
+    if (!arcBatchVisible() || arcBatchAction || arcBatchTimer !== null) return;
+    arcBatchTimer = setTimeout(function () {
       arcBatchTimer = null;
-      try {
-        var p = unwrap(await api("GET", "archive/batch/state"));
-        renderArcBatch(p);
-        if (p && p.running) { pollArcBatch(); return; }
-        arcBatchLast = p;
-        await loadArchive();
-      } catch (e) {
-        setStatus($("arcStatus"), "读取整理进度失败：" + (e.message || e) + "；已停止刷新，本地档案未改。", "err");
-        var stopBtn = $("arcBatchCancel");
-        if (stopBtn) stopBtn.hidden = true;
-      }
+      return loadArcBatchState(true);
     }, ARC_BATCH_POLL_MS);
+  }
+
+  async function loadArcBatchState(refreshArchive) {
+    if (!arcBatchVisible() || arcBatchAction) return;
+    var seq = stopArcBatchPoll();
+    try {
+      var p = unwrap(await api("GET", "archive/batch/state"));
+      if (seq !== arcBatchSeq || !arcBatchVisible()) return;
+      if (!p || p.status !== "ok" || typeof p.running !== "boolean") throw new Error(p && p.message || "进度不可用");
+      var wasRunning = arcBatchRunning;
+      renderArcBatch(p);
+      if (arcBatchRunning) pollArcBatch();
+      else if (refreshArchive || wasRunning) await loadArchive();
+    } catch (e) {
+      if (seq !== arcBatchSeq || !arcBatchVisible()) return;
+      setStatus($("arcStatus"), "读取整理进度失败：" + (e.message || e) + "；已停止刷新，后台进度未知，不能确认本地档案未改。", "err");
+      arcBatchRunning = false;
+      $("arcBatchCancel").hidden = true;
+    }
   }
 
   $("arcSelectAll").addEventListener("change", function () {
@@ -1510,7 +1601,7 @@
     syncArcSelectionInfo();
   });
   $("arcSelClear").addEventListener("click", function () {
-    arcSelected = {};
+    arcSelected = Object.create(null);
     Array.prototype.forEach.call(document.querySelectorAll(".arc-select"), function (cb) { cb.checked = false; });
     var all = $("arcSelectAll");
     if (all) all.checked = false;
@@ -1518,39 +1609,62 @@
   });
   $("arcBatchCancel").addEventListener("click", async function () {
     var btn = this;
+    if (arcBatchAction || btn.disabled || btn.hidden || !arcBatchVisible()) return;
+    arcBatchAction = true;
     btn.disabled = true;
+    var seq = stopArcBatchPoll();
+    var p;
     try {
-      var p = unwrap(await api("POST", "archive/batch/cancel", {}));
-      stopArcBatchPoll();
-      btn.hidden = true;
-      setStatus($("arcStatus"), (p && p.message) || "已停止整理；旧档案保留。", "warn");
-      await loadArchive();
+      p = unwrap(await api("POST", "archive/batch/cancel", {}));
+      if (!p || p.status !== "ok") throw new Error(p && p.message || "停止失败");
     } catch (e) {
-      setStatus($("arcStatus"), "停止整理失败：" + (e.message || e) + "；后台可能仍在整理，可稍后再点一次。", "err");
-      btn.hidden = false;
-    } finally { btn.disabled = false; }
+      if (seq === arcBatchSeq && arcBatchVisible()) setStatus($("arcStatus"), "停止整理失败：" + (e.message || e) + "；后台可能仍在整理，可稍后再点一次。", "err");
+    } finally {
+      arcBatchAction = false;
+      btn.disabled = false;
+    }
+    if (!arcBatchVisible()) return;
+    if (seq !== arcBatchSeq) { await loadArcBatchState(true); return; }
+    if (!p || p.status !== "ok") { pollArcBatch(); return; }
+    arcBatchRunning = false;
+    btn.hidden = true;
+    setStatus($("arcStatus"), p.message || "已停止整理；旧档案保留。", "warn");
+    await loadArchive();
   });
   $("arcBatchRefresh").addEventListener("click", function () {
     var btn = this;
+    if (arcBatchAction || btn.disabled || !arcBatchVisible()) return;
     var terms = selectedArchiveTerms();
     var label = terms.length ? "整理选中的 " + terms.length + " 条" : "整理全部待整理档案";
     var body = terms.length ? { terms: terms } : {};
     setStatus($("arcStatus"), "准备" + label + "；整理只改本地正文，不会自动上传。");
     confirmInline(btn, async function () {
-      btn.disabled = true;
-      stopArcBatchPoll();
+      var stopBtn = $("arcBatchCancel");
+      arcBatchAction = true;
+      stopBtn.disabled = true;
+      var seq = stopArcBatchPoll();
+      var p, error;
       try {
-        var p = unwrap(await api("POST", "archive/batch", body));
-        if (!p || p.status !== "ok") throw new Error((p && p.message) || "整理失败");
-        renderArcBatch(p);
-        if (p.running) { pollArcBatch(); return; }
-        arcBatchLast = p;
-        await loadArchive();
+        p = await postBackgroundJob("archive/batch", body);
+        if (!p || (p.status !== "ok" && p.status !== "busy")) throw new Error(p && p.message || "整理失败");
       } catch (e) {
-        setStatus($("arcStatus"), "一键整理失败：" + (e.message || e) + "；本地档案未改。", "err");
-        var stopBtn = $("arcBatchCancel");
-        if (stopBtn) stopBtn.hidden = true;
-      } finally { btn.disabled = false; }
+        error = e;
+      } finally {
+        arcBatchAction = false;
+        stopBtn.disabled = false;
+      }
+      if (!arcBatchVisible()) return;
+      if (seq !== arcBatchSeq) { await loadArcBatchState(true); return; }
+      if (error) {
+        setStatus($("arcStatus"), "一键整理失败：" + (error.message || error) + "；无法确认本地档案未改，请重新进入档案页核对。", "err");
+        if (arcBatchRunning) pollArcBatch();
+        else stopBtn.hidden = true;
+        return;
+      }
+      if (p.status === "busy") { await loadArcBatchState(true); return; }
+      renderArcBatch(p);
+      if (arcBatchRunning) pollArcBatch();
+      else await loadArchive();
     }, "确认" + label);
   });
   $("arcDeleteSelected").addEventListener("click", function () {
@@ -1560,11 +1674,11 @@
     confirmInline(btn, async function () {
       try {
         var p = unwrap(await api("POST", "archive/delete", { terms: terms }));
-        if (p.status === "error") throw new Error(p.message);
+        if (!p || p.status !== "ok") throw new Error(p && p.message || "删除失败");
+        clearArchiveSelection(terms);
         await loadArchive();
         setStatus($("arcStatus"), "已移入回收站 " + p.removed + " 条，剩余编号已重排", "ok");
       } catch (e) { setStatus($("arcStatus"), "删除失败：" + (e.message || e), "err"); }
-      finally { btn.disabled = false; }
     });
   });
   $("arcBody").addEventListener("click", function (ev) {
@@ -1580,12 +1694,12 @@
       var ok = confirmInline(del, async function () {
         try {
           var p = unwrap(await api("POST", "archive/delete", { term: term }));
-          if (p.status === "error") throw new Error(p.message);
+          if (!p || p.status !== "ok") throw new Error(p && p.message || "删除失败");
+          clearArchiveSelection([term]);
           setStatus($("arcStatus"), "已将「" + term + "」移入回收站", "ok");
           await loadArchive();
         } catch (e) {
           setStatus($("arcStatus"), "删除失败：" + (e.message || e), "err");
-          del.disabled = false;
         }
       });
       if (!ok) setStatus($("arcStatus"), "再点一次确认删除「" + term + "」");
@@ -1628,35 +1742,55 @@
     var log = payload.log || [];
     $("syncLog").textContent = log.length ? log.join("\n") : "（无）";
   }
+  function stopSyncPoll() {
+    if (syncTimer !== null) { clearTimeout(syncTimer); syncTimer = null; }
+    return ++syncLoadSeq;
+  }
+  function syncVisible() { return activeTab === "sync" && !document.hidden; }
+  function disableSyncButtons(disabled) {
+    $("syncRun").disabled = disabled;
+    $("syncFull").disabled = disabled;
+  }
   async function loadSync() {
+    if (!syncVisible() || syncStarting) return;
+    var seq = stopSyncPoll();
     try {
       var payload = unwrap(await api("GET", "sync/status"));
+      if (seq !== syncLoadSeq || !syncVisible()) return;
+      if (!payload || payload.status !== "ok" || typeof payload.running !== "boolean") throw new Error(payload && payload.message || "状态不可用");
       renderSync(payload);
+      disableSyncButtons(payload.running);
       if (payload.running) {
         setStatus($("syncStatus"), "同步进行中，面板每 1.5 秒刷新一次…");
-        if (syncTimer) clearTimeout(syncTimer);
-        if (document.visibilityState === "visible" && activeTab === "sync") {
-          syncTimer = setTimeout(loadSync, 1500);
-        }
+        syncTimer = setTimeout(function () { syncTimer = null; return loadSync(); }, 1500);
       } else {
         setStatus($("syncStatus"), "");
       }
     } catch (e) {
+      if (seq !== syncLoadSeq || !syncVisible()) return;
+      disableSyncButtons(false);
       setStatus($("syncStatus"), "读取状态失败：" + (e.message || e), "err");
     }
   }
-  function startSync(full) {
+  async function startSync(full) {
+    if (!syncVisible() || syncStarting || $("syncRun").disabled) return;
+    syncStarting = true;
+    disableSyncButtons(true);
+    stopSyncPoll();
     setStatus($("syncStatus"), "正在启动同步…");
-    api("POST", "sync", { full: !!full }).then(unwrap).then(function (p) {
-      if (p && p.status === "busy") {
-        setStatus($("syncStatus"), "已经在同步了，等它跑完。", "warn");
-        return;
-      }
-      setStatus($("syncStatus"), "已启动，后台执行中…", "ok");
-      loadSync();
-    }).catch(function (e) {
+    try {
+      var p = await postBackgroundJob("sync", { full: !!full });
+      if (!p || (p.status !== "started" && p.status !== "busy")) throw new Error(p && p.message || "启动失败");
+      if (p.status === "busy") setStatus($("syncStatus"), "已经在同步了，等它跑完。", "warn");
+      else setStatus($("syncStatus"), "已启动，后台执行中…", "ok");
+    } catch (e) {
+      disableSyncButtons(false);
       setStatus($("syncStatus"), "启动失败：" + (e.message || e), "err");
-    });
+      return;
+    } finally {
+      syncStarting = false;
+    }
+    await loadSync();
   }
   $("syncRun").addEventListener("click", function () { startSync(false); });
   $("syncFull").addEventListener("click", function () { startSync(true); });
@@ -1806,6 +1940,7 @@
   }
 
   async function loadGuessTop() {
+    var current = beginScopedLoad("guessTop");
     try {
       $("guessBody").innerHTML = '<tr><td colspan="5" class="empty">加载中…</td></tr>';
       if (!isGroup()) {
@@ -1814,6 +1949,7 @@
         return;
       }
       var p = unwrap(await api("GET", withScope("guess/top") + "&period=month"));
+      if (!current()) return;
       var items = (p && p.items) || [];
       $("guessBadge").textContent = "近 30 天";
       $("guessBody").innerHTML = items.length ? items.map(function (it, i) {
@@ -1822,6 +1958,7 @@
           '<td>' + (it.score || 0) + '</td><td>' + (it.rounds || 0) + '</td><td>' + (it.best || 0) + '</td></tr>';
       }).join("") : '<tr><td colspan="5" class="empty">本群还没有猜梗记录</td></tr>';
     } catch (e) {
+      if (!current()) return;
       $("guessBody").innerHTML = '<tr><td colspan="5" class="empty">加载失败：' + esc(e.message || e) + "</td></tr>";
     }
   }
@@ -1851,7 +1988,6 @@
       return;
     }
     var ok = confirmInline(btn, async function () {
-      btn.disabled = true;
       setStatus($("connStatus"), "领取中…");
       try {
         var p = unwrap(await api("POST", "contrib/connect", {
@@ -1862,7 +1998,7 @@
         await loadContribStatus();
       } catch (e) {
         setStatus($("connStatus"), "领取失败：" + (e.message || e), "err");
-      } finally { btn.disabled = false; }
+      }
     }, "确认领取");
     if (!ok) setStatus($("connStatus"), "再点一次确认领取；旧 token 会被覆盖。", "warn");
   });
@@ -1892,21 +2028,19 @@
     var video = $("videoInput").value.trim(), reason = $("videoReason").value.trim();
     if (!video || video.length > 500 || !reason || reason.length > 2000) { setStatus($("videoStatus"), "请填写BV号和1–2000字提交理由", "err"); return; }
     confirmInline(btn, async function () {
-      btn.disabled = true;
       try {
         var result = unwrap(await api("POST", "contrib/video", {scope:scope, video:video, reason:reason}));
         if (!result || result.status !== "ok") throw new Error(result && result.message || "提交失败");
         setStatus($("videoStatus"), result.message, "ok");
         await loadSubmissions();
       } catch (e) { setStatus($("videoStatus"), e.message || String(e), "err"); }
-      finally { btn.disabled = false; btn.textContent = "交梗Wiki解析BV"; }
+      finally { btn.textContent = "交梗Wiki解析BV"; }
     }, "确认交站方解析");
   });
 
   $("contribRotate").addEventListener("click", function () {
     var btn = this;
     var ok = confirmInline(btn, async function () {
-      btn.disabled = true;
       setStatus($("contribStatusLine"), "续期中…");
       try {
         var p = unwrap(await api("POST", "contrib/rotate", {}));
@@ -1915,7 +2049,7 @@
         await loadContribStatus();
       } catch (e) {
         setStatus($("contribStatusLine"), "续期失败：" + (e.message || e), "err");
-      } finally { btn.disabled = false; }
+      }
     }, "确认续期");
     if (!ok) setStatus($("contribStatusLine"), "再点一次确认续期；旧 token 会立即作废。", "warn");
   });
@@ -2016,7 +2150,6 @@
       return;
     }
     var ok = confirmInline(btn, async function () {
-      btn.disabled = true;
       setStatus($("pendStatus"), "提交中…");
       try {
         var p = unwrap(await api("POST", "alias/upload", { scope: scope, targets: targets }));
@@ -2031,7 +2164,7 @@
         await loadContribStatus();
       } catch (e) {
         setStatus($("pendStatus"), "上传失败：" + (e.message || e), "err");
-      } finally { btn.disabled = false; }
+      }
     }, "确认上传");
     if (!ok) setStatus($("pendStatus"), "再点一次确认上传 " + targets.length + " 条词条", "warn");
   });
@@ -2042,8 +2175,8 @@
     var alias = btn.getAttribute("data-alias") || "";
     var ok = confirmInline(btn, async function () {
       try {
-        var p = unwrap(await api("POST", "alias/delete", { alias: alias }));
-        if (p && p.status === "error") throw new Error(p.message || "删除失败");
+        var p = unwrap(await api("POST", "aliases/delete", { scope: "", alias: alias }));
+        if (!p || p.status !== "ok") throw new Error(p && p.message || "删除失败");
         setStatus($("pendStatus"), "已删除别名「" + alias + "」", "ok");
         await loadAliasPending(); await loadContribStatus();
       } catch (e) {
@@ -2111,6 +2244,7 @@
   /* ---------------- 初始化 ---------------- */
 
   $("scope").addEventListener("change", function () {
+    if (scope !== this.value) scopeRevision += 1;
     scope = this.value;
     lsSet("memewiki_scope", scope);
     updateScopeHints();
@@ -2122,10 +2256,13 @@
     if (btn) activate(btn.dataset.tab);
   });
   document.addEventListener("visibilitychange", function () {
-    if (document.visibilityState === "visible" && bridge) loadTab(activeTab);
+    if (document.hidden) {
+      stopArcBatchPoll();
+      stopSyncPoll();
+    } else if (bridge) loadTab(activeTab);
   });
   dashTimer = setInterval(function () {
-    if (document.visibilityState === "visible" && activeTab === "dashboard" && bridge) loadDashboard();
+    if (!document.hidden && activeTab === "dashboard" && bridge && !dashInFlight) loadDashboard();
   }, 10000);
 
   if (!getBridge()) {

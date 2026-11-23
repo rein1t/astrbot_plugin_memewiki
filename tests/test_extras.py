@@ -1,4 +1,4 @@
-﻿"""P0：extras 表（出处 / 别名 / 关键词）与老库降级。
+"""P0：extras 表（出处 / 别名 / 关键词）与老库降级。
 
 覆盖四件事：
 1. pack_data 的纯函数在字段缺失、字符串形态下都不抛；
@@ -103,7 +103,7 @@ class PackCliTests(unittest.TestCase):
             )
             out = Path(tmp) / "memes.db"
             proc = subprocess.run(
-                [sys.executable, str(PACK), "--source", str(src), "--out", str(out)],
+                [sys.executable, "-B", str(PACK), "--source", str(src), "--out", str(out)],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",

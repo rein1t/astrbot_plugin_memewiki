@@ -113,6 +113,11 @@ class _PinnedResolver(aiohttp.abc.AbstractResolver):
 class _ArticleParser(HTMLParser):
     _void = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
     _skip = {"script", "style", "noscript", "svg", "nav", "footer", "aside", "form", "button", "iframe", "template"}
+    _page_containers = {"html", "body", "main", "article"}
+    _skip_attr_re = re.compile(
+        r"related|recommend|copyright|comment|sidebar|breadcrumb|navbar|navigation|entry-tag|entry-bar|(?:^|[\s_-])ads?(?:$|[\s_-])",
+        re.I,
+    )
     _blocks = {"p", "div", "article", "section", "main", "li", "h1", "h2", "h3", "br", "blockquote", "tr"}
 
     def __init__(self):
@@ -127,7 +132,7 @@ class _ArticleParser(HTMLParser):
         marker = (attributes.get("class") or "") + " " + (attributes.get("id") or "")
         skip = (tag in self._skip or "hidden" in attributes or attributes.get("aria-hidden") == "true"
                 or re.search(r"display\s*:\s*none", attributes.get("style") or "", re.I)
-                or re.search(r"related|recommend|copyright|comment|sidebar|breadcrumb|navbar|navigation|entry-tag|entry-bar|(?:^|[\s_-])ads?(?:$|[\s_-])", marker, re.I))
+                or (tag not in self._page_containers and self._skip_attr_re.search(marker)))
         blocked = bool(skip or (self.stack and self.stack[-1]["blocked"]))
         rank = 5 if re.search(r"(?:entry|post|article|story)[-_](?:content|body)|content[-_]body", marker, re.I) else {"article":3,"main":2,"body":1}.get(tag, 0)
         node = {"tag":tag, "blocked":blocked, "rank":rank, "parts":[]}
@@ -188,50 +193,54 @@ def extract_article(content: str, content_type: str) -> dict:
     return result
 
 
+def _check_permit(permit) -> None:
+    with permit() as allowed:
+        if not allowed:
+            raise SourceReadError("档案已回收或回收站许可不可用")
+
+
 async def _fetch_page(url: str, permit) -> dict:
     requested, current = url, url
     for redirect in range(MAX_REDIRECTS + 1):
-        # Shared archive gate surrounds each DNS/HTTP attempt; no SQLite transaction spans IO.
-        with permit() as allowed:
-            if not allowed:
-                raise SourceReadError("档案已回收或回收站许可不可用")
-            current = public_url(current)
-            host, addresses = await _public_addresses(current)
-            connector = aiohttp.TCPConnector(resolver=_PinnedResolver(host, addresses), use_dns_cache=False, force_close=True)
-            async with aiohttp.ClientSession(connector=connector, trust_env=False, cookie_jar=aiohttp.DummyCookieJar(),
-                                             timeout=aiohttp.ClientTimeout(total=PAGE_TIMEOUT),
-                                             headers={"User-Agent":"AstrBot-memewiki/2.0.1", "Accept":"text/html,application/xhtml+xml,text/plain"}) as session:
-                async with session.get(current, allow_redirects=False) as response:
-                    if response.status in (301, 302, 303, 307, 308):
-                        location = response.headers.get("Location", "")
-                        if redirect == MAX_REDIRECTS or not location:
-                            raise SourceReadError("网页重定向次数过多或缺少目标地址")
-                        target = public_url(urljoin(current, location))
-                        if current.startswith("https:") and not target.startswith("https:"):
-                            raise SourceReadError("拒绝从 HTTPS 降级到 HTTP 的重定向")
-                    else:
-                        if response.status != 200:
-                            raise SourceReadError(f"网页读取返回 HTTP {response.status}")
-                        kind = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
-                        if kind not in ("text/html", "application/xhtml+xml", "text/plain"):
-                            raise SourceReadError("网页不是可读取的 HTML 或纯文本")
-                        if response.content_length is not None and response.content_length > MAX_BYTES:
-                            raise SourceReadError("网页超过 1 MiB 大小限制")
-                        body = bytearray()
-                        async for chunk in response.content.iter_chunked(16384):
-                            body.extend(chunk)
-                            if len(body) > MAX_BYTES:
-                                raise SourceReadError("网页解压后超过 1 MiB 大小限制")
-                        encoding = response.charset
-                        if not encoding:
-                            match = re.search(br"charset\s*=\s*[\"']?([a-zA-Z0-9_-]+)", body[:4096])
-                            encoding = match.group(1).decode("ascii") if match else "utf-8"
-                        try:
-                            text = body.decode(encoding, errors="replace")
-                        except LookupError as exc:
-                            raise SourceReadError("网页字符编码不受支持") from exc
-                        return {"requested_url":requested, "url":current, **extract_article(text, kind)}
-        # Redirect response closed and archive gate released before the next attempt.
+        # 预检完成便释放许可；DNS、连接、重定向和响应读取均在锁外。
+        await asyncio.to_thread(_check_permit, permit)
+        current = public_url(current)
+        host, addresses = await _public_addresses(current)
+        connector = aiohttp.TCPConnector(resolver=_PinnedResolver(host, addresses), use_dns_cache=False, force_close=True)
+        async with aiohttp.ClientSession(connector=connector, trust_env=False, cookie_jar=aiohttp.DummyCookieJar(),
+                                         timeout=aiohttp.ClientTimeout(total=PAGE_TIMEOUT),
+                                         headers={"User-Agent":"AstrBot-memewiki/2.1.0", "Accept":"text/html,application/xhtml+xml,text/plain"}) as session:
+            async with session.get(current, allow_redirects=False) as response:
+                if response.status in (301, 302, 303, 307, 308):
+                    location = response.headers.get("Location", "")
+                    if redirect == MAX_REDIRECTS or not location:
+                        raise SourceReadError("网页重定向次数过多或缺少目标地址")
+                    target = public_url(urljoin(current, location))
+                    if current.startswith("https:") and not target.startswith("https:"):
+                        raise SourceReadError("拒绝从 HTTPS 降级到 HTTP 的重定向")
+                else:
+                    if response.status != 200:
+                        raise SourceReadError(f"网页读取返回 HTTP {response.status}")
+                    kind = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                    if kind not in ("text/html", "application/xhtml+xml", "text/plain"):
+                        raise SourceReadError("网页不是可读取的 HTML 或纯文本")
+                    if response.content_length is not None and response.content_length > MAX_BYTES:
+                        raise SourceReadError("网页超过 1 MiB 大小限制")
+                    body = bytearray()
+                    async for chunk in response.content.iter_chunked(16384):
+                        body.extend(chunk)
+                        if len(body) > MAX_BYTES:
+                            raise SourceReadError("网页解压后超过 1 MiB 大小限制")
+                    encoding = response.charset
+                    if not encoding:
+                        match = re.search(br"charset\s*=\s*[\"']?([a-zA-Z0-9_-]+)", body[:4096])
+                        encoding = match.group(1).decode("ascii") if match else "utf-8"
+                    try:
+                        text = body.decode(encoding, errors="replace")
+                    except LookupError as exc:
+                        raise SourceReadError("网页字符编码不受支持") from exc
+                    return {"requested_url":requested, "url":current, **extract_article(text, kind)}
+        # 响应关掉后再进入下一次重定向预检。
         current = target
     raise SourceReadError("网页重定向次数过多")
 
