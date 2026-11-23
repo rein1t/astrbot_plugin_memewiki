@@ -124,7 +124,7 @@ def _load_main_probes():
         "_api_stats", "_archive_stats", "_api_alias_pending", "_api_alias_reconcile", "_api_guess_top", "_search_fallback",
         "_wake_words", "slang_cmd", "contribute_upload_cmd", "contribute_keyword_cmd", "_terms_recycled",
         "_video_prepare", "_video_drop_unissued", "_video_record_receipt",
-        "_json_body", "_aliases_io", "_load_font", "_prune_timed_cache", "_persist_aliases", "_delete_saved_alias",
+        "_json_body", "_aliases_io", "_prune_timed_cache", "_persist_aliases", "_delete_saved_alias",
         "_report_cache_seconds", "_api_aliases_save", "_api_aliases_delete", "_api_alias_delete", "_api_report",
         "_reload_db", "_save_state", "_cache_sweep", "_invalidate_term_cache",
     }
@@ -138,6 +138,8 @@ def _load_main_probes():
         "_PAPER_BG", "_PAPER_GRID", "_PAPER_EDGE", "_INK", "_INK_TITLE",
         "_INK_SOFT", "_INK_FAINT", "_ACCENT", "_LINE", "_NOTE",
         "_FONT_CANDIDATES_SERIF", "_FONT_CANDIDATES_SERIF_BOLD",
+        "_FONT_CANDIDATES_REG", "_FONT_CANDIDATES_BOLD", "_FONT_DIR",
+        "_FONT_BUNDLED_REG", "_FONT_BUNDLED_BOLD", "_RENDER_THEME", "_load_font",
         "_CJK_RUN", "_ASCII_RUN", "_CANDIDATE_STOP", "_CANDIDATE_REPEAT",
         "_CANDIDATE_PUNCT",
         "_STYLE_LABELS", "_HELP_SECTIONS", "_LEGACY_CONFIG", "_LEGACY_MISSING",
@@ -149,8 +151,18 @@ def _load_main_probes():
         "SYNC_BUDGET_DEFAULT", "SYNC_BUDGET_MIN", "SYNC_BUDGET_MAX", "SYNC_SUMMARY_PREFIX",
         "CATALOG_PROMPT_NAMES", "CATALOG_PROMPT_CHARS",
         "_CAND_ONLINE_MAX", "_FEEDBACK_TTL", "_FEEDBACK_PENDING_MAX", "_CONTRIB_CONFIRM_MAX", "_PENDING_CONFIRM_MAX", "_REPORT_CACHE_MAX",
+        "MISS_SENTINEL", "FAST_TIMEOUT", "TIMEOUT", "MAX_CHARS",
     }
-    helpers = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in wanted_methods]
+    module_funcs = {
+        "_aliases_io", "_day_str", "_fs_path", "_json_body", "_prune_timed_cache",
+        "_retry_after", "_scoped_load", "_scoped_payload", "_source_video_line",
+        "_valid_scope", "_write_text", "font_source", "_replace_with_retry",
+    }
+    helpers = [
+        n for n in tree.body
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and (n.name in wanted_methods or n.name in module_funcs)
+    ]
     module_classes = [
         n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "_TermTrie"
     ]
@@ -194,8 +206,20 @@ def _load_main_probes():
     package = type(sys)("mw_archive_draft_test")
     package.__path__ = [str(ROOT)]
     sys.modules[package.__name__] = package
+    # 服务模块走 from ..recycle_guard / ..correction_source 相对导入；这里把已按独立
+    # 模块名加载的同两份文件登记到包路径下，保证 SourceReadError 等类型全仓只有一份。
+    sys.modules[package.__name__ + ".recycle_guard"] = guard
+    sys.modules[package.__name__ + ".correction_source"] = source
     draft = importlib.import_module(package.__name__ + ".archive_draft")
     catalog = importlib.import_module(package.__name__ + ".tag_catalog")
+    render_svc = importlib.import_module(package.__name__ + ".services.render_svc")
+    quiz_svc = importlib.import_module(package.__name__ + ".services.quiz_svc")
+    sync_svc = importlib.import_module(package.__name__ + ".services.sync_svc")
+    community_svc = importlib.import_module(package.__name__ + ".services.community_svc")
+    archive_svc = importlib.import_module(package.__name__ + ".services.archive_svc")
+    contrib_svc = importlib.import_module(package.__name__ + ".services.contrib_svc")
+    lookup_svc = importlib.import_module(package.__name__ + ".services.lookup_svc")
+    webui_svc = importlib.import_module(package.__name__ + ".services.webui_svc")
     ns = {"__file__": str(MAIN_PATH), "sys": sys, "parse_summary":draft.parse_summary, "tag_catalog": catalog, "metadata_values":draft.metadata_values, "SourceReadError":source.SourceReadError, "correction_urls":source.correction_urls, "fetch_correction_sources":source.fetch_correction_sources,"recycle_key": guard.recycle_key, "recycle_lock": guard.recycle_lock, "os": os, "Path": Path, "contextlib": contextlib, "time": time,
           "re": re, "urllib": urllib, "threading": threading, "unicodedata": unicodedata, "sqlite3": sqlite3, "asyncio": asyncio, "json": json,
           "hashlib": hashlib, "datetime": datetime, "deque": deque, "logger": mock.Mock(),
@@ -203,12 +227,15 @@ def _load_main_probes():
           "read_tombstones": guard.read_tombstones,
           "parsedate_to_datetime": parsedate_to_datetime,
           "Image": Image, "ImageDraw": ImageDraw, "ImageFont": ImageFont,
-          "_font": lambda *a, **k: ImageFont.load_default(),
-          "_draw_text": lambda draw, xy, text, font=None, fill=None, bold=False: draw.text(xy, text, font=font, fill=fill)}
+          "render_svc": render_svc, "quiz_svc": quiz_svc,
+          "sync_svc": sync_svc, "community_svc": community_svc,
+          "archive_svc": archive_svc, "contrib_svc": contrib_svc,
+          "lookup_svc": lookup_svc, "webui_svc": webui_svc}
     exec(compile(ast.Module(body=module_consts + helpers + module_classes + [probe], type_ignores=[]), str(MAIN_PATH), "exec"), ns)
     ns["MemeWiki"] = ns["Probe"]
     for helper in helpers:
         setattr(ns["Probe"], helper.name, staticmethod(ns[helper.name]))
+    ns["Probe"]._load_font = staticmethod(ns["_load_font"])
     ns["Probe"]._prefix_cache = None
     ns["Probe"]._titles_cache = None
     ns["Probe"]._titles_lower_cache = None
@@ -218,6 +245,18 @@ def _load_main_probes():
 
 
 Probe = _load_main_probes()
+
+
+def _service_module(name):
+    """拿真正的服务模块对象；服务内部自绑的名字（read_tombstones 等）要 patch 它。"""
+    import sys
+    return sys.modules["mw_archive_draft_test.services." + name]
+
+
+archive_svc = _service_module("archive_svc")
+contrib_svc = _service_module("contrib_svc")
+lookup_svc = _service_module("lookup_svc")
+webui_svc = _service_module("webui_svc")
 
 
 def load_sync_module():

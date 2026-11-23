@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from test_main_regression import Probe
+from test_main_regression import Probe, archive_svc
 
 
 def storage(root):
@@ -108,7 +108,7 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(p._pick_readable_db_path(), p._bundled_db_path)
 
     def test_tombstone_snapshot_refreshes_when_another_connection_writes_wal(self):
-        g = Probe._recycle_tombstones.__globals__
+        g = archive_svc.__dict__
         with closing(self.p._archive_conn()) as writer, mock.patch.dict(
             g, {"read_tombstones": mock.Mock(wraps=g["read_tombstones"])}
         ):

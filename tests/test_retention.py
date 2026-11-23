@@ -2,13 +2,20 @@
 from __future__ import annotations
 
 import ast
+import importlib
 import sqlite3
+import sys
 import time
 import types
 import unittest
 from pathlib import Path
 
-SOURCE = Path(__file__).resolve().parents[1] / 'main.py'
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT / 'main.py'
+package = type(sys)('mw_retention_test')
+package.__path__ = [str(ROOT)]
+sys.modules[package.__name__] = package
+community_svc = importlib.import_module(package.__name__ + '.services.community_svc')
 tree = ast.parse(SOURCE.read_text(encoding='utf-8-sig'))
 day_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_day_str')
 cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'MemeWiki')
@@ -19,7 +26,7 @@ if {n.name for n in methods} != wanted:
 probe_cls = ast.ClassDef(name='Retention', bases=[], keywords=[], body=methods, decorator_list=[])
 module = ast.fix_missing_locations(ast.Module(body=[day_fn, probe_cls], type_ignores=[]))
 logger = types.SimpleNamespace(warning=lambda *a, **kw: None)
-ns = {'sqlite3': sqlite3, 'time': time, 'logger': logger}
+ns = {'sqlite3': sqlite3, 'time': time, 'logger': logger, 'community_svc': community_svc}
 exec(compile(module, str(SOURCE), 'exec'), ns)
 Retention = ns['Retention']
 day_str = ns['_day_str']

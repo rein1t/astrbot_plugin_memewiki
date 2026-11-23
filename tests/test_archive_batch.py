@@ -19,7 +19,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from test_main_regression import Probe
+from test_main_regression import Probe, archive_svc
 from test_ranking import _new_probe
 
 SUMMARY = (
@@ -323,7 +323,7 @@ class ArchiveBatchTests(unittest.IsolatedAsyncioTestCase):
         self.put("甲")
         self.p._summarize_search = mock.AsyncMock()
         fetch = mock.AsyncMock(return_value=[])
-        with mock.patch.dict(probe_globals(), {"fetch_correction_sources": fetch}):
+        with mock.patch.dict(archive_svc.__dict__, {"fetch_correction_sources": fetch}):
             _, payload = await self.run_batch({"direction": "按 https://example.com/a 重新核对"})
 
         fetch.assert_awaited_once()

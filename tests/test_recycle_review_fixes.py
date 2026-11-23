@@ -12,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 from test_archive_management import Event, collect, route
-from test_main_regression import Probe
+from test_main_regression import Probe, archive_svc
 from test_ranking import _new_probe
 
 class Response:
@@ -234,7 +234,8 @@ class ReviewFixTests(unittest.IsolatedAsyncioTestCase):
         self.p._api_get = mock.AsyncMock(side_effect=AssertionError("existing local data must not request"))
         self.assertEqual((await self.p._detail_cached("test-slug"))["content"],"已存旧正文")
     async def test_detail_lock_failure_fails_closed_without_creating_cache(self):
-        with mock.patch.dict(self.globals,{"recycle_lock":mock.Mock(side_effect=OSError("offline lock error"))}):
+        offline = mock.Mock(side_effect=OSError("offline lock error"))
+        with mock.patch.dict(self.globals,{"recycle_lock":offline}), mock.patch.dict(archive_svc.__dict__,{"recycle_lock":offline}):
             self.assertIsNone(await self.detail())
         self.assertFalse(self.p._detail_file("test-slug").exists())
         self.assertIsNotNone(self.p._archive_get("测试梗"))

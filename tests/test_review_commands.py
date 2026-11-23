@@ -5,8 +5,10 @@ import ast
 import asyncio
 import builtins
 import contextlib
+import importlib
 import json
 import re
+import sys
 import tempfile
 import threading
 import time
@@ -18,9 +20,18 @@ from unittest.mock import AsyncMock, Mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
+package = type(sys)("mw_review_commands_test")
+package.__path__ = [str(ROOT)]
+sys.modules[package.__name__] = package
+quiz_svc = importlib.import_module(package.__name__ + ".services.quiz_svc")
+sync_svc = importlib.import_module(package.__name__ + ".services.sync_svc")
+community_svc = importlib.import_module(package.__name__ + ".services.community_svc")
+contrib_svc = importlib.import_module(package.__name__ + ".services.contrib_svc")
+lookup_svc = importlib.import_module(package.__name__ + ".services.lookup_svc")
+webui_svc = importlib.import_module(package.__name__ + ".services.webui_svc")
 TREE = ast.parse((ROOT / "main.py").read_text(encoding="utf-8"))
 MEME_WIKI = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == "MemeWiki")
-CONSTANTS = {"_LEGACY_CONFIG", "_LEGACY_MISSING"}
+CONSTANTS = {"_LEGACY_CONFIG", "_LEGACY_MISSING", "SYNC_SUMMARY_PREFIX"}
 CLASS_CONSTANTS = {"_WAKE_WORDS", "_AT_MENTION", "_EDGE_CHARS"}
 METHODS = set("""
     __init__ _api_sync _run_sync _run_sync_process _run_sync_process_blocking
@@ -50,7 +61,8 @@ def probe_type(**globals_):
         return await request.get_json(silent=True)
 
     nodes = [n for n in TREE.body if selected_assign(n, CONSTANTS)]
-    nodes.extend(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "_day_str")
+    nodes.extend(n for n in TREE.body if isinstance(n, ast.FunctionDef)
+                 and n.name in {"_day_str", "_source_video_line"})
     body = []
     for node in MEME_WIKI.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in METHODS:
@@ -84,7 +96,8 @@ def probe_type(**globals_):
         subprocess=NS(PIPE=-1, STDOUT=-2, Popen=Mock(), run=Mock()),
         SYNC_SCRIPT=NS(exists=lambda: True), SYNC_HARD_TIMEOUT=10.0,
         jsonify=lambda payload: payload, request=NS(get_json=AsyncMock(return_value={"full": True})),
-        _json_body=json_body,
+        _json_body=json_body, quiz_svc=quiz_svc, sync_svc=sync_svc, community_svc=community_svc,
+        contrib_svc=contrib_svc, lookup_svc=lookup_svc, webui_svc=webui_svc,
     )
     ns.update(globals_)
     exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])),
