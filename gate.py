@@ -119,6 +119,13 @@ _DAILY_CHAT_RE = re.compile(
     r"(?:还在|正在|已经|刚刚|刚才|今天|昨天|明天|现在|所以|但是|因为|虽然|如果|要是)"
     r".*(?:群里|家里|公司|学校|班里|店里|路上|里|了|呢|啊|呀|吧|嘛|的)"
 )
+_DAILY_EXCLAMATION_RE = re.compile(
+    r"^(?:笑死|吓死|冷死|热死|饿死|累死|困死|气死|烦死|疼死|痛死|爽死|惨死)(?:我|人|你)?了$"
+    r"|^(?:外面|屋里|楼下|天上)?(?:下雨|下雪|刮风|打雷|出太阳|降温|升温)了$"
+    r"|^(?:看笑|想你|想他|想她|想我|爽|老|睡|醒|饿|饱|渴|醉|困|累|忙|烦|怕|懂|好|完|行|算|凉|寄|润|鸽)了$"
+    r"|^(?:早就|刚刚|刚才|已经|快要|马上)(?:出|走|来|去|到|完|好|没|吃|睡|买|卖)了$"
+    r"|^(?:真的假的|假的吧|真的吗|早就出了|不知道啊)$"
+)
 
 _FUNC_CHARS = frozenset("的了着过把被给让在还就都太很挺真也又再才并却只")
 _MODAL_TAIL_CHARS = frozenset("啊呀哇呢吧嘛哦喔啦咯咧呐")
@@ -257,6 +264,8 @@ def _l2_rules(raw_clean: str, q: str) -> GateDecision | None:
         return GateDecision("reject", q, "daily_chat", score=-10, layer="L2")
     if _DAILY_CHAT_RE.search(raw_clean) or _DAILY_CHAT_RE.search(q):
         return GateDecision("reject", q, "daily_chat", score=-10, layer="L2")
+    if _DAILY_EXCLAMATION_RE.match(raw_clean) or _DAILY_EXCLAMATION_RE.match(q):
+        return GateDecision("reject", q, "daily_chat", score=-10, layer="L2")
     return None
 
 
@@ -279,11 +288,9 @@ def _l3_score(raw_clean: str, q: str, prefix_hits: Sequence[str]) -> int:
     if prefix_hits:
         score += 2
 
-    if 6 <= len(q) <= 10 and re.fullmatch(r"[\u4e00-\u9fa5]+", q):
-        score -= 2
     func_hits = sum(1 for ch in set(q) if ch in _FUNC_CHARS)
-    if func_hits:
-        score -= 2 * func_hits
+    if func_hits >= 2:
+        score -= 2 * (func_hits - 1)
     if has_modal:
         score -= 2
     if _PUNCT_SPACE_RE.search(raw_clean) and not re.search(r"[A-Za-z0-9]", q):

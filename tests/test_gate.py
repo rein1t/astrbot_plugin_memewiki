@@ -48,6 +48,25 @@ MUST_REJECT_NEGATIVES = (
     ("如何评价华为车系", "imperative"),
     ("我昨天去吃火锅了", "daily_chat"),
     ("666", "repeat_digits"),
+    ("笑死我了", "daily_chat"),
+    ("外面下雨了", "daily_chat"),
+    ("冷死了", "daily_chat"),
+    ("想你了", "daily_chat"),
+    ("真的假的", "daily_chat"),
+    ("早就出了", "daily_chat"),
+    ("吓死我了", "daily_chat"),
+    ("看笑了", "daily_chat"),
+    ("爽了", "daily_chat"),
+    ("老了", "daily_chat"),
+)
+
+LONGER_MEME_POSITIVES = (
+    "辣个是骂人的",
+    "妈妈我要喝奶",
+    "妈祖同意了",
+    "一刀一刀燃烧刀",
+    "吓我一跳我释放忍术",
+    "楼上的下来搞核酸",
 )
 
 MUST_ALLOW_POSITIVES = (
@@ -118,6 +137,12 @@ class GateLayerTests(unittest.TestCase):
         self.assertEqual(gate_mod.evaluate("yyds").action, "allow")
         self.assertEqual(gate_mod.evaluate("kskbl").action, "allow")
         self.assertEqual(gate_mod.evaluate("6657").action, "allow")
+
+    def test_longer_meme_phrases_enter_gray_zone_not_rejected(self):
+        for text in LONGER_MEME_POSITIVES:
+            with self.subTest(text=text):
+                d = gate_mod.evaluate(text, gate_mode="llm")
+                self.assertNotEqual(d.action, "reject", f"{text} 不应被 L3 误杀: {d}")
 
     def test_prefix_hits_promote_gray_zone_to_direct_allow(self):
         d = gate_mod.evaluate("哈基米", prefix_hits=["哈基米音乐"], gate_mode="llm")
