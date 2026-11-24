@@ -7,633 +7,1728 @@
 <script src="/api/plugin/page/bridge-sdk.js"></script>
 <style>
   :root {
-    --bg: #f6f7f9;
-    --panel: #ffffff;
-    --text: #1f2937;
-    --muted: #6b7280;
-    --border: #e5e7eb;
-    --accent: #2563eb;
-    --danger: #dc2626;
+    color-scheme: light;
+    --bg: #f5f7fa;
+    --sidebar: #fbfcfd;
+    --card: #ffffff;
+    --surface-subtle: #f1f4f9;
+    --border: rgba(15, 23, 42, 0.09);
+    --border-strong: rgba(15, 23, 42, 0.16);
+    --text: #0f172a;
+    --muted: #64748b;
+    --primary: #2563eb;
+    --primary-hover: #1d4ed8;
+    --primary-text: #1d4ed8;
+    --primary-soft: rgba(37, 99, 235, 0.09);
+    --primary-ring: rgba(37, 99, 235, 0.24);
     --ok: #059669;
+    --ok-soft: rgba(5, 150, 105, 0.10);
     --warn: #d97706;
+    --warn-solid: #b45309;
+    --warn-soft: rgba(217, 119, 6, 0.10);
+    --danger: #dc2626;
+    --danger-solid: #dc2626;
+    --danger-soft: rgba(220, 38, 38, 0.10);
+    --topbar-bg: rgba(245, 247, 250, 0.82);
+    --scrim: rgba(15, 23, 42, 0.44);
+    --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04), 0 1px 3px rgba(15, 23, 42, 0.03);
+    --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.08), 0 2px 6px rgba(15, 23, 42, 0.04);
+    --shadow-lg: 0 20px 48px rgba(15, 23, 42, 0.16);
+    --card-edge: none;
+    --console-bg: #0f172a;
+    --console-text: #e2e8f0;
+    --console-border: rgba(15, 23, 42, 0.14);
+    --grid-line: rgba(15, 23, 42, 0.06);
+    /* Legacy token aliases for inline compatibility */
+    --panel: var(--card);
+    --accent: var(--primary);
+    --bg2: var(--surface-subtle);
+    /* Typography & Motion */
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
   }
+
   @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #0f1420;
-      --panel: #171d2b;
-      --text: #e5e7eb;
-      --muted: #9ca3af;
-      --border: #2a3446;
-      --accent: #60a5fa;
-      --danger: #f87171;
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --bg: #0b0e14;
+      --sidebar: #0f131b;
+      --card: #151a24;
+      --surface-subtle: #1c2331;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.15);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --primary: #2563eb;
+      --primary-hover: #3b82f6;
+      --primary-text: #60a5fa;
+      --primary-soft: rgba(59, 130, 246, 0.14);
+      --primary-ring: rgba(59, 130, 246, 0.30);
       --ok: #34d399;
+      --ok-soft: rgba(52, 211, 153, 0.12);
       --warn: #fbbf24;
+      --warn-soft: rgba(251, 191, 36, 0.12);
+      --danger: #f87171;
+      --danger-soft: rgba(248, 113, 113, 0.14);
+      --topbar-bg: rgba(11, 14, 20, 0.80);
+      --scrim: rgba(2, 6, 23, 0.65);
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+      --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.38);
+      --shadow-lg: 0 24px 56px rgba(0, 0, 0, 0.55);
+      --card-edge: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+      --console-bg: #090c12;
+      --console-text: #e2e8f0;
+      --console-border: rgba(255, 255, 255, 0.10);
+      --grid-line: rgba(255, 255, 255, 0.06);
     }
   }
-  * { box-sizing: border-box; }
+
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #0b0e14;
+    --sidebar: #0f131b;
+    --card: #151a24;
+    --surface-subtle: #1c2331;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.15);
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --primary: #2563eb;
+    --primary-hover: #3b82f6;
+    --primary-text: #60a5fa;
+    --primary-soft: rgba(59, 130, 246, 0.14);
+    --primary-ring: rgba(59, 130, 246, 0.30);
+    --ok: #34d399;
+    --ok-soft: rgba(52, 211, 153, 0.12);
+    --warn: #fbbf24;
+    --warn-soft: rgba(251, 191, 36, 0.12);
+    --danger: #f87171;
+    --danger-soft: rgba(248, 113, 113, 0.14);
+    --topbar-bg: rgba(11, 14, 20, 0.80);
+    --scrim: rgba(2, 6, 23, 0.65);
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+    --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.38);
+    --shadow-lg: 0 24px 56px rgba(0, 0, 0, 0.55);
+    --card-edge: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+    --console-bg: #090c12;
+    --console-text: #e2e8f0;
+    --console-border: rgba(255, 255, 255, 0.10);
+    --grid-line: rgba(255, 255, 255, 0.06);
+  }
+
+  :root[data-theme="light"] {
+    color-scheme: light;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body { height: 100%; }
   body {
     margin: 0;
-    padding: 18px;
     background: var(--bg);
     color: var(--text);
-    font: 14px/1.55 -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+    font: 14px/1.55 var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
-  .wrap { max-width: 1080px; margin: 0 auto; }
-  h1 { font-size: 20px; margin: 0 0 4px; }
-  h2 { font-size: 16px; margin: 0 0 12px; }
-  h3 { font-size: 13px; margin: 18px 0 8px; color: var(--muted); font-weight: 600; }
-  .sub { color: var(--muted); font-size: 13px; margin-bottom: 14px; }
-  .topbar {
-    display: flex; gap: 12px; align-items: flex-end; justify-content: space-between;
-    flex-wrap: wrap; margin-bottom: 12px;
+
+  h1 { font-size: 16px; font-weight: 700; margin: 0; letter-spacing: -0.02em; line-height: 1.25; }
+  h2 { font-size: 15px; font-weight: 600; margin: 0 0 8px; letter-spacing: -0.015em; color: var(--text); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  h3 { font-size: 13px; font-weight: 600; margin: 16px 0 8px; color: var(--muted); }
+  a { color: var(--primary-text); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  /* ── App Shell & Sidebar ──────────────────────────────────── */
+  .app-shell {
+    display: flex;
+    min-height: 100vh;
+    width: 100%;
   }
-  .scopeBox { display: flex; gap: 8px; align-items: center; }
-  .scopeBox label { font-size: 12px; color: var(--muted); }
-  select, input[type="text"], input[type="number"], textarea {
-    font: inherit; padding: 8px 10px; border: 1px solid var(--border);
-    border-radius: 8px; background: var(--panel); color: var(--text); outline: none;
+
+  .sidebar {
+    width: 240px;
+    flex-shrink: 0;
+    position: sticky;
+    top: 0;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    background: var(--sidebar);
+    border-right: 1px solid var(--border);
+    z-index: 30;
+    overflow: hidden;
   }
-  select:focus, input:focus, textarea:focus { border-color: var(--accent); }
-  textarea { resize: vertical; min-height: 72px; width: 100%; }
-  .edit-input { width: 100%; box-sizing: border-box; }
-  button {
-    font: inherit; padding: 7px 13px; border-radius: 8px; border: 1px solid var(--border);
-    background: var(--panel); color: var(--text); cursor: pointer;
+
+  .sidebar-brand {
+    padding: 18px 16px 14px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    flex-shrink: 0;
   }
-  button:hover { border-color: var(--accent); }
-  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  button.primary.armed { background: var(--warn); border-color: var(--warn); color: #fff; font-weight: 600; box-shadow: 0 0 0 3px rgba(217, 119, 6, 0.25); }
-  button.primary:disabled { opacity: .55; cursor: default; }
-  button.del { padding: 4px 9px; font-size: 12px; color: var(--danger); }
-  button.del.armed { background: var(--danger); border-color: var(--danger); color: #fff; font-weight: 600; }
-  button.mini { padding: 4px 9px; font-size: 12px; }
+  .brand-mark {
+    width: 32px;
+    height: 32px;
+    border-radius: 9px;
+    background: linear-gradient(135deg, var(--primary) 0%, var(--primary-hover) 100%);
+    color: #fff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    box-shadow: 0 4px 12px var(--primary-ring);
+  }
+  .brand-text { min-width: 0; }
+  .sidebar-brand .sub {
+    color: var(--muted);
+    font-size: 11.5px;
+    line-height: 1.4;
+    margin: 3px 0 0;
+  }
+
   .tabs {
-    display: flex; gap: 4px; overflow-x: auto; padding-bottom: 8px; margin-bottom: 14px;
-    border-bottom: 1px solid var(--border); -webkit-overflow-scrolling: touch;
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .nav-group {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .nav-group-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+    padding: 0 10px 4px;
+    letter-spacing: 0.02em;
   }
   .tabs button {
-    border: 0; border-radius: 8px 8px 0 0; background: transparent;
-    padding: 8px 12px; white-space: nowrap; color: var(--muted);
+    width: 100%;
+    height: 36px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--muted);
+    padding: 0 10px;
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 9px;
+    font-size: 13.5px;
+    font-weight: 500;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out), border-color 140ms var(--ease-out), transform 120ms var(--ease-out);
   }
-  .tabs button.active { background: var(--panel); color: var(--text); font-weight: 600; box-shadow: 0 -2px 0 var(--accent) inset; }
+  .tabs button svg { flex-shrink: 0; opacity: 0.85; }
+  .tabs button.active {
+    background: var(--primary-soft);
+    color: var(--primary-text);
+    font-weight: 600;
+    border-color: var(--primary-ring);
+  }
+  .tabs button.active svg { opacity: 1; }
+
+  .sidebar-foot {
+    padding: 12px 12px 14px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+
+  .theme-seg {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 3px;
+    padding: 3px;
+    border-radius: 9px;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+  }
+  .theme-seg button {
+    height: 28px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 0 4px;
+    gap: 4px;
+    box-shadow: none;
+  }
+  .theme-seg button.is-active {
+    background: var(--card);
+    color: var(--text);
+    font-weight: 600;
+    box-shadow: var(--shadow-sm);
+  }
+  .ver-tag {
+    font: 11px/1.2 var(--font-mono);
+    color: var(--muted);
+    text-align: center;
+    letter-spacing: 0.02em;
+  }
+
+  .nav-scrim {
+    display: none;
+  }
+
+  /* ── Workspace & Sticky Topbar ────────────────────────────── */
+  .workspace {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 28px;
+    background: var(--topbar-bg);
+    backdrop-filter: blur(18px) saturate(180%);
+    -webkit-backdrop-filter: blur(18px) saturate(180%);
+    border-bottom: 1px solid var(--border);
+  }
+  .topbar-left {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+  }
+  .topbar-title-wrap { min-width: 0; }
+  .topbar-title {
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--text);
+    line-height: 1.25;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .topbar-desc {
+    font-size: 12px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .topbar-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .scopeBox {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 0 4px 0 10px;
+    height: 34px;
+    box-shadow: var(--shadow-sm);
+  }
+  .scopeBox svg { color: var(--muted); flex-shrink: 0; }
+  .scopeBox label {
+    margin: 0;
+    font-size: 12px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .scopeBox select {
+    border: 0;
+    background: transparent;
+    height: 30px;
+    padding: 0 8px 0 4px;
+    font-weight: 500;
+    max-width: 210px;
+    min-width: 0;
+    line-height: 30px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    box-shadow: none;
+  }
+  .scopeBox select:focus { box-shadow: none; border-color: transparent; }
+
+  .icon-btn {
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    border-radius: 9px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    box-shadow: var(--shadow-sm);
+    flex-shrink: 0;
+  }
+  #navToggle { display: none; }
+
+  .content {
+    width: 100%;
+    max-width: 1220px;
+    margin: 0 auto;
+    padding: 22px 28px 44px;
+  }
+
+  /* ── Views & Panels ───────────────────────────────────────── */
   .view { display: none; }
   .view.active { display: block; }
-  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin-bottom: 14px; }
+
+  .panel {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 18px 20px;
+    margin-bottom: 16px;
+    box-shadow: var(--shadow-sm), var(--card-edge);
+  }
+  .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .panel-head h2 { margin: 0; }
+
+  /* ── Controls & Form Inputs ───────────────────────────────── */
+  select, input:not([type="checkbox"]), textarea {
+    font: inherit;
+    font-size: 13.5px;
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    background: var(--card);
+    color: var(--text);
+    outline: none;
+    transition: border-color 140ms var(--ease-out), box-shadow 140ms var(--ease-out), background-color 140ms var(--ease-out);
+  }
+  select, input:not([type="checkbox"]) {
+    height: 34px;
+    padding: 0 11px;
+  }
+  textarea {
+    resize: vertical;
+    min-height: 76px;
+    width: 100%;
+    padding: 9px 11px;
+    line-height: 1.6;
+  }
+  select:focus, input:not([type="checkbox"]):focus, textarea:focus {
+    border-color: var(--primary);
+    box-shadow: 0 0 0 3px var(--primary-ring);
+  }
+  select:disabled, input:disabled, textarea:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+    background: var(--surface-subtle);
+  }
+  input[type="checkbox"] {
+    width: 15px;
+    height: 15px;
+    accent-color: var(--primary);
+    cursor: pointer;
+    vertical-align: middle;
+  }
+  .edit-input { width: 100%; min-width: 0; }
+
+  button {
+    font: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    height: 34px;
+    padding: 0 14px;
+    border-radius: 8px;
+    border: 1px solid var(--border-strong);
+    background: var(--card);
+    color: var(--text);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    line-height: 1;
+    white-space: nowrap;
+    box-shadow: var(--shadow-sm);
+    transition: transform 120ms var(--ease-out), background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out), box-shadow 140ms var(--ease-out);
+  }
+  button:not(:disabled):active { transform: scale(0.97); }
+  button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; box-shadow: none; }
+
+  button.primary {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: #fff;
+    font-weight: 600;
+  }
+  button.primary.armed { background: var(--warn-solid); border-color: var(--warn-solid); color: #fff; font-weight: 600; box-shadow: 0 0 0 3px rgba(180, 83, 9, 0.28); }
+  button.primary:disabled { opacity: 0.55; cursor: default; }
+
+  button.mini, button.del {
+    height: 29px;
+    padding: 0 10px;
+    font-size: 12px;
+    border-radius: 7px;
+  }
+  button.del {
+    color: var(--danger);
+    border-color: rgba(220, 38, 38, 0.28);
+    background: var(--danger-soft);
+  }
+  button.del.armed {
+    background: var(--danger-solid);
+    border-color: var(--danger-solid);
+    color: #fff;
+    font-weight: 600;
+    box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.28);
+  }
+
+  /* Segmented period pills */
+  .seg-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 3px;
+    border-radius: 9px;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+  }
+  .seg-group button.mini {
+    height: 27px;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    box-shadow: none;
+    padding: 0 11px;
+    border-radius: 6px;
+  }
+  .seg-group button.mini.primary {
+    background: var(--card);
+    color: var(--text);
+    font-weight: 600;
+    box-shadow: var(--shadow-sm);
+  }
+
   .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; }
-  .field { flex: 1 1 200px; margin-bottom: 8px; }
-  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
-  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
-  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
-  .card .k { color: var(--muted); font-size: 12px; }
-  .card .v { font-size: 22px; font-weight: 700; margin-top: 3px; }
-  .card .h { color: var(--muted); font-size: 11px; margin-top: 2px; }
-  .status { margin-top: 8px; font-size: 13px; min-height: 18px; }
+  .field { flex: 1 1 200px; min-width: 0; margin-bottom: 10px; }
+  label { display: block; font-size: 12px; font-weight: 500; color: var(--muted); margin-bottom: 5px; }
+
+  .form-row { align-items: flex-end; gap: 12px; }
+  .form-row .field { flex: 1 1 200px; min-width: 0; margin-bottom: 0; }
+  .form-row .field.wide { flex: 2 1 320px; min-width: 0; }
+  .form-row .field.btn { flex: 0 0 auto; display: flex; align-items: flex-end; }
+  .form-row .field input { width: 100%; min-width: 0; }
+
+  /* ── KPI Cards & Dashboard ────────────────────────────────── */
+  #dashWarn {
+    background: var(--warn-soft);
+    border: 1px solid rgba(217, 119, 6, 0.28);
+    color: var(--warn);
+    border-radius: 10px;
+    padding: 10px 14px;
+    margin-bottom: 14px;
+    font-size: 13px;
+    font-weight: 500;
+  }
+  #dashWarn:empty { display: none; }
+
+  .cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 12px;
+  }
+  #dashCards { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  #covCards { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 16px;
+    box-shadow: var(--shadow-sm), var(--card-edge);
+    position: relative;
+    transition: border-color 160ms var(--ease-out), box-shadow 160ms var(--ease-out);
+  }
+  .card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .kpi-icon {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    background: var(--primary-soft);
+    color: var(--primary-text);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .card .k { color: var(--muted); font-size: 12px; font-weight: 500; }
+  .card .v {
+    font-size: 24px;
+    font-weight: 700;
+    letter-spacing: -0.03em;
+    line-height: 1.2;
+    font-variant-numeric: tabular-nums;
+    color: var(--text);
+  }
+  .card .h {
+    color: var(--muted);
+    font-size: 11.5px;
+    margin-top: 4px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  #view-dashboard .dash-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr);
+    gap: 16px;
+    margin-top: 16px;
+    align-items: stretch;
+  }
+  #view-dashboard .dash-grid > .panel { margin: 0; min-width: 0; display: flex; flex-direction: column; }
+
+  .trend {
+    display: flex;
+    align-items: flex-end;
+    gap: 6px;
+    height: 152px;
+    padding: 12px 4px 2px;
+    background-image: linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+    background-size: 100% 34px;
+  }
+  .trend .col {
+    flex: 1;
+    min-width: 10px;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    height: 100%;
+    cursor: default;
+  }
+  .trend .col i {
+    display: block;
+    background: linear-gradient(180deg, var(--primary-hover) 0%, var(--primary) 100%);
+    border-radius: 4px 4px 0 0;
+    min-height: 3px;
+    opacity: 0.88;
+    transform-origin: bottom;
+    transition: opacity 140ms var(--ease-out), transform 140ms var(--ease-out);
+  }
+  .trend .col span {
+    font-size: 10px;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    color: var(--muted);
+    text-align: center;
+    margin-top: 5px;
+    white-space: nowrap;
+  }
+
+  #dashRank > div, #dashMissTop > div {
+    border-bottom: 1px solid var(--border);
+    padding: 7px 4px !important;
+    font-variant-numeric: tabular-nums;
+    border-radius: 6px;
+    transition: background-color 120ms var(--ease-out);
+  }
+  #dashMissTop > div {
+    color: var(--text);
+    font-size: 13.5px;
+  }
+  #dashRank > div:last-child, #dashMissTop > div:last-child { border-bottom: 0; }
+  #dashRank > div span:first-child, #dashMissTop > div span:first-child {
+    font-family: var(--font-mono);
+    font-size: 12px;
+  }
+
+  /* ── Tables & Badges ──────────────────────────────────────── */
+  .tableWrap {
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--card);
+  }
+  table { width: 100%; border-collapse: collapse; }
+  th, td {
+    text-align: left;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+    line-height: 1.5;
+  }
+  tbody tr:last-child td { border-bottom: 0; }
+  thead th {
+    font-size: 11.5px;
+    color: var(--muted);
+    font-weight: 600;
+    white-space: nowrap;
+    background: var(--surface-subtle);
+    border-bottom: 1px solid var(--border-strong);
+  }
+  td.name { font-weight: 600; color: var(--text); }
+  td.meta {
+    color: var(--muted);
+    font-size: 12px;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  tr.term-edit-row td, tr.alias-edit-row td {
+    background: var(--primary-soft);
+  }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    white-space: nowrap;
+    flex-shrink: 0;
+    font-size: 11.5px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    border-radius: 999px;
+    padding: 2px 9px;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .badge.ok { color: var(--ok); background: var(--ok-soft); border-color: rgba(5, 150, 105, 0.28); }
+  .badge.miss { color: var(--danger); background: var(--danger-soft); border-color: rgba(220, 38, 38, 0.28); }
+  .badge.admin { color: var(--warn); background: var(--warn-soft); border-color: rgba(217, 119, 6, 0.28); }
+
+  .bar {
+    height: 6px;
+    background: var(--surface-subtle);
+    border-radius: 999px;
+    overflow: hidden;
+    min-width: 80px;
+  }
+  .bar > i {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--primary) 0%, var(--primary-hover) 100%);
+  }
+
+  /* ── Status, Hints, Callouts ──────────────────────────────── */
+  .status {
+    margin-top: 8px;
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.55;
+    min-height: 18px;
+  }
+  .status:empty { display: none; }
   .status.ok { color: var(--ok); }
   .status.err { color: var(--danger); }
   .status.warn { color: var(--warn); }
-  .hint { color: var(--muted); font-size: 12px; margin-top: 6px; }
-  .empty { color: var(--muted); text-align: center; padding: 20px 0; }
-  table { width: 100%; border-collapse: collapse; }
-  th, td { text-align: left; padding: 8px 7px; border-bottom: 1px solid var(--border); vertical-align: top; }
-  th { font-size: 12px; color: var(--muted); font-weight: 600; white-space: nowrap; }
-  td.name { font-weight: 600; }
-  td.meta { color: var(--muted); font-size: 12px; white-space: nowrap; }
-  .tableWrap { overflow-x: auto; }
-  .badge { display: inline-block; font-size: 11px; border-radius: 999px; padding: 1px 7px; border: 1px solid var(--border); color: var(--muted); }
-  .badge.ok { color: var(--ok); border-color: var(--ok); }
-  .badge.miss { color: var(--danger); border-color: var(--danger); }
-  .badge.admin { color: var(--warn); border-color: var(--warn); }
-  .bar { height: 4px; background: var(--border); border-radius: 999px; overflow: hidden; min-width: 80px; }
-  .bar > i { display: block; height: 100%; background: var(--accent); }
-  .trend { display: flex; align-items: flex-end; gap: 5px; height: 120px; padding-top: 8px; }
-  .trend .col { flex: 1; min-width: 8px; display: flex; flex-direction: column; justify-content: flex-end; height: 100%; }
-  .trend .col i { display: block; background: var(--accent); border-radius: 3px 3px 0 0; min-height: 2px; }
-  .trend .col span { font-size: 9px; color: var(--muted); text-align: center; margin-top: 3px; white-space: nowrap; }
-  .log { background: rgba(127,127,127,.10); border-radius: 8px; padding: 10px; white-space: pre-wrap; font: 12px/1.5 ui-monospace, Consolas, monospace; max-height: 240px; overflow: auto; }
-  .pager { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
-  .pager span { color: var(--muted); font-size: 12px; }
-  .switch { display: flex; align-items: center; gap: 8px; margin: 10px 0; }
-  .switch input { width: 16px; height: 16px; }
-  .flash { position: fixed; right: 16px; bottom: 16px; background: var(--panel); border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: 8px; padding: 10px 14px; box-shadow: 0 8px 24px rgba(0,0,0,.16); display: none; max-width: 360px; z-index: 20; }
-  .flash.show { display: block; }
-  .flash.err { border-left-color: var(--danger); }
-  .modalMask { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; padding: 20px; background: rgba(15,23,42,.45); z-index: 30; }
-  .modalMask.show { display: flex; }
-  .modalBox { width: min(560px, 100%); background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 18px; box-shadow: 0 18px 48px rgba(0,0,0,.28); }
-  #arcEditModal .modalBox { max-height: calc(100vh - 40px); overflow-y: auto; }
-  .modalBox h3 { margin: 0 0 6px; font-size: 16px; }
-  .modalBox textarea { min-height: 170px; }
-  .modalActions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
-  .flash.ok { border-left-color: var(--ok); }
-  /* ── briefing-board：白板 / 纸条 / 蓝铅笔 ───────────────── */
-  body {
-    --bg: #f5f2e7;
-    --panel: #fdfbf3;
-    --text: #2b2b2b;
-    --muted: #6f6a5e;
-    --border: #d8d1bf;
-    --accent: #2f5d8c;
-    --danger: #a5372b;
-    --ok: #2f6a45;
-    --warn: #8a6a1f;
-    --bg2: #f7f3e8;
-    background:
-      radial-gradient(1100px 700px at 20% 0%, #e3ded1 0%, #cfc9bb 55%, #b9b2a3 100%) fixed;
-    color: #2b2b2b;
-    padding: 26px;
+
+  .hint { color: var(--muted); font-size: 12.5px; margin-top: 8px; line-height: 1.6; }
+  .hint.warn { color: var(--warn); }
+  .hint-box {
+    margin-top: 12px;
+    padding: 10px 13px;
+    border-radius: 9px;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.6;
   }
-  .wrap {
-    max-width: 1280px;
-    min-height: calc(100vh - 52px);
-    margin: 0 auto;
-    position: relative;
-    padding: 22px 30px 30px;
-    border: 13px solid #d9d3c5;
-    border-radius: 4px;
-    background:
-      radial-gradient(900px 600px at 16% 4%, rgba(255,255,255,.92), rgba(255,255,255,0) 62%),
-      repeating-linear-gradient(0deg, rgba(80,70,50,.016) 0 1px, transparent 1px 3px),
-      repeating-linear-gradient(90deg, rgba(80,70,50,.012) 0 1px, transparent 1px 4px),
-      #f5f2e7;
-    box-shadow: inset 0 0 90px rgba(120,105,80,.18), 0 24px 50px rgba(60,50,35,.35);
-    color: #2b2b2b;
+  .hint-box .hint { margin-top: 0; font-size: 12px; }
+  .hint-box .hint + .hint { margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--border); }
+  .empty { color: var(--muted); text-align: center; padding: 28px 12px; font-size: 13px; }
+
+  /* ── Archive View & Required Contracts ────────────────────── */
+  #view-archive .arc-toolbar {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
   }
-  h1 { font-family: "KaiTi", "STKaiti", "Kaiti SC", serif; font-size: 38px; color: #232323; letter-spacing: .01em; }
-  h2 { font-family: "KaiTi", "STKaiti", "Kaiti SC", serif; font-size: 20px; color: #26303a; }
-  h3 { font-family: "KaiTi", "STKaiti", "Kaiti SC", serif; font-size: 17px; color: #26303a; }
-  .sub { color: #6f6a5e; }
-  .tabs { border-bottom: 1px dashed rgba(60,60,60,.28); gap: 22px; }
-  .tabs button { border-radius: 0; padding: 6px 2px 9px; color: #5f5a50; background: transparent; box-shadow: none; }
-  .tabs button.active { background: transparent; color: #1f4e79; box-shadow: none; border-bottom: 3px solid #2f5d8c; border-radius: 0; font-weight: 700; }
-  .panel, .card {
-    background: #fdfbf3; border: 1px solid #d8d1bf; border-radius: 2px;
-    box-shadow: 3px 5px 12px rgba(80,70,50,.13); color: #2b2b2b; position: relative;
+  #view-archive .arc-search {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: flex-end;
   }
-  .panel { padding: 14px 17px; }
-  .panel::before, .panel::after {
-    content: ""; position: absolute; top: -7px; width: 14px; height: 14px; border-radius: 50%;
-    background: radial-gradient(circle at 34% 30%, #7ea7cd, #204a70);
-    box-shadow: 0 3px 4px rgba(0,0,0,.35);
+  #view-archive .arc-search .field { flex: 0 0 auto; margin-bottom: 0; min-width: 0; }
+  #view-archive .arc-search .field.arc-q-field { flex: 1 1 260px; max-width: 420px; }
+  #view-archive .arc-search .field.arc-order-field { flex: 0 1 220px; }
+  #view-archive .arc-search input,
+  #view-archive .arc-search select { width: 100%; }
+
+  .toolbar-sep {
+    height: 1px;
+    background: var(--border);
+    margin: 2px 0;
   }
-  .panel::before { left: 16px; }
-  .panel::after { right: 16px; }
-  .cards .card { transform: rotate(-.25deg); }
-  .cards .card:nth-child(even) { transform: rotate(.3deg); }
-  .cards .card::before {
-    content: ""; position: absolute; top: -8px; left: 50%; width: 44px; height: 14px;
-    margin-left: -22px; background: rgba(228,216,166,.6); transform: rotate(-2deg);
+  .arc-batch-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
   }
-  .card .k { color: #6f6a5e; }
-  .card .v { font-family: Consolas, ui-monospace, monospace; color: #22303c; font-weight: 400; }
-  .card .h { color: #8b8577; }
-  button { background: #fdfbf4; border: 1px solid #c9c2b1; border-radius: 2px; box-shadow: 2px 3px 0 rgba(90,80,60,.18); color: #3a3a3a; }
-  button:hover { border-color: #2f5d8c; color: #1f4e79; }
-  button.primary { background: #2f5d8c; border-color: #24496f; box-shadow: 2px 3px 0 rgba(36,73,111,.35); }
-  select, input:not([type]), input[type="text"], input[type="number"], input[type="search"], input[type="url"], input[type="password"], textarea {
-    background: #fffdf5; border: 1px solid #cfc8b6; border-radius: 2px;
-    box-shadow: inset 1px 2px 4px rgba(120,105,80,.12); color: #3a3a3a;
+  #arcSelInfo {
+    margin-top: 8px;
+    padding: 7px 12px;
+    border-radius: 8px;
+    background: var(--primary-soft);
+    border: 1px solid var(--primary-ring);
+    color: var(--primary-text);
+    font-weight: 500;
   }
-  input:not([type]) { font: inherit; padding: 8px 10px; }
-  th, td { border-bottom: 1px dashed rgba(60,60,60,.18); }
-  th { color: #6f6a5e; font-weight: 400; border-bottom: 2px solid rgba(47,93,140,.5); }
-  .badge { border-radius: 2px; transform: rotate(-1deg); }
-  .bar { background: rgba(47,93,140,.12); border-radius: 2px; }
-  .bar > i { background: rgba(47,93,140,.7); }
-  .trend .col i { background: linear-gradient(180deg, rgba(47,93,140,.85), rgba(47,93,140,.42)); border-radius: 2px 2px 0 0; }
-  .pager { background: #fbf8ee; border: 1px dashed #cfc8b6; padding: 7px 10px; }
-  .status.ok { color: #2f6a45; }
-  .status.err { color: #a5372b; }
-  .status.warn { color: #8a6a1f; }
-  .flash { background: #fdfbf3; border: 1px solid #d8d1bf; border-left: 4px solid #2f5d8c; border-radius: 2px; box-shadow: 3px 6px 14px rgba(60,50,35,.25); }
-  .modalMask { background: rgba(40,36,28,.45); }
-  .modalBox { background: #fdfbf3; border: 1px solid #d8d1bf; border-radius: 2px; box-shadow: 0 18px 48px rgba(60,50,35,.35); }
-  .log { background: rgba(120,105,80,.08); border-radius: 2px; }
-  .hint { color: #7a7466; }
-  .wrap::after {
-    content: "AstrBot · memewiki 2.1.0";
-    position: absolute; right: 28px; bottom: 12px;
-    font: 10px Consolas, ui-monospace, monospace;
-    color: #8b8577; letter-spacing: .08em;
-  }
-  /* 档案页：搜索行收紧，表格固定列宽，长内容只在自己列里换行 */
-  #view-archive .arc-search { flex-wrap: nowrap; gap: 8px; align-items: flex-end; }
-  #view-archive .arc-search .field { flex: 0 0 auto; margin-bottom: 0; }
-  #view-archive .arc-search input { width: 340px; }
-  #view-archive table { table-layout: fixed; min-width: 1040px; }
-  #view-archive td { line-height: 1.6; }
+  #arcSelInfo:empty { display: none; }
+
+  #view-terms table, #view-aliases table, #view-ranking table, #view-groupnames table { min-width: 580px; }
+  #view-contribute table { min-width: 720px; }
+  #view-terms td:last-child, #view-aliases td:last-child, #view-ranking td:last-child, #view-groupnames td:last-child { white-space: nowrap; }
+
+  #view-archive table { table-layout: fixed; min-width: 860px; }
+  #view-archive td { line-height: 1.6; vertical-align: top; }
   #view-archive td.meta { white-space: nowrap; }
   #view-archive td.name, #view-archive td.arc-source { overflow-wrap: anywhere; }
   #view-archive td.arc-source, #view-archive td.arc-time { white-space: normal; }
+  #view-archive td.arc-time { white-space: normal; }
   #view-archive th.arc-time, #view-archive td.arc-time { padding-right: 22px; font-variant-numeric: tabular-nums; }
   #view-archive th.arc-preview, #view-archive td.arc-preview { padding-left: 22px; overflow-wrap: anywhere; }
   #view-archive td.arc-actions { white-space: nowrap; }
-  #view-archive .pager { flex-wrap: wrap; }
-  /* ── 统一控件尺寸：普通 34px，表格/分页内 mini 28px ───────── */
-  button, select, input:not([type]), input[type="text"], input[type="number"],
-  input[type="search"], input[type="url"], input[type="password"] {
-    height: 32px; box-sizing: border-box;
+  #view-archive td.arc-actions button { padding: 0 9px; }
+
+  .pager {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 12px;
+    border-radius: 10px;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
   }
-  button {
-    display: inline-flex; align-items: center; justify-content: center;
-    padding: 0 14px; line-height: 1; white-space: nowrap;
+  .pager span {
+    color: var(--muted);
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
   }
-  button.mini, button.del { height: 32px; padding: 0 10px; font-size: 12px; }
-  select, input:not([type]), input[type="text"], input[type="number"],
-  input[type="search"], input[type="url"], input[type="password"] { padding: 0 10px; }
-  textarea { height: auto; padding: 8px 10px; }
-  .tabs button { height: auto; display: inline-block; padding: 6px 2px 9px; }
-  .pager button { height: 32px; padding: 0 10px; font-size: 12px; }
-  .pager input, .pager select { height: 32px; padding: 0 8px; }
-  .modalActions button { min-width: 84px; }
-  /* 表格与面板留白统一 */
-  th { padding: 8px 10px; }
-  td { padding: 9px 10px; line-height: 1.55; }
-  .panel { padding: 16px 18px; }
-  .panel h2 { margin: 0 0 6px; }
-  .hint, .status { line-height: 1.55; }
-  /* 表单行：字段按固定宽度排，按钮紧跟在最后一个字段后 */
-  .form-row { align-items: flex-end; gap: 12px; }
-  .form-row .field { flex: 0 0 auto; margin-bottom: 0; }
-  .form-row .field input { width: 280px; }
-  .form-row .field.wide input { width: 440px; }
-  .form-row .field.btn { display: flex; align-items: flex-end; }
-  /* 仪表盘下方四块：两列网格，左右严格对齐 */
-  #view-dashboard .dash-grid {
+  .pager button { height: 30px; padding: 0 10px; font-size: 12px; }
+  .pager input {
+    height: 30px;
+    width: 68px;
+    padding: 0 8px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+  }
+  .pager label { margin: 0 0 0 6px; font-size: 12px; color: var(--muted); }
+
+  /* ── Sync Console ─────────────────────────────────────────── */
+  .log {
+    background: var(--console-bg);
+    color: var(--console-text);
+    border: 1px solid var(--console-border);
+    border-radius: 10px;
+    padding: 13px 15px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font: 12px/1.6 var(--font-mono);
+    max-height: 300px;
+    overflow: auto;
+  }
+
+  /* ── Contribute Grids ─────────────────────────────────────── */
+  .form-grid.conn-grid {
     display: grid;
-    grid-template-columns: minmax(0, 1.9fr) minmax(0, 1fr);
-    gap: 14px;
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    gap: 10px;
+    margin-top: 12px;
+    align-items: end;
+  }
+  .form-grid.conn-grid input { width: 100%; min-width: 0; }
+  .sub-compose {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
     margin-top: 14px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+  }
+  .compose-row {
+    display: grid;
+    grid-template-columns: minmax(170px, 240px) minmax(0, 1fr) auto;
+    gap: 8px;
+    align-items: center;
+  }
+  .compose-row input { width: 100%; min-width: 0; }
+  .filter-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .filter-bar select { height: 32px; font-size: 12.5px; }
+
+  #groupNameBody .meta:first-child { font-family: var(--font-mono); font-size: 12px; }
+
+  /* ── Interruptible Slide-Over Drawer & Modals ─────────────── */
+  .modalMask {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    background: var(--scrim);
+    z-index: 50;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition: opacity 220ms var(--ease-out), visibility 220ms linear;
+  }
+  .modalMask.show {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+  }
+  .modalBox {
+    width: min(620px, 100%);
+    background: var(--card);
+    border: 1px solid var(--border-strong);
+    border-radius: 14px;
+    padding: 20px 22px;
+    box-shadow: var(--shadow-lg), var(--card-edge);
+  }
+  .modalBox h3 {
+    margin: 0 0 4px;
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .modalActions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 16px;
+  }
+  .modalActions button { min-width: 86px; }
+
+  /* Right-side drawer for #arcEditModal */
+  #arcEditModal.modalMask {
+    padding: 0;
     align-items: stretch;
+    justify-content: flex-end;
+    opacity: 1;
+    background-color: transparent;
+    transition: background-color 220ms var(--ease-out), visibility 220ms linear;
   }
-  #view-dashboard .dash-grid > .panel { margin: 0; min-width: 0; }
+  #arcEditModal.modalMask.show {
+    background-color: var(--scrim);
+  }
+  #arcEditModal .modalBox {
+    width: min(640px, 100vw);
+    height: 100%;
+    max-height: 100vh;
+    background: var(--card);
+    border-radius: 0;
+    border-top: 0;
+    border-right: 0;
+    border-bottom: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    transform: translateX(100%);
+    transition: transform 220ms var(--ease-drawer);
+  }
+  #arcEditModal.show .modalBox {
+    transform: translateX(0);
+  }
+  .drawer-head {
+    padding: 18px 22px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--card);
+    flex-shrink: 0;
+  }
+  .drawer-head .hint { margin-top: 4px; font-size: 12px; }
+  .drawer-body {
+    padding: 18px 22px;
+    overflow-y: auto;
+    flex: 1;
+    min-height: 0;
+  }
+  .drawer-grid-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+  }
+  .drawer-grid-2 input,
+  .drawer-body input,
+  .drawer-body textarea { width: 100%; }
+  #arcEditBody { min-height: 190px; font-size: 13.5px; line-height: 1.65; }
+  #arcEditReferences { margin-top: -2px; margin-bottom: 10px; }
+  #arcEditReferences:empty { display: none; }
+  .ai-rewrite-card {
+    background: var(--primary-soft);
+    border: 1px solid var(--primary-ring);
+    border-radius: 10px;
+    padding: 14px;
+    margin-top: 8px;
+  }
+  .ai-rewrite-card .field { margin-bottom: 6px; }
+  .ai-rewrite-card label { color: var(--primary-text); font-weight: 600; }
+  .ai-rewrite-card .hint { margin-top: 4px; font-size: 12px; }
+
+  .submit-details {
+    margin-top: 14px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 14px;
+    background: var(--surface-subtle);
+  }
+  .submit-details summary {
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    list-style-position: inside;
+  }
+  .submit-details .hint { margin: 8px 0 10px; }
+  #arcEditModal .modalActions {
+    margin-top: 0;
+    padding: 14px 22px;
+    border-top: 1px solid var(--border);
+    background: var(--card);
+    flex-shrink: 0;
+  }
+
+  /* Centered dialog for #subViewModal */
+  #subViewModal .modalBox {
+    max-height: calc(100vh - 40px);
+    display: flex;
+    flex-direction: column;
+    transform: scale(0.96);
+    opacity: 0;
+    transition: transform 200ms var(--ease-out), opacity 200ms var(--ease-out);
+  }
+  #subViewModal.show .modalBox {
+    transform: scale(1);
+    opacity: 1;
+  }
+  #subViewBody {
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 54vh;
+    overflow: auto;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px;
+    font: 13px/1.65 var(--font-sans);
+    margin: 12px 0 0;
+  }
+
+  /* ── Interruptible Toast (#flash) ─────────────────────────── */
+  .flash {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    max-width: 380px;
+    background: var(--card);
+    color: var(--text);
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    padding: 11px 15px 11px 18px;
+    font-size: 13px;
+    font-weight: 500;
+    box-shadow: var(--shadow-lg), var(--card-edge);
+    z-index: 60;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transform: translateY(10px) scale(0.98);
+    transition: opacity 200ms var(--ease-out), transform 200ms var(--ease-out), visibility 200ms linear;
+  }
+  .flash::before {
+    content: "";
+    position: absolute;
+    left: 6px;
+    top: 8px;
+    bottom: 8px;
+    width: 4px;
+    border-radius: 999px;
+    background: var(--primary);
+  }
+  .flash.show {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transform: translateY(0) scale(1);
+  }
+  .flash.ok::before { background: var(--ok); }
+  .flash.err::before { background: var(--danger); }
+  .flash.warn::before { background: var(--warn); }
+
+  /* ── Pointer-only Hover Effects ───────────────────────────── */
+  @media (hover: hover) and (pointer: fine) {
+    .tabs button:not(.active):hover {
+      background: var(--surface-subtle);
+      color: var(--text);
+    }
+    .theme-seg button:not(.is-active):hover {
+      color: var(--text);
+    }
+    button:not(:disabled):not(.primary):not(.del):hover {
+      border-color: var(--border-strong);
+      background: var(--surface-subtle);
+    }
+    button.primary:not(:disabled):not(.armed):hover {
+      background: var(--primary-hover);
+      border-color: var(--primary-hover);
+    }
+    button.del:not(:disabled):not(.armed):hover {
+      border-color: var(--danger);
+    }
+    .cards .card:hover {
+      border-color: var(--border-strong);
+      box-shadow: var(--shadow-md), var(--card-edge);
+    }
+    .trend .col:hover i {
+      opacity: 1;
+      transform: scaleY(1.03);
+    }
+    tbody tr:not(.term-edit-row):not(.alias-edit-row):hover td {
+      background: var(--surface-subtle);
+    }
+    #dashRank > div:hover, #dashMissTop > div:hover {
+      background: var(--surface-subtle);
+    }
+  }
+
+  /* ── Responsive Breakpoints ───────────────────────────────── */
+  @media (max-width: 1339px) {
+    #dashCards { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+
+  @media (max-width: 959px) {
+    #navToggle { display: inline-flex; }
+    .sidebar {
+      position: fixed;
+      left: 0;
+      top: 0;
+      bottom: 0;
+      width: 260px;
+      max-width: 82vw;
+      z-index: 45;
+      transform: translateX(-100%);
+      visibility: hidden;
+      box-shadow: var(--shadow-lg);
+      transition: transform 250ms var(--ease-drawer), visibility 250ms linear;
+    }
+    .app-shell.sidebar-open .sidebar {
+      transform: translateX(0);
+      visibility: visible;
+    }
+    .nav-scrim {
+      display: block;
+      position: fixed;
+      inset: 0;
+      background: var(--scrim);
+      z-index: 40;
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+      transition: opacity 220ms var(--ease-out), visibility 220ms linear;
+    }
+    .app-shell.sidebar-open .nav-scrim {
+      opacity: 1;
+      visibility: visible;
+      pointer-events: auto;
+    }
+    .topbar { padding: 10px 16px; }
+    .content { padding: 16px 16px 36px; }
+    #view-dashboard .dash-grid { grid-template-columns: 1fr; }
+  }
+
   @media (max-width: 900px) {
-    #view-archive .arc-search { flex-wrap: wrap; }
-    #view-archive .arc-search .field { flex: 1 1 220px; }
-    #view-archive .arc-search input { width: 100%; }
+    #covCards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
-  @media (max-width: 620px) {
-    body { padding: 12px; }
-    th, td { padding: 7px 5px; }
-    .card .v { font-size: 19px; }
+
+  @media (max-width: 720px) {
+    .compose-row { grid-template-columns: 1fr; }
+    .drawer-grid-2 { grid-template-columns: 1fr; }
+    .topbar-desc { display: none; }
+    .scopeBox select { max-width: 145px; }
+    .flash { left: 16px; right: 16px; bottom: 14px; max-width: none; }
+  }
+
+  @media (max-width: 680px) {
+    #dashCards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+
+  @media (max-width: 640px) {
+    .trend { gap: 4px; }
+    .trend .col span { font-size: 9px; overflow: visible; }
+    .trend .col:nth-child(even) span { visibility: hidden; }
+  }
+
+  @media (max-width: 560px) {
+    .panel { padding: 14px; }
+    th, td { padding: 8px; }
+    .card .v { font-size: 21px; }
+    .scopeBox label { display: none; }
+    .scopeBox { max-width: 175px; }
+    .scopeBox select { max-width: 145px; font-size: 12.5px; }
+  }
+
+  /* ── Accessibility Media Preferences ──────────────────────── */
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      transition-duration: 120ms !important;
+      animation-duration: 1ms !important;
+    }
+    .sidebar, #arcEditModal .modalBox, #subViewModal .modalBox, .flash {
+      transform: none !important;
+    }
+    button:not(:disabled):active, .cards .card:hover, .trend .col:hover i {
+      transform: none !important;
+    }
+    @media (max-width: 959px) {
+      .sidebar {
+        opacity: 0;
+        transition: opacity 120ms ease, visibility 120ms linear;
+      }
+      .app-shell.sidebar-open .sidebar {
+        opacity: 1;
+      }
+    }
+  }
+
+  @media (prefers-reduced-transparency: reduce) {
+    .topbar {
+      background: var(--card);
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+    }
+  }
+
+  @media (prefers-contrast: more) {
+    :root {
+      --border: rgba(15, 23, 42, 0.28);
+      --border-strong: rgba(15, 23, 42, 0.45);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --border: rgba(255, 255, 255, 0.25);
+        --border-strong: rgba(255, 255, 255, 0.45);
+      }
+    }
+    :root[data-theme="dark"] {
+      --border: rgba(255, 255, 255, 0.25);
+      --border-strong: rgba(255, 255, 255, 0.45);
+    }
+    select:focus, input:not([type="checkbox"]):focus, textarea:focus {
+      box-shadow: 0 0 0 3px var(--primary);
+    }
   }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <div class="topbar">
-    <div>
-      <h1>梗百科</h1>
-      <div class="sub">群隔离词条、梗榜、检索档案，都在这里。</div>
-    </div>
-    <div class="scopeBox">
-      <label for="scope">作用域</label>
-      <select id="scope"></select>
-    </div>
-  </div>
+<div class="app-shell" id="appShell">
+  <div class="nav-scrim" id="navScrim"></div>
 
-  <div class="tabs" id="tabs">
-    <button data-tab="dashboard" class="active">仪表盘</button>
-    <button data-tab="terms">黑话</button>
-    <button data-tab="aliases">别名</button>
-      <button data-tab="ranking">梗榜</button>
-    <button data-tab="archive">档案</button>
-    <button data-tab="sync">同步</button>
-    <button data-tab="contribute">投稿</button>
-    <button data-tab="groupnames">群名</button>
-  </div>
+  <aside class="sidebar" aria-label="侧边导航">
+    <div class="sidebar-brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/><path d="M9 9h6"/><path d="M9 13h4"/></svg>
+      </span>
+      <div class="brand-text">
+        <h1>梗百科</h1>
+        <div class="sub">群隔离词条、梗榜、检索档案，都在这里。</div>
+      </div>
+    </div>
 
-  <!-- 仪表盘 -->
-  <div class="view active" id="view-dashboard">
-    <div id="dashWarn" class="hint"></div>
-    <div class="cards" id="dashCards">
-      <div class="card"><div class="k">词库条目</div><div class="v" id="dbCount">–</div><div class="h" id="dbHint">读取中</div></div>
-      <div class="card"><div class="k">检索档案</div><div class="v" id="arcTotal">–</div><div class="h" id="arcHint">ok / miss</div></div>
-      <div class="card"><div class="k">今日预查</div><div class="v" id="todayPrefetch">–</div><div class="h" id="todayBreak">本地 / 联网</div></div>
-      <div class="card"><div class="k">本地命中率</div><div class="v" id="todayRate">–</div><div class="h" id="todayRateHint">联网 0 次</div></div>
-      <div class="card"><div class="k">今日注入字数</div><div class="v" id="todayChars">–</div><div class="h">按注入块累计</div></div>
-      <div class="card"><div class="k">今日同步</div><div class="v" id="todaySync">–</div><div class="h" id="todaySyncHint">词条</div></div>
-    </div>
-    <div class="dash-grid">
-      <div class="panel">
-        <h2>近 14 天预查趋势</h2>
-        <div class="trend" id="trend"></div>
-        <div class="hint">蓝柱 = 预查次数（含本地命中与联网），悬停看每天明细。</div>
+    <nav class="tabs" id="tabs" aria-label="功能导航">
+      <div class="nav-group">
+        <div class="nav-group-label">概览</div>
+        <button data-tab="dashboard" class="active">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg>
+          <span>仪表盘</span>
+        </button>
       </div>
-      <div class="panel">
-        <h2>同步状态</h2>
-        <div id="dashSync" class="hint">读取中…</div>
-        <div class="hint">词库更新会自动热加载，不需要重启。</div>
+      <div class="nav-group">
+        <div class="nav-group-label">群内词库</div>
+        <button data-tab="terms">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+          <span>黑话</span>
+        </button>
+        <button data-tab="aliases">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+          <span>别名</span>
+        </button>
+        <button data-tab="ranking">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
+          <span>梗榜</span>
+        </button>
       </div>
-      <div class="panel">
-        <h2>本群梗榜 <span class="badge" id="dashRankPeriod">近 7 天</span></h2>
-        <div id="dashRank"></div>
+      <div class="nav-group">
+        <div class="nav-group-label">知识档案</div>
+        <button data-tab="archive">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>
+          <span>档案</span>
+        </button>
+        <button data-tab="sync">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+          <span>同步</span>
+        </button>
+        <button data-tab="contribute">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>
+          <span>投稿</span>
+        </button>
       </div>
-      <div class="panel">
-        <h2>最常查不到 Top 5</h2>
-        <div id="dashMissTop" class="hint">加载中…</div>
+      <div class="nav-group">
+        <div class="nav-group-label">空间管理</div>
+        <button data-tab="groupnames">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span>群名</span>
+        </button>
       </div>
-    </div>
-  </div>
+    </nav>
 
-  <!-- 黑话 -->
-  <div class="view" id="view-terms">
-    <div class="panel">
-      <h2>新增 / 更新黑话</h2>
-      <div class="row form-row">
-        <div class="field"><label for="termName">名称（2–16 字）</label><input id="termName" type="text" maxlength="16" placeholder="例：狗东" /></div>
-        <div class="field wide"><label for="termMeaning">含义（1–300 字）</label><input id="termMeaning" type="text" maxlength="300" placeholder="例：京东，群友调侃用" /></div>
-        <div class="field btn"><button class="primary" id="termSave">保存</button></div>
+    <div class="sidebar-foot">
+      <div class="theme-seg" role="group" aria-label="主题模式">
+        <button type="button" data-theme-pick="auto" aria-pressed="true" title="跟随系统">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg>
+          <span>自动</span>
+        </button>
+        <button type="button" data-theme-pick="light" aria-pressed="false" title="浅色模式">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+          <span>浅色</span>
+        </button>
+        <button type="button" data-theme-pick="dark" aria-pressed="false" title="深色模式">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+          <span>深色</span>
+        </button>
       </div>
-      <div class="status" id="termStatus"></div>
-      <div class="hint" id="termScopeHint"></div>
+      <div class="ver-tag">AstrBot · memewiki 2.1.0</div>
     </div>
-    <div class="panel">
-      <div class="row" style="justify-content:space-between;">
-        <h2 style="margin:0;">已有黑话 <span class="badge" id="termCount">0</span></h2>
-        <button id="termReload">刷新</button>
-      </div>
-      <div class="tableWrap">
-        <table><thead><tr><th style="width:150px">名称</th><th>含义</th><th style="width:180px">记录人</th><th style="width:120px"></th></tr></thead>
-        <tbody id="termBody"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody></table>
-      </div>
-    </div>
-  </div>
+  </aside>
 
-  <!-- 别名 -->
-  <div class="view" id="view-aliases">
-    <div class="panel">
-      <h2>新增 / 更新别名</h2>
-      <div class="row form-row">
-        <div class="field"><label for="aliasName">叫法（2–16 字）</label><input id="aliasName" type="text" maxlength="16" placeholder="例：mj" /></div>
-        <div class="field wide"><label for="aliasTarget">指向的词库标题</label><input id="aliasTarget" type="text" maxlength="80" placeholder="例：MJ" list="titleHints" autocomplete="off" /><datalist id="titleHints"></datalist></div>
-        <div class="field btn"><button class="primary" id="aliasSave">保存</button></div>
-      </div>
-      <div class="status" id="aliasStatus"></div>
-      <div class="hint" id="aliasScopeHint"></div>
-    </div>
-    <div class="panel">
-      <div class="row" style="justify-content:space-between;">
-        <h2 style="margin:0;">已有别名 <span class="badge" id="aliasCount">0</span></h2>
-        <button id="aliasReload">刷新</button>
-      </div>
-      <div class="tableWrap">
-        <table><thead><tr><th style="width:200px">叫法</th><th>指向的标题</th><th style="width:120px"></th></tr></thead>
-        <tbody id="aliasBody"><tr><td colspan="3" class="empty">加载中…</td></tr></tbody></table>
-      </div>
-    </div>
-  </div>
-
-  <!-- 梗榜 -->
-  <div class="view" id="view-ranking">
-    <div class="panel">
-      <div class="row" style="justify-content:space-between;">
-        <h2 style="margin:0;">群梗榜</h2>
-        <div class="row" style="gap:6px;">
-          <button class="mini" data-period="week">近 7 天</button>
-          <button class="mini" data-period="month">近 30 天</button>
-          <button class="mini" data-period="all">全部</button>
-          <button class="mini del" id="rankClear">清空本群梗榜</button>
+  <div class="workspace">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button type="button" class="icon-btn" id="navToggle" aria-label="打开导航菜单" aria-expanded="false">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="18" y2="18"/></svg>
+        </button>
+        <div class="topbar-title-wrap">
+          <div class="topbar-title" id="viewTitle">仪表盘</div>
+          <div class="topbar-desc" id="viewSubtitle">词库运行概览与近 14 天检索趋势</div>
         </div>
       </div>
-      <div class="hint" id="rankHint"></div>
-      <div class="tableWrap" style="margin-top:10px;">
-        <table><thead><tr><th style="width:52px">#</th><th style="width:190px">词</th><th>次数</th><th style="width:100px">标记</th><th style="width:70px">操作</th></tr></thead>
-        <tbody id="rankBody"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody></table>
+      <div class="topbar-actions">
+        <div class="scopeBox">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>
+          <label for="scope">作用域</label>
+          <select id="scope"></select>
+        </div>
+        <button type="button" id="themeQuickBtn" class="icon-btn" title="切换主题" aria-label="切换主题">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+        </button>
       </div>
-      <div class="status" id="rankStatus"></div>
-    </div>
+    </header>
 
-    <div class="panel">
-      <div class="row" style="justify-content:space-between;">
-        <h2 style="margin:0;">猜梗榜 <span class="badge" id="guessBadge">–</span></h2>
-        <button id="guessReload">刷新</button>
+    <main class="content">
+      <!-- 仪表盘 -->
+      <div class="view active" id="view-dashboard">
+        <div id="dashWarn" class="hint"></div>
+        <div class="cards" id="dashCards">
+          <div class="card">
+            <div class="card-top"><div class="k">词库条目</div><span class="kpi-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg></span></div>
+            <div class="v" id="dbCount">–</div><div class="h" id="dbHint">读取中</div>
+          </div>
+          <div class="card">
+            <div class="card-top"><div class="k">检索档案</div><span class="kpi-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg></span></div>
+            <div class="v" id="arcTotal">–</div><div class="h" id="arcHint">ok / miss</div>
+          </div>
+          <div class="card">
+            <div class="card-top"><div class="k">今日预查</div><span class="kpi-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span></div>
+            <div class="v" id="todayPrefetch">–</div><div class="h" id="todayBreak">本地 / 联网</div>
+          </div>
+          <div class="card">
+            <div class="card-top"><div class="k">本地命中率</div><span class="kpi-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg></span></div>
+            <div class="v" id="todayRate">–</div><div class="h" id="todayRateHint">联网 0 次</div>
+          </div>
+          <div class="card">
+            <div class="card-top"><div class="k">今日注入字数</div><span class="kpi-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg></span></div>
+            <div class="v" id="todayChars">–</div><div class="h">按注入块累计</div>
+          </div>
+          <div class="card">
+            <div class="card-top"><div class="k">今日同步</div><span class="kpi-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg></span></div>
+            <div class="v" id="todaySync">–</div><div class="h" id="todaySyncHint">词条</div>
+          </div>
+        </div>
+        <div class="dash-grid">
+          <div class="panel">
+            <h2>近 14 天预查趋势</h2>
+            <div class="trend" id="trend"></div>
+            <div class="hint">蓝柱 = 预查次数（含本地命中与联网），悬停看每天明细。</div>
+          </div>
+          <div class="panel">
+            <h2>同步状态</h2>
+            <div id="dashSync" class="hint">读取中…</div>
+            <div class="hint">词库更新会自动热加载，不需要重启。</div>
+          </div>
+          <div class="panel">
+            <h2>本群梗榜 <span class="badge" id="dashRankPeriod">近 7 天</span></h2>
+            <div id="dashRank"></div>
+          </div>
+          <div class="panel">
+            <h2>最常查不到 Top 5</h2>
+            <div id="dashMissTop" class="hint">加载中…</div>
+          </div>
+        </div>
       </div>
-      <div class="hint">只显示昵称或哈希前 4 位；按累计分排序，同分先到先排。需先选一个群。</div>
-      <div class="tableWrap" style="margin-top:10px;">
-        <table><thead><tr><th style="width:60px">#</th><th>玩家</th><th style="width:80px">总分</th><th style="width:80px">局数</th><th style="width:100px">单局最高</th></tr></thead>
-        <tbody id="guessBody"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody></table>
+
+      <!-- 黑话 -->
+      <div class="view" id="view-terms">
+        <div class="panel">
+          <h2>新增 / 更新黑话</h2>
+          <div class="row form-row">
+            <div class="field"><label for="termName">名称（2–16 字）</label><input id="termName" type="text" maxlength="16" placeholder="例：狗东" /></div>
+            <div class="field wide"><label for="termMeaning">含义（1–300 字）</label><input id="termMeaning" type="text" maxlength="300" placeholder="例：京东，群友调侃用" /></div>
+            <div class="field btn"><button class="primary" id="termSave">保存</button></div>
+          </div>
+          <div class="status" id="termStatus"></div>
+          <div class="hint" id="termScopeHint"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>已有黑话 <span class="badge" id="termCount">0</span></h2>
+            <button id="termReload">刷新</button>
+          </div>
+          <div class="tableWrap">
+            <table><thead><tr><th style="width:150px">名称</th><th>含义</th><th style="width:180px">记录人</th><th style="width:162px"></th></tr></thead>
+            <tbody id="termBody"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody></table>
+          </div>
+        </div>
       </div>
-      <div class="status" id="guessStatus"></div>
-    </div>
-  </div>
+
+      <!-- 别名 -->
+      <div class="view" id="view-aliases">
+        <div class="panel">
+          <h2>新增 / 更新别名</h2>
+          <div class="row form-row">
+            <div class="field"><label for="aliasName">叫法（2–16 字）</label><input id="aliasName" type="text" maxlength="16" placeholder="例：mj" /></div>
+            <div class="field wide"><label for="aliasTarget">指向的词库标题</label><input id="aliasTarget" type="text" maxlength="80" placeholder="例：MJ" list="titleHints" autocomplete="off" /><datalist id="titleHints"></datalist></div>
+            <div class="field btn"><button class="primary" id="aliasSave">保存</button></div>
+          </div>
+          <div class="status" id="aliasStatus"></div>
+          <div class="hint" id="aliasScopeHint"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>已有别名 <span class="badge" id="aliasCount">0</span></h2>
+            <button id="aliasReload">刷新</button>
+          </div>
+          <div class="tableWrap">
+            <table><thead><tr><th style="width:200px">叫法</th><th>指向的标题</th><th style="width:162px"></th></tr></thead>
+            <tbody id="aliasBody"><tr><td colspan="3" class="empty">加载中…</td></tr></tbody></table>
+          </div>
+        </div>
+      </div>
+
+      <!-- 梗榜 -->
+      <div class="view" id="view-ranking">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>群梗榜</h2>
+            <div class="row" style="gap:8px;align-items:center;">
+              <div class="seg-group" role="group" aria-label="统计周期">
+                <button class="mini primary" data-period="week">近 7 天</button>
+                <button class="mini" data-period="month">近 30 天</button>
+                <button class="mini" data-period="all">全部</button>
+              </div>
+              <button class="mini del" id="rankClear">清空本群梗榜</button>
+            </div>
+          </div>
+          <div class="hint" id="rankHint"></div>
+          <div class="tableWrap" style="margin-top:10px;">
+            <table><thead><tr><th style="width:52px">#</th><th style="width:190px">词</th><th>次数</th><th style="width:100px">标记</th><th style="width:104px">操作</th></tr></thead>
+            <tbody id="rankBody"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody></table>
+          </div>
+          <div class="status" id="rankStatus"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>猜梗榜 <span class="badge" id="guessBadge">–</span></h2>
+            <button id="guessReload">刷新</button>
+          </div>
+          <div class="hint">只显示昵称或哈希前 4 位；按累计分排序，同分先到先排。需先选一个群。</div>
+          <div class="tableWrap" style="margin-top:10px;">
+            <table><thead><tr><th style="width:60px">#</th><th>玩家</th><th style="width:80px">总分</th><th style="width:80px">局数</th><th style="width:100px">单局最高</th></tr></thead>
+            <tbody id="guessBody"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody></table>
+          </div>
+          <div class="status" id="guessStatus"></div>
+        </div>
+      </div>
 
   <!-- 档案 -->
-  <div class="view" id="view-archive">
-    <div class="panel">
-      <h2>梗档案</h2>
-      <div class="row arc-search">
-        <div class="field" style="flex:0 0 340px;"><label for="arcQ">搜索词或内容</label><input id="arcQ" type="text" placeholder="留空看全部" /></div>
-        <div class="field" style="flex:0 0 230px;"><label for="arcOrder">入库顺序</label><select id="arcOrder"><option value="desc">入库倒序（最新在前）</option><option value="asc">入库正序（最早在前）</option></select></div>
-        <div class="field" style="flex:0 0 auto;"><button class="primary" id="arcSearch">搜索</button></div>
-        <div class="field" style="flex:0 0 auto;"><button id="arcReset">清空搜索</button></div>
+      <div class="view" id="view-archive">
+        <div class="panel">
+          <h2>梗档案</h2>
+          <div class="arc-toolbar">
+            <div class="arc-search">
+              <div class="field arc-q-field"><label for="arcQ">搜索词或内容</label><input id="arcQ" type="text" placeholder="留空看全部（按 / 快捷聚焦）" /></div>
+              <div class="field arc-order-field"><label for="arcOrder">入库顺序</label><select id="arcOrder"><option value="desc">入库倒序（最新在前）</option><option value="asc">入库正序（最早在前）</option></select></div>
+              <div class="field" style="flex:0 0 auto;"><button class="primary" id="arcSearch">搜索</button></div>
+              <div class="field" style="flex:0 0 auto;"><button id="arcReset">清空搜索</button></div>
+            </div>
+            <div class="toolbar-sep"></div>
+            <div class="arc-batch-bar">
+              <button class="primary" id="arcBatchRefresh">一键整理</button>
+              <button class="mini" id="arcBatchCancel" hidden>停止整理</button>
+              <button class="mini" id="arcSelClear">清空选择</button>
+              <button class="del" id="arcDeleteSelected">删除选中档案</button>
+            </div>
+          </div>
+          <div class="hint" id="arcSelInfo"></div>
+          <div class="status" id="arcStatus"></div>
+          <div class="hint-box">
+            <div class="hint">最早入库编号为 1；同时间按词键排序，删除后剩余编号连续重排，搜索与倒序不改变编号。详情 /梗档案 2；翻页 /梗档案 翻页 2。删除进入独立回收站，保留原文与来源，永久停止该词的联网和 LLM 整理；本地词库查阅不受影响。数字词名可用 /梗档案 删除 按名 666。</div>
+            <div class="hint">一键整理：勾选则只整理所选（跨页累计，可清空），不勾选则整理点下去那一刻的全部档案。点一下就开始，整轮在后台按固定队列自己往下走，面板会报进度和「还剩多少」，可随时点停止；整理只改本地正文，不会自动上传。单条管理可编辑正文、填写重整方向并预览纠错结果，保存后才更新本地档案；方向含公开网页 URL 时读取指定页作为纠错证据，未提供 URL 时只用已存材料。</div>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="pager" style="margin:0 0 12px;">
+            <button id="arcPrev" class="mini">上一页</button>
+            <span id="arcPageInfo">–</span>
+            <button id="arcNext" class="mini">下一页</button>
+            <label for="arcJump">跳到</label>
+            <input id="arcJump" type="number" min="1" step="1" />
+            <span>页</span>
+            <button id="arcJumpGo" class="mini">跳转</button>
+          </div>
+          <div class="tableWrap">
+            <table><thead><tr><th style="width:40px"><input type="checkbox" id="arcSelectAll" aria-label="选择本页全部档案" /></th><th style="width:52px">编号</th><th style="width:136px">词</th><th style="width:80px">来源</th><th style="width:84px">命中/想问</th><th class="arc-time" style="width:146px">更新时间</th><th class="arc-preview">内容</th><th style="width:156px"></th></tr></thead>
+            <tbody id="arcBody"><tr><td colspan="8" class="empty">加载中…</td></tr></tbody></table>
+          </div>
+          <div class="pager" style="margin:12px 0 0;">
+            <button id="arcPrevBottom" class="mini" disabled>上一页</button>
+            <span id="arcPageInfoBottom">–</span>
+            <button id="arcNextBottom" class="mini" disabled>下一页</button>
+            <label for="arcJumpBottom">跳到</label>
+            <input id="arcJumpBottom" type="number" min="1" step="1" disabled />
+            <span>页</span>
+            <button id="arcJumpGoBottom" class="mini" disabled>跳转</button>
+          </div>
+        </div>
       </div>
-      <div class="hint">最早入库编号为 1；同时间按词键排序，删除后剩余编号连续重排，搜索与倒序不改变编号。详情 /梗档案 2；翻页 /梗档案 翻页 2。删除进入独立回收站，保留原文与来源，永久停止该词的联网和 LLM 整理；本地词库查阅不受影响。数字词名可用 /梗档案 删除 按名 666。</div>
-      <div class="row" style="margin-top:10px;">
-        <div class="field" style="flex:0 0 auto;"><button class="primary" id="arcBatchRefresh">一键整理</button></div>
-        <div class="field" style="flex:0 0 auto;"><button class="mini" id="arcBatchCancel" hidden>停止整理</button></div>
-        <div class="field" style="flex:0 0 auto;"><button class="mini" id="arcSelClear">清空选择</button></div>
-        <div class="field" style="flex:0 0 auto;"><button class="del" id="arcDeleteSelected">删除选中档案</button></div>
-        <div class="field" style="flex:1 1 320px;"><div class="hint">一键整理：勾选则只整理所选（跨页累计，可清空），不勾选则整理点下去那一刻的全部档案。点一下就开始，整轮在后台按固定队列自己往下走，面板会报进度和「还剩多少」，可随时点停止；整理只改本地正文，不会自动上传。单条管理可编辑正文、填写重整方向并预览纠错结果，保存后才更新本地档案；方向含公开网页 URL 时读取指定页作为纠错证据，未提供 URL 时只用已存材料。</div></div>
-      </div>
-      <div class="hint" id="arcSelInfo"></div>
-      <div class="status" id="arcStatus"></div>
-    </div>
-    <div class="panel">
-      <div class="pager" style="margin:0 0 10px;">
-        <button id="arcPrev" class="mini">上一页</button>
-        <span id="arcPageInfo">–</span>
-        <button id="arcNext" class="mini">下一页</button>
-        <label for="arcJump" style="font-size:12px;color:var(--muted);margin-left:8px;">跳到</label>
-        <input id="arcJump" type="number" min="1" step="1" style="width:76px;padding:4px 6px;" />
-        <span>页</span>
-        <button id="arcJumpGo" class="mini">跳转</button>
-      </div>
-      <div class="tableWrap">
-        <table><thead><tr><th style="width:40px"><input type="checkbox" id="arcSelectAll" aria-label="选择本页全部档案" /></th><th style="width:56px">编号</th><th style="width:150px">词</th><th style="width:90px">来源</th><th style="width:92px">命中/想问</th><th class="arc-time" style="width:158px">更新时间</th><th class="arc-preview">内容</th><th style="width:138px"></th></tr></thead>
-        <tbody id="arcBody"><tr><td colspan="8" class="empty">加载中…</td></tr></tbody></table>
-      </div>
-      <div class="pager" style="margin:10px 0 0;">
-        <button id="arcPrevBottom" class="mini" disabled>上一页</button>
-        <span id="arcPageInfoBottom">–</span>
-        <button id="arcNextBottom" class="mini" disabled>下一页</button>
-        <label for="arcJumpBottom" style="font-size:12px;color:var(--muted);margin-left:8px;">跳到</label>
-        <input id="arcJumpBottom" type="number" min="1" step="1" style="width:76px;padding:4px 6px;" disabled />
-        <span>页</span>
-        <button id="arcJumpGoBottom" class="mini" disabled>跳转</button>
-      </div>
-    </div>
-  </div>
 
   <!-- 同步 -->
-  <div class="view" id="view-sync">
-    <div class="panel">
-      <h2>词库同步</h2>
-      <div id="syncInfo" class="hint">读取中…</div>
-      <div class="row" style="margin-top:10px;">
-        <button class="primary" id="syncRun">立即更新（增量）</button>
-        <button id="syncFull">全量更新</button>
-        <button id="syncRefresh">刷新状态</button>
-      </div>
-      <div class="status" id="syncStatus"></div>
-      <h3>本次日志</h3>
-      <div class="log" id="syncLog">（无）</div>
-      <div class="hint">同步在后台跑，面板每 1.5 秒刷新一次。一次同步最多 1 小时（抓取预算默认 50 分钟，末段留给重建词库和收尾），到点会停下并把没抓完的详情留到下一轮；重建超时或失败一律保留旧词库，失败不影响机器人正常回复。抓取被截断时这里会写清「本轮增量 / 尚余详情」，不会当成全量成功。</div>
-    </div>
-  </div>
-
-  <!-- 投稿 -->
-  <div class="view" id="view-contribute">
-    <div class="panel">
-      <div class="row" style="justify-content:space-between;">
-        <h2 style="margin:0;">投稿连接 <span class="badge" id="contribBadge">读取中</span></h2>
-        <div class="row" style="gap:6px;">
-          <button id="contribRefresh">刷新</button>
-          <button class="mini" id="contribRotate">续期凭证</button>
+      <div class="view" id="view-sync">
+        <div class="panel">
+          <h2>词库同步</h2>
+          <div id="syncInfo" class="hint">读取中…</div>
+          <div class="row" style="margin-top:12px;">
+            <button class="primary" id="syncRun">立即更新（增量）</button>
+            <button id="syncFull">全量更新</button>
+            <button id="syncRefresh">刷新状态</button>
+          </div>
+          <div class="status" id="syncStatus"></div>
+          <h3>本次日志</h3>
+          <div class="log" id="syncLog">（无）</div>
+          <div class="hint-box">
+            <div class="hint">同步在后台跑，面板每 1.5 秒刷新一次。一次同步最多 1 小时（抓取预算默认 50 分钟，末段留给重建词库和收尾），到点会停下并把没抓完的详情留到下一轮；重建超时或失败一律保留旧词库，失败不影响机器人正常回复。抓取被截断时这里会写清「本轮增量 / 尚余详情」，不会当成全量成功。</div>
+          </div>
         </div>
       </div>
-      <div class="hint" id="contribCred">读取中…</div>
-      <div class="status" id="contribStatusLine"></div>
-      <div class="row" style="gap:6px;margin-top:10px;flex-wrap:wrap;">
-        <input id="connClientId" placeholder="出口编号（如 astrbot-memewiki-prod）" title="机器人在站方的固定身份。字母开头、别用纯数字；定好后不要再改，改了等于换新出口，配额和历史都不算数。" style="width:230px" />
-        <input id="connName" placeholder="公开署名（如 AstrBot 梗百科插件）" style="width:230px" />
-        <input id="connContact" placeholder="联系方式（邮箱/QQ）" style="width:190px" />
-        <input id="connPlatform" placeholder="平台（默认 QQ）" style="width:110px" />
-        <button class="mini" id="connConnect">领取/更换凭证</button>
-      </div>
-      <div class="status" id="connStatus"></div>
-      <div class="hint">「出口编号」是这台机器人在站方的固定身份：字母开头（如 astrbot-memewiki-prod），别用纯数字、别用 test，定好后不要再改——改了站方按新出口算，配额和历史都不继承。每个出口 24h 最多领 3 次；若返回 429，请换出口领取后把 credentials.json 放上来。凭证保存在服务器 data/credentials.json，面板不显示完整 token；续期后旧 token 立即作废。</div>
-    </div>
 
-    <div class="panel">
-      <div class="row" style="justify-content:space-between;">
-        <h2 style="margin:0;">投稿队列 <span class="badge" id="subCount">0</span></h2>
-        <div class="row" style="gap:6px;">
-          <select id="subFilter">
-            <option value="">全部状态</option>
-            <option value="queued">排队中</option>
-            <option value="processing">处理中</option>
-            <option value="needs_review">需人工补充</option>
-            <option value="approved">已通过</option>
-            <option value="rejected">未通过</option>
-            <option value="failed">失败</option>
-          </select>
-          <button id="subReload">刷新</button>
+      <!-- 投稿 -->
+      <div class="view" id="view-contribute">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>投稿连接 <span class="badge" id="contribBadge">读取中</span></h2>
+            <div class="row" style="gap:6px;">
+              <button id="contribRefresh">刷新</button>
+              <button class="mini" id="contribRotate">续期凭证</button>
+            </div>
+          </div>
+          <div class="hint" id="contribCred">读取中…</div>
+          <div class="status" id="contribStatusLine"></div>
+          <div class="form-grid conn-grid">
+            <input id="connClientId" placeholder="出口编号（如 astrbot-memewiki-prod）" title="机器人在站方的固定身份。字母开头、别用纯数字；定好后不要再改，改了等于换新出口，配额和历史都不算数。" />
+            <input id="connName" placeholder="公开署名（如 AstrBot 梗百科插件）" />
+            <input id="connContact" placeholder="联系方式（邮箱/QQ）" />
+            <input id="connPlatform" placeholder="平台（默认 QQ）" />
+            <button class="mini primary" id="connConnect">领取/更换凭证</button>
+          </div>
+          <div class="status" id="connStatus"></div>
+          <div class="hint">「出口编号」是这台机器人在站方的固定身份：字母开头（如 astrbot-memewiki-prod），别用纯数字、别用 test，定好后不要再改——改了站方按新出口算，配额和历史都不继承。每个出口 24h 最多领 3 次；若返回 429，请换出口领取后把 credentials.json 放上来。凭证保存在服务器 data/credentials.json，面板不显示完整 token；续期后旧 token 立即作废。</div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>投稿队列 <span class="badge" id="subCount">0</span></h2>
+            <div class="filter-bar">
+              <select id="subFilter">
+                <option value="">全部状态</option>
+                <option value="queued">排队中</option>
+                <option value="processing">处理中</option>
+                <option value="needs_review">需人工补充</option>
+                <option value="approved">已通过</option>
+                <option value="rejected">未通过</option>
+                <option value="failed">失败</option>
+              </select>
+              <button id="subReload">刷新</button>
+            </div>
+          </div>
+          <div class="tableWrap">
+            <table><thead><tr><th style="width:90px">编号</th><th style="width:190px">标题</th><th style="width:80px">类型</th><th style="width:120px">状态</th><th style="width:220px">审核意见</th><th style="width:150px">提交时间</th><th style="width:150px">操作</th></tr></thead>
+            <tbody id="subBody"><tr><td colspan="7" class="empty">加载中…</td></tr></tbody></table>
+          </div>
+          <div class="status" id="subStatus"></div>
+          <div class="sub-compose">
+            <div class="compose-row">
+              <input id="newTitle" placeholder="标题（2–40 字）" />
+              <input id="newBody" placeholder="正文（30–4000 字）" />
+              <button class="mini primary" id="newSubmit">补一条</button>
+            </div>
+            <div class="status" id="newStatus"></div>
+            <div class="compose-row">
+              <input id="videoInput" placeholder="BV号或B站视频链接" aria-label="视频BV号" maxlength="500" />
+              <input id="videoReason" placeholder="提交理由（1–2000字）" aria-label="视频投稿理由" maxlength="2000" />
+              <button class="mini" id="videoSubmit">交梗Wiki解析BV</button>
+            </div>
+            <div class="status" id="videoStatus" role="status" aria-live="polite"></div>
+          </div>
+          <div class="hint-box">
+            <div class="hint">仅显式提交给站方异步解析，不调用本地视频理解。受理、解析结束均不等于发布；通过上表查询各候选审核结果。同BV重试保留原理由与幂等键，不强制重跑。</div>
+            <div class="hint">「查询」会去站方拉一次最新状态，同一条 10 秒内只能查一次；「需人工补充」的审核意见会写进「审核意见」列。「补一条」直接进审核队列，来源记 panel。</div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>出处覆盖 <span class="badge" id="covBadge">–</span></h2>
+            <button id="covReload">刷新</button>
+          </div>
+          <div class="cards" id="covCards">
+            <div class="card"><div class="k">词库条目</div><div class="v" id="covMemes">–</div><div class="h">memes 行数</div></div>
+            <div class="card"><div class="k">有出处</div><div class="v" id="covExtras">–</div><div class="h">extras.bvid 非空</div></div>
+            <div class="card"><div class="k">UP 主</div><div class="v" id="covCreators">–</div><div class="h">去重作者数</div></div>
+            <div class="card"><div class="k">最近收录</div><div class="v" id="covLatest">–</div><div class="h">extras.published 最大</div></div>
+          </div>
+          <div class="hint" id="covHint">读取中…</div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>查不到的词 <span class="badge" id="missCount">0</span></h2>
+            <div class="filter-bar">
+              <select id="missDays">
+                <option value="7">近 7 天</option>
+                <option value="30">近 30 天</option>
+                <option value="0">全部时间</option>
+              </select>
+              <select id="missMinHits">
+                <option value="1">全部次数</option>
+                <option value="3">只看 ≥3 次</option>
+                <option value="5">只看 ≥5 次</option>
+              </select>
+              <button id="missReload">刷新</button>
+            </div>
+          </div>
+          <div class="hint">群里问了但没查到、留在档案里的词。忽略 30 天内不再按 miss 缓存，允许重新联网查；再点「恢复」可立刻解禁。</div>
+          <div class="tableWrap" style="margin-top:10px;">
+            <table><thead><tr><th style="width:220px">词</th><th style="width:90px">被问次数</th><th style="width:150px">最后记录</th><th style="width:90px">状态</th><th style="width:230px"></th></tr></thead>
+            <tbody id="missBody"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody></table>
+          </div>
+          <div class="status" id="missStatus"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>别名待上传 <span class="badge" id="pendCount">0</span></h2>
+            <button id="pendReload">刷新</button>
+          </div>
+          <div class="hint">只上传全局别名，群别名留在本地；站上已有的叫法会自动跳过，站上别名满 30 个也跳过。</div>
+          <div class="tableWrap" style="margin-top:10px;">
+            <table><thead><tr><th style="width:40px"><input type="checkbox" id="pendAll" /></th><th style="width:240px">词条</th><th>待上传叫法</th><th style="width:70px">数量</th></tr></thead>
+            <tbody id="pendBody"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody></table>
+          </div>
+          <div class="row" style="margin-top:12px;">
+            <button class="primary" id="pendUpload">上传选中</button>
+          </div>
+          <div class="status" id="pendStatus"></div>
+          <div class="hint" id="reconcileHint"></div>
         </div>
       </div>
-      <div class="tableWrap" style="margin-top:10px;">
-        <table><thead><tr><th style="width:90px">编号</th><th style="width:190px">标题</th><th style="width:80px">类型</th><th style="width:120px">状态</th><th style="width:220px">审核意见</th><th style="width:150px">提交时间</th><th style="width:150px">操作</th></tr></thead>
-        <tbody id="subBody"><tr><td colspan="7" class="empty">加载中…</td></tr></tbody></table>
-      </div>
-      <div class="status" id="subStatus"></div>
-      <div class="row" style="gap:6px;margin-top:10px;flex-wrap:wrap;">
-        <input id="newTitle" placeholder="标题（2–40 字）" style="width:240px" />
-        <input id="newBody" placeholder="正文（30–4000 字）" style="width:430px" />
-        <button class="mini" id="newSubmit">补一条</button>
-      </div>
-      <div class="status" id="newStatus"></div>
-      <div class="row" style="gap:6px;margin-top:10px;flex-wrap:wrap;">
-        <input id="videoInput" placeholder="BV号或B站视频链接" aria-label="视频BV号" style="width:300px" maxlength="500" />
-        <input id="videoReason" placeholder="提交理由（1–2000字）" aria-label="视频投稿理由" style="width:360px" maxlength="2000" />
-        <button class="mini" id="videoSubmit">交梗Wiki解析BV</button>
-      </div>
-      <div class="status" id="videoStatus" role="status" aria-live="polite"></div>
-      <div class="hint">仅显式提交给站方异步解析，不调用本地视频理解。受理、解析结束均不等于发布；通过上表查询各候选审核结果。同BV重试保留原理由与幂等键，不强制重跑。</div>
-      <div class="hint">「查询」会去站方拉一次最新状态，同一条 10 秒内只能查一次；「需人工补充」的审核意见会写进「审核意见」列。「补一条」直接进审核队列，来源记 panel。</div>
-    </div>
 
-    <div class="panel">
-      <div class="row" style="justify-content:space-between;">
-        <h2 style="margin:0;">出处覆盖 <span class="badge" id="covBadge">–</span></h2>
-        <button id="covReload">刷新</button>
-      </div>
-      <div class="cards" id="covCards" style="margin-top:10px;">
-        <div class="card"><div class="k">词库条目</div><div class="v" id="covMemes">–</div><div class="h">memes 行数</div></div>
-        <div class="card"><div class="k">有出处</div><div class="v" id="covExtras">–</div><div class="h">extras.bvid 非空</div></div>
-        <div class="card"><div class="k">UP 主</div><div class="v" id="covCreators">–</div><div class="h">去重作者数</div></div>
-        <div class="card"><div class="k">最近收录</div><div class="v" id="covLatest">–</div><div class="h">extras.published 最大</div></div>
-      </div>
-      <div class="hint" id="covHint">读取中…</div>
-    </div>
-
-    <div class="panel">
-      <div class="row" style="justify-content:space-between;">
-        <h2 style="margin:0;">查不到的词 <span class="badge" id="missCount">0</span></h2>
-        <div class="row" style="gap:6px;">
-          <select id="missDays">
-            <option value="7">近 7 天</option>
-            <option value="30">近 30 天</option>
-            <option value="0">全部时间</option>
-          </select>
-          <select id="missMinHits">
-            <option value="1">全部次数</option>
-            <option value="3">只看 ≥3 次</option>
-            <option value="5">只看 ≥5 次</option>
-          </select>
-          <button id="missReload">刷新</button>
+      <!-- 群名 -->
+      <div class="view" id="view-groupnames">
+        <div class="panel">
+          <h2>群显示名</h2>
+          <div class="hint">这里是插件里显示的群名，不改 QQ 群名。留空即清除自定义名，回到「群 编号」或自动群名。修改后顶部作用域和年报会跟着变。</div>
+          <div class="tableWrap" style="margin-top:12px;">
+            <table><thead><tr><th style="width:260px">作用域</th><th style="width:120px">自动名</th><th>显示名</th><th style="width:164px"></th></tr></thead>
+            <tbody id="groupNameBody"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody></table>
+          </div>
+          <div class="status" id="groupNameStatus"></div>
+          <div class="hint">也可以由群管理员在群里发 /梗群名 设置。</div>
         </div>
       </div>
-      <div class="hint">群里问了但没查到、留在档案里的词。忽略 30 天内不再按 miss 缓存，允许重新联网查；再点「恢复」可立刻解禁。</div>
-      <div class="tableWrap" style="margin-top:10px;">
-        <table><thead><tr><th style="width:220px">词</th><th style="width:90px">被问次数</th><th style="width:150px">最后记录</th><th style="width:90px">状态</th><th style="width:230px"></th></tr></thead>
-        <tbody id="missBody"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody></table>
-      </div>
-      <div class="status" id="missStatus"></div>
-    </div>
-
-    <div class="panel">
-      <div class="row" style="justify-content:space-between;">
-        <h2 style="margin:0;">别名待上传 <span class="badge" id="pendCount">0</span></h2>
-        <button id="pendReload">刷新</button>
-      </div>
-      <div class="hint">只上传全局别名，群别名留在本地；站上已有的叫法会自动跳过，站上别名满 30 个也跳过。</div>
-      <div class="tableWrap" style="margin-top:10px;">
-        <table><thead><tr><th style="width:40px"><input type="checkbox" id="pendAll" /></th><th style="width:240px">词条</th><th>待上传叫法</th><th style="width:70px">数量</th></tr></thead>
-        <tbody id="pendBody"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody></table>
-      </div>
-      <div class="row" style="margin-top:10px;">
-        <button class="primary" id="pendUpload">上传选中</button>
-      </div>
-      <div class="status" id="pendStatus"></div>
-      <div class="hint" id="reconcileHint"></div>
-    </div>
-  </div>
-
-  <!-- 群名 -->
-  <div class="view" id="view-groupnames">
-    <div class="panel">
-      <h2>群显示名</h2>
-      <div class="hint">这里是插件里显示的群名，不改 QQ 群名。留空即清除自定义名，回到「群 编号」或自动群名。修改后顶部作用域和年报会跟着变。</div>
-      <div class="tableWrap" style="margin-top:10px;">
-        <table><thead><tr><th style="width:260px">作用域</th><th style="width:120px">自动名</th><th>显示名</th><th style="width:150px"></th></tr></thead>
-        <tbody id="groupNameBody"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody></table>
-      </div>
-      <div class="status" id="groupNameStatus"></div>
-      <div class="hint">也可以由群管理员在群里发 /梗群名 设置。</div>
-    </div>
+    </main>
   </div>
 </div>
 
   <div class="modalMask" id="arcEditModal" role="dialog" aria-modal="true" aria-labelledby="arcEditHeading">
     <div class="modalBox">
-      <h3 id="arcEditHeading">管理梗档案</h3>
-      <div class="hint" id="arcEditMeta">加载档案…</div>
-      <div class="field"><label for="arcEditTags">分类标签（英文逗号分隔，最多 10 项）</label><input id="arcEditTags" maxlength="309" placeholder="有据才填，可留空" /></div>
-      <div class="field"><label for="arcEditKeywords">关键词（英文逗号分隔，最多 10 项）</label><input id="arcEditKeywords" maxlength="309" placeholder="有据才填，可留空" /></div>
-      <div class="field"><label for="arcEditBody">档案正文（本地保存最多 2000 字）</label><textarea id="arcEditBody" maxlength="4000" style="min-height:190px;" placeholder="来源：…&#10;用法：…"></textarea></div>
-      <div class="hint" id="arcEditReferences" aria-label="正文参考链接"></div>
-      <div class="field"><label for="arcEditDirection">重整方向（1–2000 字，仅纠正这一条）</label><textarea id="arcEditDirection" maxlength="2000" rows="3" style="min-height:76px;" placeholder="例如：这里混入了同名旅游景点，请剔除无关内容；保留谐音梗的可靠来源和用法。"></textarea></div>
-      <div class="hint">插件会组织完整纠错任务。可在方向中附上公开网页 HTTP(S) 链接（最多 3 个），插件将读取正文作证据；无链接时只用已存材料和当前正文。取材失败保留原稿。重新整理仅回填预览，点击保存编辑内容才落库。</div>
-      <details style="margin-top:12px;">
-        <summary>提交站方审核（独立操作）</summary>
-        <div class="hint" style="margin:8px 0;">本地保存不会上传。此处保留原投稿功能，明确提交后进入 cnmeme.wiki 审核队列；正文、标签和关键词使用上方当前编辑内容，要求正文 30–4000 字。</div>
-        <div class="field"><label for="arcSubmitTitle">投稿标题（2–40 字，不更改本地词名）</label><input id="arcSubmitTitle" maxlength="40" /></div>
-        <button id="arcEditSubmit">提交站方审核</button>
-      </details>
-      <div class="status" id="arcEditStatus" role="status" aria-live="polite"></div>
+      <div class="drawer-head">
+        <h3 id="arcEditHeading">管理梗档案</h3>
+        <div class="hint" id="arcEditMeta">加载档案…</div>
+      </div>
+      <div class="drawer-body">
+        <div class="drawer-grid-2">
+          <div class="field"><label for="arcEditTags">分类标签（英文逗号分隔，最多 10 项）</label><input id="arcEditTags" maxlength="309" placeholder="有据才填，可留空" /></div>
+          <div class="field"><label for="arcEditKeywords">关键词（英文逗号分隔，最多 10 项）</label><input id="arcEditKeywords" maxlength="309" placeholder="有据才填，可留空" /></div>
+        </div>
+        <div class="field"><label for="arcEditBody">档案正文（本地保存最多 2000 字）</label><textarea id="arcEditBody" maxlength="4000" placeholder="来源：…&#10;用法：…"></textarea></div>
+        <div class="hint" id="arcEditReferences" aria-label="正文参考链接"></div>
+        <div class="ai-rewrite-card">
+          <div class="field"><label for="arcEditDirection">重整方向（1–2000 字，仅纠正这一条）</label><textarea id="arcEditDirection" maxlength="2000" rows="3" style="min-height:76px;" placeholder="例如：这里混入了同名旅游景点，请剔除无关内容；保留谐音梗的可靠来源和用法。"></textarea></div>
+          <div class="hint">插件会组织完整纠错任务。可在方向中附上公开网页 HTTP(S) 链接（最多 3 个），插件将读取正文作证据；无链接时只用已存材料和当前正文。取材失败保留原稿。重新整理仅回填预览，点击保存编辑内容才落库。</div>
+        </div>
+        <details class="submit-details">
+          <summary>提交站方审核（独立操作）</summary>
+          <div class="hint">本地保存不会上传。此处保留原投稿功能，明确提交后进入 cnmeme.wiki 审核队列；正文、标签和关键词使用上方当前编辑内容，要求正文 30–4000 字。</div>
+          <div class="field"><label for="arcSubmitTitle">投稿标题（2–40 字，不更改本地词名）</label><input id="arcSubmitTitle" maxlength="40" /></div>
+          <button id="arcEditSubmit">提交站方审核</button>
+        </details>
+        <div class="status" id="arcEditStatus" role="status" aria-live="polite"></div>
+      </div>
       <div class="modalActions">
         <button id="arcEditCancel">关闭 / 取消</button>
-        <button class="primary" id="arcEditSave">保存编辑内容</button>
         <button id="arcEditRewrite">重新整理</button>
+        <button class="primary" id="arcEditSave">保存编辑内容</button>
       </div>
     </div>
   </div>
@@ -642,7 +1737,7 @@
     <div class="modalBox">
       <h3 id="subViewTitle">投稿内容</h3>
       <div class="hint" id="subViewMeta"></div>
-      <pre id="subViewBody" style="white-space:pre-wrap;word-break:break-word;max-height:52vh;overflow:auto;background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:12px;font-size:13px;line-height:1.6;margin:10px 0 0;"></pre>
+      <pre id="subViewBody"></pre>
       <div class="modalActions">
         <button id="subViewClose">关闭</button>
       </div>
@@ -719,7 +1814,10 @@
     el.textContent = text;
     el.className = "flash show " + (kind || "");
     if (flashTimer) clearTimeout(flashTimer);
-    flashTimer = setTimeout(function () { el.className = "flash"; }, 3200);
+    flashTimer = setTimeout(function () {
+      if (el.classList) el.classList.remove("show");
+      else el.className = "flash";
+    }, 3200);
   }
   function getBridge() {
     return window.AstrBotPluginPage || window.AstrBotPluginView || null;
@@ -835,6 +1933,7 @@
     Array.prototype.forEach.call(document.querySelectorAll(".view"), function (v) {
       v.classList.toggle("active", v.id === "view-" + tab);
     });
+    if (typeof syncUiChrome === "function") syncUiChrome(tab);
     loadTab(tab);
   }
 
@@ -2284,6 +3383,161 @@
       flash("初始化失败：" + (e.message || e), "err");
     }
   });
+
+  var VIEW_META = {
+    dashboard: { title: "仪表盘", desc: "词库运行概览与近 14 天检索趋势" },
+    terms: { title: "黑话", desc: "按作用域维护群内自定义词条与释义" },
+    aliases: { title: "别名", desc: "将口语叫法与缩写映射到词库主标题" },
+    ranking: { title: "梗榜", desc: "统计群内热梗频次与猜梗玩家排行" },
+    archive: { title: "档案", desc: "联网/LLM 查梗记录、局部纠错与批量整理" },
+    sync: { title: "同步", desc: "从站方拉取最新词库并重建本地索引" },
+    contribute: { title: "投稿", desc: "连接凭证、投稿队列、出处覆盖与未命中词汇" },
+    groupnames: { title: "群名", desc: "自定义各群在面板与年报中的显示名称" }
+  };
+
+  function syncUiChrome(tab) {
+    try {
+      var meta = VIEW_META[tab] || VIEW_META.dashboard;
+      var vt = $("viewTitle");
+      if (vt) vt.textContent = meta.title;
+      var vd = $("viewSubtitle");
+      if (vd) vd.textContent = meta.desc;
+      var shell = $("appShell");
+      if (shell && shell.classList && typeof shell.classList.remove === "function") {
+        shell.classList.remove("sidebar-open");
+      }
+      var navToggle = $("navToggle");
+      if (navToggle && typeof navToggle.setAttribute === "function") {
+        navToggle.setAttribute("aria-expanded", "false");
+      }
+    } catch (_) {}
+  }
+
+  try {
+    if (typeof document !== "undefined" && document.documentElement) {
+      var THEME_KEY = "memewiki_theme";
+      var THEME_ORDER = ["auto", "light", "dark"];
+      var THEME_ICONS = {
+        auto: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg>',
+        light: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>',
+        dark: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>'
+      };
+      var THEME_LABELS = {
+        auto: "主题：跟随系统（点击切换浅色）",
+        light: "主题：浅色（点击切换深色）",
+        dark: "主题：深色（点击切换自动）"
+      };
+      var currentTheme = lsGet(THEME_KEY) || "auto";
+      if (THEME_ORDER.indexOf(currentTheme) < 0) currentTheme = "auto";
+
+      function applyTheme(mode) {
+        if (THEME_ORDER.indexOf(mode) < 0) mode = "auto";
+        currentTheme = mode;
+        var root = document.documentElement;
+        if (mode === "light" || mode === "dark") {
+          if (typeof root.setAttribute === "function") root.setAttribute("data-theme", mode);
+        } else {
+          if (typeof root.removeAttribute === "function") root.removeAttribute("data-theme");
+        }
+        Array.prototype.forEach.call(document.querySelectorAll("[data-theme-pick]"), function (b) {
+          var active = b.getAttribute("data-theme-pick") === mode;
+          if (b.classList) b.classList.toggle("is-active", active);
+          if (typeof b.setAttribute === "function") b.setAttribute("aria-pressed", active ? "true" : "false");
+        });
+        var qb = $("themeQuickBtn");
+        if (qb) {
+          qb.innerHTML = THEME_ICONS[mode];
+          if (typeof qb.setAttribute === "function") {
+            qb.setAttribute("title", THEME_LABELS[mode]);
+            qb.setAttribute("aria-label", THEME_LABELS[mode]);
+          }
+        }
+      }
+
+      applyTheme(currentTheme);
+
+      Array.prototype.forEach.call(document.querySelectorAll("[data-theme-pick]"), function (b) {
+        b.addEventListener("click", function () {
+          var m = b.getAttribute("data-theme-pick");
+          applyTheme(m);
+          lsSet(THEME_KEY, m);
+        });
+      });
+
+      var qb = $("themeQuickBtn");
+      if (qb) {
+        qb.addEventListener("click", function () {
+          var next = THEME_ORDER[(THEME_ORDER.indexOf(currentTheme) + 1) % THEME_ORDER.length];
+          applyTheme(next);
+          lsSet(THEME_KEY, next);
+        });
+      }
+
+      function setDrawerOpen(open) {
+        var shell = $("appShell");
+        var toggle = $("navToggle");
+        if (shell && shell.classList) shell.classList.toggle("sidebar-open", !!open);
+        if (toggle && typeof toggle.setAttribute === "function") {
+          toggle.setAttribute("aria-expanded", open ? "true" : "false");
+        }
+      }
+
+      var navToggleBtn = $("navToggle");
+      if (navToggleBtn) {
+        navToggleBtn.addEventListener("click", function () {
+          var shell = $("appShell");
+          var open = shell && shell.classList ? !shell.classList.contains("sidebar-open") : false;
+          setDrawerOpen(open);
+        });
+      }
+      var navScrimEl = $("navScrim");
+      if (navScrimEl) {
+        navScrimEl.addEventListener("click", function () { setDrawerOpen(false); });
+      }
+
+      var flashEl = $("flash");
+      if (flashEl) {
+        flashEl.addEventListener("mouseenter", function () {
+          if (flashTimer) { clearTimeout(flashTimer); flashTimer = null; }
+        });
+        flashEl.addEventListener("mouseleave", function () {
+          if (flashEl.classList && flashEl.classList.contains("show")) {
+            if (flashTimer) clearTimeout(flashTimer);
+            flashTimer = setTimeout(function () {
+              if (flashEl.classList) flashEl.classList.remove("show");
+              else flashEl.className = "flash";
+            }, 1800);
+          }
+        });
+      }
+
+      document.addEventListener("keydown", function (ev) {
+        if (ev.key === "Escape") {
+          var shell = $("appShell");
+          if (shell && shell.classList && shell.classList.contains("sidebar-open")) {
+            setDrawerOpen(false);
+            return;
+          }
+        }
+        if (ev.key === "/" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+          var ae = document.activeElement;
+          var tag = ae && ae.tagName ? ae.tagName.toUpperCase() : "";
+          if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (ae && ae.isContentEditable)) return;
+          var arcModal = $("arcEditModal");
+          var subModal = $("subViewModal");
+          if ((arcModal && arcModal.classList.contains("show")) || (subModal && subModal.classList.contains("show"))) return;
+          var target = activeTab === "archive" ? $("arcQ") : (activeTab === "terms" ? $("termName") : (activeTab === "aliases" ? $("aliasName") : null));
+          if (target && typeof target.focus === "function") {
+            ev.preventDefault();
+            target.focus();
+            if (typeof target.select === "function") target.select();
+          }
+        }
+      });
+
+      syncUiChrome(activeTab);
+    }
+  } catch (_) {}
 })();
 </script>
 </body>
