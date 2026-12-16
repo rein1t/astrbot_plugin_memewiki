@@ -49,6 +49,7 @@ def make_probe(tmp: str) -> Probe:
     p._aliases_groups = {}
     p._contribute_on = lambda scope="": True
     p._require_contrib = lambda scope="": ""
+    p._read_credentials = lambda: {"token": "offline"}
     p._quota_count = lambda hours=24.0, uid="": 0
     p._quota_add = lambda kind, uid="": None
     p._submission_add = lambda *a, **k: None

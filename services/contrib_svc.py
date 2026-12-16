@@ -576,7 +576,8 @@ async def _alias_upload_core(
             skipped.append(f"{target}（已回收或删除/同步锁忙，本次未上传）")
             continue
         if status in (401, 403):
-            await asyncio.to_thread(plugin._mark_token_invalid, token)
+            if token:
+                await asyncio.to_thread(plugin._mark_token_invalid, token)
             stop_reason = "投稿凭证失效，已停止"
             break
         if status == 429:
@@ -625,7 +626,8 @@ async def _alias_upload_core(
             skipped.append(f"{target}（已回收或删除/同步锁忙，本次未上传）")
             continue
         if st in (401, 403):
-            await asyncio.to_thread(plugin._mark_token_invalid, token)
+            if token:
+                await asyncio.to_thread(plugin._mark_token_invalid, token)
             stop_reason = "投稿凭证失效，已停止"
             break
         if st == 429:
@@ -1370,6 +1372,11 @@ async def _contrib_create_core(
     if state == "error":
         return {"status": "error", "message": "现在连不上梗Wiki，60 秒后再试"}, 502
     token = str((await asyncio.to_thread(plugin._read_credentials)).get("token") or "")
+    if not token:
+        return {
+            "status": "error",
+            "message": "读取投稿凭证失败，本次没有提交；请稍后重试，若持续失败请管理员检查 credentials.json。",
+        }, 503
     idem = hashlib.sha256(os.urandom(16)).hexdigest()[:40]
     payload = {
         "kind": "create",
@@ -1395,7 +1402,8 @@ async def _contrib_create_core(
         message = str(resp.get("error") or "词条已回收或删除/同步锁忙，本次未提交审核")
         return {"status": "error", "message": message}, 409
     if status in (401, 403):
-        await asyncio.to_thread(plugin._mark_token_invalid, token)
+        if token:
+            await asyncio.to_thread(plugin._mark_token_invalid, token)
         return {"status": "error", "message": "投稿凭证失效"}, 401
     if status == 429:
         return {"status": "error", "message": "站方限流（429），稍后再试"}, 429
@@ -1555,6 +1563,11 @@ async def _submit_video(
             return {"status":"error", "message":"该BV上次被站方拒绝或冲突，本地保留记录，请先核查；不强制重跑。"}, 409
         # 相同BV重试忽略新理由，绝不变更原body或幂等键。
         token = str((await asyncio.to_thread(plugin._read_credentials)).get("token") or "")
+        if not token:
+            return {
+                "status": "error",
+                "message": "读取投稿凭证失败，暂时无法提交；原操作与额度保留，请稍后重试或请管理员检查 credentials.json。",
+            }, 503
         code, data = await plugin._wiki_request("POST", integration_video_path,
                     {"video":op["video"], "reason":op["reason"]}, token=token, idem=op["idem_key"],
                     timeout=15.0, terms=(video,))
@@ -1569,7 +1582,8 @@ async def _submit_video(
             return {"status":"ok", "request_id":rid, "short_id":short, "duplicate":bool(data.get("duplicate")),
                     "message":f"站方已受理BV解析（编号 {short}），不代表生成完成或发布。跟进：/梗投稿 状态 {short}"}, 200
         if code in (401,403):
-            await asyncio.to_thread(plugin._mark_token_invalid, token)
+            if token:
+                await asyncio.to_thread(plugin._mark_token_invalid, token)
             message = "投稿凭证或权限失效，请管理员核查；原操作保留。"
         elif code == 429:
             message = "站方限流（429），稍后重试；原操作与额度保留。"
@@ -1790,6 +1804,11 @@ async def contribute_keyword_cmd(
         f"{slug}|kw|{','.join(sorted(added))}".encode("utf-8")
     ).hexdigest()[:40]
     token = str((await asyncio.to_thread(plugin._read_credentials)).get("token") or "")
+    if not token:
+        yield event.plain_result(
+            "读取投稿凭证失败，这次没有提交关键词，请稍后重试或请管理员检查 credentials.json。"
+        )
+        return
     payload = {
         "kind": "edit",
         "entry_slug": slug,
@@ -1810,7 +1829,8 @@ async def contribute_keyword_cmd(
         yield event.plain_result("词条已回收或删除/同步锁忙，本次未提交关键词。")
         return
     if status in (401, 403):
-        await asyncio.to_thread(plugin._mark_token_invalid, token)
+        if token:
+            await asyncio.to_thread(plugin._mark_token_invalid, token)
         yield event.plain_result("投稿凭证失效了，请管理员重新领取后再试。")
         return
     if status == 429:
@@ -1873,6 +1893,11 @@ async def contribute_status_cmd(
             yield event.plain_result(blocked)
             return
         token = str((await asyncio.to_thread(plugin._read_credentials)).get("token") or "")
+        if not token:
+            yield event.plain_result(
+                "读取投稿凭证失败，暂时查不了投稿状态，请稍后重试或请管理员检查 credentials.json。"
+            )
+            return
         status, data = await plugin._wiki_request(
             "GET",
             integration_request_path + request_id,
@@ -1880,7 +1905,8 @@ async def contribute_status_cmd(
             timeout=10.0,
         )
         if status in (401, 403):
-            await asyncio.to_thread(plugin._mark_token_invalid, token)
+            if token:
+                await asyncio.to_thread(plugin._mark_token_invalid, token)
             yield event.plain_result("投稿凭证失效了，请管理员重新领取后再试。")
             return
         if status == 404:
@@ -2270,6 +2296,8 @@ async def _feedback_send_core(
 ) -> tuple[int, str, str]:
     """提交一条反馈修改，返回 (HTTP 状态, 给用户的话, request_id)。"""
     token = str((await asyncio.to_thread(plugin._read_credentials)).get("token") or "")
+    if not token:
+        return 0, "读取投稿凭证失败，本次没有提交反馈，请稍后重试；若持续失败请管理员检查 credentials.json。", ""
     slug = record["slug"]
     terms = (record["title"], slug)
     if await asyncio.to_thread(plugin._terms_recycled, terms):
@@ -2302,7 +2330,8 @@ async def _feedback_send_core(
     if data.get("recycle_blocked"):
         return 409, "词条已回收或删除/同步锁忙，本次未提交反馈。", ""
     if status in (401, 403):
-        await asyncio.to_thread(plugin._mark_token_invalid, token)
+        if token:
+            await asyncio.to_thread(plugin._mark_token_invalid, token)
         return status, "投稿凭证失效了，请管理员重新领取后再试。", ""
     if status == 429:
         return status, "站方限流了（429），过一会儿再试；这次没有提交。", ""

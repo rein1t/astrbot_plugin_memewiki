@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import sqlite3
 import tempfile
@@ -13,6 +14,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 from test_main_regression import Probe, _service_module
+from test_archive_management import Event, collect
+from test_ranking import _new_probe
 from test_review_commands import bare_probe
 
 _GLOBALS = Probe._api_terms_save.__globals__
@@ -445,6 +448,189 @@ class GuessScoreVisibilityTests(unittest.IsolatedAsyncioTestCase):
                 item async for item in quiz_svc.guess_score_cmd(p, event_for("nobody"), asyncio=asyncio)
             ]
             self.assertNotIn("你：", outputs[0])
+
+
+class EmptyTokenGuardTests(unittest.IsolatedAsyncioTestCase):
+    """复核返工：二次读取短暂失败得到空 token 时不得发无鉴权请求或误标有效凭证。"""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="mw-empty-token-")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        p = self.p = _new_probe(root)
+        p._archive_path = root / "archive.db"
+        p._submissions_path = root / "submissions.db"
+        p._scope_of = lambda event: event.scope
+        p._sender_identity = lambda event: (event.uid, "tester")
+        p.config.update(contribute_enable=True, contribute_admin_only=False)
+        self.calls = []
+        self.writes = []
+        self.read_calls = 0
+        self.valid_credentials = {"token": "good-token", "token_invalid": False, "expires_at": ""}
+
+        def read():
+            self.read_calls += 1
+            if self.read_calls == 2:
+                # _require_contrib 首次读到有效凭证后，请求前二次读取短暂 I/O 失败。
+                return {}
+            return dict(self.valid_credentials)
+
+        p._read_credentials = read
+        p._write_credentials = lambda data: self.writes.append(dict(data))
+
+    def install_wiki(self, response):
+        async def wiki(method, path, payload=None, **kwargs):
+            token = kwargs.get("token", "")
+            self.calls.append((method, path, payload, token, kwargs))
+            if not token:
+                return 401, {}
+            return response
+
+        self.p._wiki_request = wiki
+
+    def rows(self, sql, args=()):
+        with contextlib.closing(self.p._submissions_conn()) as conn:
+            return [tuple(row) for row in conn.execute(sql, args)]
+
+    def assert_rejected_before_network(self):
+        self.assertEqual(self.calls, [], "空 token 不得发出无 Authorization 的站方请求")
+        self.assertEqual(self.writes, [], "空 token 不得误标当前有效凭证")
+        self.assertEqual(self.read_calls, 2, "拒绝路径不得再触发 _mark_token_invalid 的凭证重读")
+
+    async def test_create_core_rejects_empty_second_read_and_recovers(self):
+        p = self.p
+        p._terms_recycled = lambda terms: False
+        p._validate_contribution = lambda title, body: ""
+        p._contrib_quota_block = lambda uid: ""
+        p._local_match = lambda title, scope: None
+        p._public_lookup = mock.AsyncMock(return_value=("miss", {}))
+        p._submission_add = mock.Mock()
+        p._quota_add = mock.Mock()
+        self.install_wiki((202, {"request_id": "rid-create"}))
+        result, status = await p._contrib_create_core(
+            "新词条", "正文" * 30, "g1", "来自档案", "u1", "command"
+        )
+        self.assertEqual(status, 503)
+        self.assertEqual(result["status"], "error")
+        self.assertIn("凭证", result["message"])
+        self.assert_rejected_before_network()
+        p._submission_add.assert_not_called()
+        p._quota_add.assert_not_called()
+
+        result, status = await p._contrib_create_core(
+            "新词条", "正文" * 30, "g1", "来自档案", "u1", "command"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][3], "good-token")
+        p._submission_add.assert_called_once()
+        p._quota_add.assert_called_once()
+
+    async def test_submit_video_empty_token_keeps_pending_and_retry_reuses_key(self):
+        p = self.p
+        p._terms_recycled = lambda terms: False
+        self.install_wiki((202, {"request_id": "rid-video"}))
+        result, status = await p._submit_video("BV1xx411c7mD", "原理由", "g1", "u1", "command")
+        self.assertEqual(status, 503)
+        self.assertEqual(result["status"], "error")
+        self.assertIn("凭证", result["message"])
+        self.assertIn("保留", result["message"])
+        self.assert_rejected_before_network()
+
+        ops = self.rows("SELECT video, reason, idem_key, status, request_id FROM video_operations")
+        self.assertEqual(len(ops), 1)
+        video, reason, idem, op_status, request_id = ops[0]
+        self.assertEqual((video, reason, op_status, request_id), ("BV1xx411c7mD", "原理由", "pending", ""))
+        self.assertTrue(idem)
+        self.assertEqual(p._quota_count(), 1)
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM submissions")[0][0], 0)
+
+        result, status = await p._submit_video("BV1xx411c7mD", "新理由", "g1", "u1", "command")
+        self.assertEqual(status, 200)
+        self.assertIn("已受理", result["message"])
+        self.assertEqual(len(self.calls), 1)
+        _method, _path, payload, token, kwargs = self.calls[0]
+        self.assertEqual(token, "good-token")
+        self.assertEqual(payload, {"video": "BV1xx411c7mD", "reason": "原理由"})
+        self.assertEqual(kwargs["idem"], idem)
+        self.assertEqual(p._quota_count(), 1)
+        self.assertEqual(
+            self.rows("SELECT status, request_id FROM video_operations"),
+            [("queued", "rid-video")],
+        )
+
+    async def test_keyword_command_rejects_empty_second_read_and_recovers(self):
+        p = self.p
+        p._title_exists = lambda title: title == "测试词"
+        p._slug_of = lambda title: "test-slug"
+        p._terms_recycled = lambda terms: False
+        p._public_lookup = mock.AsyncMock(return_value=("hit", {"title": "测试词", "keywords": ["旧词"]}))
+        p._submission_add = mock.Mock()
+        p._quota_add = mock.Mock()
+        self.install_wiki((202, {"request_id": "rid-keyword"}))
+
+        out = await collect(p.contribute_keyword_cmd(Event("/梗关键词 测试词=新关键词")))
+        self.assertEqual(len(out), 1)
+        self.assertIn("凭证", out[0][1])
+        self.assertIn("没有提交", out[0][1])
+        self.assert_rejected_before_network()
+        p._submission_add.assert_not_called()
+        p._quota_add.assert_not_called()
+
+        out = await collect(p.contribute_keyword_cmd(Event("/梗关键词 测试词=新关键词")))
+        self.assertEqual(len(out), 1)
+        self.assertIn("已提交", out[0][1])
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][3], "good-token")
+        p._submission_add.assert_called_once()
+        p._quota_add.assert_called_once()
+
+    async def test_status_command_rejects_empty_second_read_and_recovers(self):
+        p = self.p
+        p._submission_by_prefix = lambda prefix: [
+            {"request_id": "abc12345", "checked_at": 0, "kind": "create", "title": "测试词"}
+        ]
+        p._submission_update = mock.Mock()
+        self.install_wiki((200, {"status": "approved"}))
+
+        out = await collect(p.contribute_status_cmd(Event("/梗投稿 状态 abc123")))
+        self.assertEqual(len(out), 1)
+        self.assertIn("凭证", out[0][1])
+        self.assert_rejected_before_network()
+        p._submission_update.assert_not_called()
+
+        out = await collect(p.contribute_status_cmd(Event("/梗投稿 状态 abc123")))
+        self.assertEqual(len(out), 1)
+        self.assertIn("已通过", out[0][1])
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][0], "GET")
+        self.assertEqual(self.calls[0][3], "good-token")
+        p._submission_update.assert_called_once()
+
+    async def test_feedback_command_rejects_empty_second_read_and_recovers(self):
+        p = self.p
+        p._terms_recycled = lambda terms: False
+        p._submission_add = mock.Mock()
+        p._quota_add = mock.Mock()
+        self.install_wiki((202, {"request_id": "rid-feedback"}))
+        record = {"title": "测试词", "slug": "test-slug", "reason": "理由", "scope": "g1"}
+
+        out = await collect(p._feedback_submit(Event("确认"), "g1", "u1", record))
+        self.assertEqual(len(out), 1)
+        self.assertIn("凭证", out[0][1])
+        self.assertIn("没有提交", out[0][1])
+        self.assert_rejected_before_network()
+        p._submission_add.assert_not_called()
+        p._quota_add.assert_not_called()
+
+        out = await collect(p._feedback_submit(Event("确认"), "g1", "u1", record))
+        self.assertEqual(len(out), 1)
+        self.assertIn("反馈已提交", out[0][1])
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][3], "good-token")
+        p._submission_add.assert_called_once()
+        p._quota_add.assert_called_once()
 
 
 if __name__ == "__main__":

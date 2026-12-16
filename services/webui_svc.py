@@ -902,7 +902,8 @@ async def _api_contrib_request(
         "GET", integration_request_path + rid, token=token, timeout=10.0
     )
     if code in (401, 403):
-        await asyncio.to_thread(plugin._mark_token_invalid, token)
+        if token:
+            await asyncio.to_thread(plugin._mark_token_invalid, token)
         return jsonify({"status": "error", "message": "投稿凭证失效"}), 401
     if code == 429:
         return jsonify({"status": "error", "message": "站方限流，稍后再查"}), 429
@@ -942,7 +943,8 @@ async def _api_contrib_rotate(plugin, *, asyncio, jsonify):
         "POST", "/api/v1/integrations/credentials/rotate", {}, token=token, timeout=15.0
     )
     if code in (401, 403):
-        await asyncio.to_thread(plugin._mark_token_invalid, token)
+        if token:
+            await asyncio.to_thread(plugin._mark_token_invalid, token)
         return jsonify({"status": "error", "message": "旧凭证已失效，需重新领取"}), 401
     if code == 429:
         return jsonify({"status": "error", "message": "站方限流（429），稍后再试"}), 429
