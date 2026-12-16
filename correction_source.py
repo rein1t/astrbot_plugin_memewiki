@@ -209,7 +209,7 @@ async def _fetch_page(url: str, permit) -> dict:
         connector = aiohttp.TCPConnector(resolver=_PinnedResolver(host, addresses), use_dns_cache=False, force_close=True)
         async with aiohttp.ClientSession(connector=connector, trust_env=False, cookie_jar=aiohttp.DummyCookieJar(),
                                          timeout=aiohttp.ClientTimeout(total=PAGE_TIMEOUT),
-                                         headers={"User-Agent":"AstrBot-memewiki/2.1.0", "Accept":"text/html,application/xhtml+xml,text/plain"}) as session:
+                                         headers={"User-Agent":"AstrBot-memewiki/2.1.1", "Accept":"text/html,application/xhtml+xml,text/plain"}) as session:
             async with session.get(current, allow_redirects=False) as response:
                 if response.status in (301, 302, 303, 307, 308):
                     location = response.headers.get("Location", "")

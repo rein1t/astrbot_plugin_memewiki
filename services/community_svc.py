@@ -523,9 +523,14 @@ def _buffer_ranking(
         flush = len(plugin._rank_buffer) > 200
     if flush and not plugin._stats_flushing:
         try:
-            asyncio.get_running_loop().create_task(plugin._flush_stats())
+            task = asyncio.get_running_loop().create_task(plugin._flush_stats())
         except RuntimeError:
             pass
+        else:
+            # P5：fire-and-forget 任务也保留强引用，避免被 GC 提前回收；terminate 统一收割。
+            tasks = plugin.__dict__.setdefault("_bg_tasks", set())
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
 
 
 def _metric(plugin, key: str, value: int = 1, *, day_str) -> None:
@@ -607,7 +612,12 @@ def _flush_stats_locked(plugin, *, logger, time) -> None:
                     plugin._group_seen_buffer[scope] = dict(info)
                 else:
                     old["msg_count"] = int(old.get("msg_count") or 0) + int(info.get("msg_count") or 0)
-                    old["first_seen"] = min(old["first_seen"], info["first_seen"])
+                    old_first = float(old.get("first_seen") or 0)
+                    new_first = float(info.get("first_seen") or 0)
+                    old["first_seen"] = (
+                        min(old_first, new_first) if (old_first > 0 and new_first > 0)
+                        else (old_first or new_first)
+                    )
                     old["last_seen"] = max(float(old.get("last_seen") or 0), float(info.get("last_seen") or 0))
                     if not old.get("label"):
                         old["label"] = info.get("label") or ""
@@ -786,7 +796,7 @@ async def rank_cmd(plugin, event: AstrMessageEvent, *, asyncio, prune_timed_cach
             },
             {"type": "note", "text": "只统计词库已知梗，不记录聊天原文。"},
         ],
-        "footer": "梗百科 v2.1.0 · 群梗榜",
+        "footer": "梗百科 v2.1.1 · 群梗榜",
     }
     plugin._metric("lookup.cmd")
     async for item in plugin._rich(event, spec, plugin._spec_to_text(spec), "rank"):

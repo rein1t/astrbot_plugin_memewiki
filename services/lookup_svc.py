@@ -10,6 +10,7 @@ import platform
 import re
 import sqlite3
 import sys
+import threading
 import urllib.parse
 from datetime import datetime
 from pathlib import Path
@@ -430,7 +431,8 @@ def _reconcile_aliases(plugin, *, logger, time) -> dict:
     if changed:
         plugin._save_aliases()
         plugin._invalidate_term_cache()
-    plugin._state["alias_reconcile"] = summary
+    with _state_lock(plugin):
+        plugin._state["alias_reconcile"] = summary
     try:
         plugin._save_state()
     except Exception:  # noqa: BLE001
@@ -1810,11 +1812,40 @@ def _load_state(plugin, *, logger) -> None:
         plugin._state = {}
 
 
+def _state_lock(plugin):
+    """P3：_state 的短临界区锁（只护内存读写与序列化，不跨 I/O）。"""
+    lock = getattr(plugin, "_state_lock", None)
+    if lock is None:
+        lock = plugin.__dict__.setdefault("_state_lock", threading.Lock())
+    return lock
+
+
+def _next_state_seq(plugin) -> int:
+    seq = int(plugin.__dict__.get("_state_seq", 0) or 0) + 1
+    plugin._state_seq = seq
+    return seq
+
+
+def _write_state_text(plugin, payload: str, seq: int, *, write_text, logger) -> None:
+    """按序号串行写盘；较旧快照晚拿到写锁时跳过，避免覆盖更新的状态。"""
+    try:
+        with plugin._state_write_lock:
+            if seq < int(plugin.__dict__.get("_state_seq_written", 0) or 0):
+                return
+            write_text(plugin._state_path, payload)
+            plugin._state_seq_written = seq
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[memewiki] 保存开关状态失败: {exc}")
+
+
 def _save_state(plugin, *, logger, write_text) -> None:
     try:
         # 1.7.3 直接 write_text：写到一半断电/被杀会留下半截 JSON，下次启动全丢。
-        with plugin._state_write_lock:
-            write_text(plugin._state_path, json.dumps(plugin._state, ensure_ascii=False, indent=2))
+        # P3：短锁内取快照，写盘由 _state_write_lock 串行，不在 I/O 期间占用 _state_lock。
+        with _state_lock(plugin):
+            seq = _next_state_seq(plugin)
+            payload = json.dumps(plugin._state, ensure_ascii=False, indent=2)
+        _write_state_text(plugin, payload, seq, write_text=write_text, logger=logger)
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"[memewiki] 保存开关状态失败: {exc}")
 

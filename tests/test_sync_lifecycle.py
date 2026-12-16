@@ -61,8 +61,35 @@ CHILD_WITH_GRANDCHILD = (
 )
 
 
+def pid_alive_posix(pid: int, *, proc_root: str = "/proc", kill=None) -> bool:
+    """POSIX 存活判定：kill(pid, 0) 成功后再排除 Linux 僵尸进程。
+
+    Linux 容器里被 SIGKILL 杀死的孤儿孙进程在 PID 1 回收前会处于 Z（僵尸）态，
+    kill(pid, 0) 仍然成功；这里读 /proc/<pid>/stat 的状态字母，Z/X/x 都不是活进程。
+    proc_root / kill 可注入，便于在非 Linux 上验证 /proc 文本解析逻辑。
+    """
+    if not pid:
+        return False
+    if kill is None:
+        kill = os.kill
+    try:
+        kill(pid, 0)
+    except OSError:
+        return False
+    try:
+        stat = Path(proc_root, str(pid), "stat").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return True
+    rparen = stat.rfind(")")
+    if rparen != -1:
+        state = stat[rparen + 1:].strip().split(" ", 1)[0]
+        if state in ("Z", "X", "x"):
+            return False
+    return True
+
+
 def pid_alive(pid: int) -> bool:
-    """进程还活着吗（跨平台，不依赖 psutil）。"""
+    """进程还活着吗（跨平台，不依赖 psutil；Linux 排除已退出的僵尸进程）。"""
     if not pid:
         return False
     if os.name == 'nt':
@@ -71,11 +98,7 @@ def pid_alive(pid: int) -> bool:
             capture_output=True, text=True, timeout=30,
         )
         return str(pid) in (done.stdout or '')
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
+    return pid_alive_posix(pid)
 
 
 def wait_pid_dead(pid: int, timeout: float = 20.0) -> bool:
@@ -333,6 +356,47 @@ class SyncLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 pidfile.unlink()
             except OSError:
                 pass
+
+class PidAliveZombieTests(unittest.TestCase):
+    """P7：用注入的 /proc 文本验证僵尸进程排除（本机 Windows，未在真实 Linux 跑）。"""
+
+    @staticmethod
+    def _stat(root: str, pid: int, text: str) -> None:
+        folder = Path(root) / str(pid)
+        folder.mkdir()
+        (folder / "stat").write_text(text, encoding="utf-8")
+
+    def test_linux_zombie_and_dead_states_are_not_alive(self):
+        with tempfile.TemporaryDirectory(prefix="mw-proc-") as root:
+            noop = lambda _pid, _sig: None
+            # Z（僵尸）：os.kill(pid, 0) 仍成功，但 /proc/<pid>/stat 已标 Z。
+            self._stat(root, 4242, "4242 (python) Z 1 4242 4242 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0\n")
+            self.assertFalse(pid_alive_posix(4242, proc_root=root, kill=noop))
+            # X/x（已死）：同样排除；进程名里带空格与括号也要按最后一个 ')' 切状态。
+            self._stat(root, 4243, "4243 (my (odd) child) X 1 0 0\n")
+            self.assertFalse(pid_alive_posix(4243, proc_root=root, kill=noop))
+            self._stat(root, 4244, "4244 (python) S 1 4244 4244 0 -1 0 0\n")
+            self.assertTrue(pid_alive_posix(4244, proc_root=root, kill=noop))
+
+    def test_kill_failure_missing_proc_and_empty_pid(self):
+        with tempfile.TemporaryDirectory(prefix="mw-proc-") as root:
+            noop = lambda _pid, _sig: None
+            # kill(pid, 0) 成功但 /proc 读不到（非 Linux/权限不足）：保守当作存活。
+            self.assertTrue(pid_alive_posix(99999, proc_root=root, kill=noop))
+            # kill 抛 OSError（ESRCH）：哪怕 /proc 残留状态也判死。
+            def gone(_pid, _sig):
+                raise ProcessLookupError
+            self._stat(root, 4245, "4245 (python) S 1 0 0\n")
+            self.assertFalse(pid_alive_posix(4245, proc_root=root, kill=gone))
+            # 空 pid 不触碰 kill。
+            calls = []
+            self.assertFalse(pid_alive_posix(0, proc_root=root, kill=lambda p, s: calls.append(p)))
+            self.assertEqual(calls, [])
+
+    def test_current_process_is_alive_through_public_helper(self):
+        self.assertTrue(pid_alive(os.getpid()))
+        self.assertFalse(pid_alive(0))
+
 
 if __name__ == '__main__':
     unittest.main()

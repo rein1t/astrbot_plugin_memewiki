@@ -336,6 +336,29 @@ def _guess_top(
     ]
 
 
+def _guess_user_score(plugin, scope: str, uid: str) -> dict | None:
+    """P6：按个人查一行积分，不受 Top N 切片限制。"""
+    if not uid:
+        return None
+    hashed = plugin._guess_hash(scope, uid)
+    with contextlib.closing(plugin._community()) as conn:
+        row = conn.execute(
+            "SELECT uid, name, score, rounds, best, last_ts FROM guess_score"
+            " WHERE scope = ? AND uid = ?",
+            (scope, hashed),
+        ).fetchone()
+    if not row:
+        return None
+    return {
+        "uid": str(row[0]),
+        "name": str(row[1] or ""),
+        "score": int(row[2] or 0),
+        "rounds": int(row[3] or 0),
+        "best": int(row[4] or 0),
+        "last_ts": float(row[5] or 0),
+    }
+
+
 def _guess_score_save(plugin, scope: str, ranked: list[dict], *, time) -> None:
     if not ranked:
         return
@@ -471,7 +494,7 @@ async def guess_cmd(plugin, event: AstrMessageEvent, arg: str = "", *, asyncio, 
             return
         enabled = raw == "开"
         plugin._set_group_setting(scope, "guess", enabled)
-        await asyncio.to_thread(plugin._save_state)
+        await plugin._persist_state()
         yield event.plain_result(
             "这个群已开启猜梗，发 /猜梗 开一局。"
             if enabled
@@ -611,6 +634,8 @@ async def guess_score_cmd(plugin, event: AstrMessageEvent, arg: str = "", *, asy
         return
     rows = await asyncio.to_thread(plugin._guess_top, scope, 10)
     mine = next((row for row in rows if uid and row["uid"] == plugin._guess_hash(scope, uid)), None)
+    if mine is None and uid:
+        mine = await asyncio.to_thread(_guess_user_score, plugin, scope, uid)
     lines = ["猜梗榜（本群）："]
     if mine:
         lines.append(

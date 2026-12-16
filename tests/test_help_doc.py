@@ -136,7 +136,7 @@ class HelpCoverageTests(unittest.TestCase):
     def test_help_spec_has_badges_and_version(self):
         p = Probe()
         spec = p._help_spec()
-        self.assertIn("v2.1.0", spec["subtitle"])
+        self.assertIn("v2.1.1", spec["subtitle"])
         badges = {
             row.get("badge")
             for sec in spec["sections"]

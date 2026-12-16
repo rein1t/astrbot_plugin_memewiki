@@ -72,7 +72,7 @@ def _load_main_probes():
         "_archive_batch_message",
         "_api_archive_summarize", "_api_archive_summarize_batch", "_archive_batch_run",
         "_archive_pending_count", "_archive_pending_terms", "_archive_batch_targets",
-        "_api_archive_detail", "_api_contrib_create", "_api_contrib_request", "_summary_hint_usable",
+        "_api_archive_detail", "_api_contrib_create", "_api_contrib_request", "_api_contrib_rotate", "_api_contrib_connect", "_api_terms_save", "_api_terms_delete", "_summary_hint_usable",
         "_contrib_create_core",
         "_sync_today_count",
         "_sync_ts",
@@ -127,7 +127,7 @@ def _load_main_probes():
         "_video_prepare", "_video_drop_unissued", "_video_record_receipt",
         "_json_body", "_aliases_io", "_prune_timed_cache", "_persist_aliases", "_delete_saved_alias",
         "_report_cache_seconds", "_api_aliases_save", "_api_aliases_delete", "_api_alias_delete", "_api_report",
-        "_reload_db", "_save_state", "_cache_sweep", "_invalidate_term_cache",
+        "_reload_db", "_save_state", "_persist_state", "_cache_sweep", "_invalidate_term_cache",
     }
     wanted_constants = {
         "_EDGE_CHARS", "_AT_MENTION", "_WAKE_WORDS", "_ASK_PATTERN",

@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from ..archive_draft import metadata_values
@@ -180,7 +181,7 @@ async def slang_cmd(plugin, event: AstrMessageEvent, *, asyncio, logger, time):
             "title": "群黑话",
             "subtitle": "本群优先；全局黑话所有群可用",
             "sections": sections,
-            "footer": "梗百科 v2.1.0 · 黑话",
+            "footer": "梗百科 v2.1.1 · 黑话",
             "max_rows": 40,
         }
         plugin._metric("lookup.cmd")
@@ -344,7 +345,7 @@ async def alias_cmd(plugin, event: AstrMessageEvent, *, asyncio, logger, time):
             "title": "梗别名",
             "subtitle": "梗别名全局可用",
             "sections": sections,
-            "footer": "梗百科 v2.1.0 · 别名",
+            "footer": "梗百科 v2.1.1 · 别名",
             "max_rows": 40,
         }
         plugin._metric("lookup.cmd")
@@ -475,7 +476,7 @@ async def _alias_upload_flow(
                 "没有待上传的全局别名。先用 /梗别名 全局 <叫法> <标题> 加几条。"
             )
         return
-    blocked = plugin._require_contrib(scope)
+    blocked = await asyncio.to_thread(plugin._require_contrib, scope)
     if blocked:
         yield event.plain_result(blocked)
         return
@@ -525,7 +526,7 @@ async def _alias_upload_flow(
         lines.append("确认发 /梗别名 上传 确认（120 秒内有效）")
         yield event.plain_result("\n".join(lines))
         return
-    token = str(plugin._read_credentials().get("token") or "")
+    token = str((await asyncio.to_thread(plugin._read_credentials)).get("token") or "")
     if not token:
         yield event.plain_result("投稿凭证不见了，请管理员检查 credentials.json。")
         return
@@ -575,7 +576,7 @@ async def _alias_upload_core(
             skipped.append(f"{target}（已回收或删除/同步锁忙，本次未上传）")
             continue
         if status in (401, 403):
-            plugin._mark_token_invalid()
+            await asyncio.to_thread(plugin._mark_token_invalid, token)
             stop_reason = "投稿凭证失效，已停止"
             break
         if status == 429:
@@ -624,7 +625,7 @@ async def _alias_upload_core(
             skipped.append(f"{target}（已回收或删除/同步锁忙，本次未上传）")
             continue
         if st in (401, 403):
-            plugin._mark_token_invalid()
+            await asyncio.to_thread(plugin._mark_token_invalid, token)
             stop_reason = "投稿凭证失效，已停止"
             break
         if st == 429:
@@ -790,30 +791,50 @@ def _parse_expires(value: Any) -> float:
         return 0.0
 
 
+def _credentials_lock(plugin):
+    """凭证读写的进程内互斥锁；Probe/旧实例没有该属性时惰性补上。"""
+    lock = getattr(plugin, "_credentials_lock", None)
+    if lock is None:
+        # RLock：_mark_token_invalid 持锁期间会回调 plugin._write_credentials，同线程可重入。
+        lock = plugin.__dict__.setdefault("_credentials_lock", threading.RLock())
+    return lock
+
+
 def _read_credentials(plugin, *, logger) -> dict:
-    try:
-        raw = json.loads(plugin._credentials_path.read_text(encoding="utf-8-sig"))
-    except FileNotFoundError:
-        return {}
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(f"[memewiki] 读取投稿凭证失败: {exc}")
-        return {}
-    return raw if isinstance(raw, dict) else {}
+    with _credentials_lock(plugin):
+        try:
+            raw = json.loads(plugin._credentials_path.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError:
+            return {}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 读取投稿凭证失败: {exc}")
+            return {}
+        return raw if isinstance(raw, dict) else {}
 
 
 def _write_credentials(plugin, data: dict, *, write_text) -> None:
-    write_text(plugin._credentials_path, json.dumps(data, ensure_ascii=False, indent=2))
+    with _credentials_lock(plugin):
+        write_text(plugin._credentials_path, json.dumps(data, ensure_ascii=False, indent=2))
 
 
-def _mark_token_invalid(plugin, *, logger) -> None:
-    data = plugin._read_credentials()
-    if not data or data.get("token_invalid"):
-        return
-    data["token_invalid"] = True
-    try:
-        plugin._write_credentials(data)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(f"[memewiki] 标记投稿凭证失效失败: {exc}")
+def _mark_token_invalid(plugin, failed_token: str = "", *, logger) -> None:
+    """标记失效；failed_token 非空时只在它仍是当前 token 时才写（防轮换后误杀新凭证）。"""
+    with _credentials_lock(plugin):
+        try:
+            raw = plugin._read_credentials()
+        except Exception:  # noqa: BLE001
+            return
+        if not isinstance(raw, dict) or not raw or raw.get("token_invalid"):
+            return
+        current = str(raw.get("token") or "")
+        if failed_token and current != failed_token:
+            return
+        raw = dict(raw)
+        raw["token_invalid"] = True
+        try:
+            plugin._write_credentials(raw)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 标记投稿凭证失效失败: {exc}")
 
 
 def _credential_state(plugin, *, time) -> dict:
@@ -1314,7 +1335,7 @@ async def _contrib_create_core(
     err = plugin._validate_contribution(title, body)
     if err:
         return {"status": "error", "message": err}, 400
-    blocked = plugin._require_contrib(scope)
+    blocked = await asyncio.to_thread(plugin._require_contrib, scope)
     if blocked:
         return {"status": "error", "message": blocked}, 400
     quota = await asyncio.to_thread(plugin._contrib_quota_block, quota_uid)
@@ -1348,7 +1369,7 @@ async def _contrib_create_core(
         )
     if state == "error":
         return {"status": "error", "message": "现在连不上梗Wiki，60 秒后再试"}, 502
-    token = str(plugin._read_credentials().get("token") or "")
+    token = str((await asyncio.to_thread(plugin._read_credentials)).get("token") or "")
     idem = hashlib.sha256(os.urandom(16)).hexdigest()[:40]
     payload = {
         "kind": "create",
@@ -1374,7 +1395,7 @@ async def _contrib_create_core(
         message = str(resp.get("error") or "词条已回收或删除/同步锁忙，本次未提交审核")
         return {"status": "error", "message": message}, 409
     if status in (401, 403):
-        plugin._mark_token_invalid()
+        await asyncio.to_thread(plugin._mark_token_invalid, token)
         return {"status": "error", "message": "投稿凭证失效"}, 401
     if status == 429:
         return {"status": "error", "message": "站方限流（429），稍后再试"}, 429
@@ -1497,7 +1518,7 @@ async def _submit_video(
     integration_video_path,
 ) -> tuple[dict, int]:
     """一次显式投稿的key/body先落盘；未知受理状态只用原请求重试。"""
-    blocked = plugin._require_contrib(scope)
+    blocked = await asyncio.to_thread(plugin._require_contrib, scope)
     if blocked:
         return {"status":"error", "message":blocked}, 400
     video, reason = video.strip(), reason.strip()
@@ -1533,7 +1554,7 @@ async def _submit_video(
         if op["status"] != "pending":
             return {"status":"error", "message":"该BV上次被站方拒绝或冲突，本地保留记录，请先核查；不强制重跑。"}, 409
         # 相同BV重试忽略新理由，绝不变更原body或幂等键。
-        token = str(plugin._read_credentials().get("token") or "")
+        token = str((await asyncio.to_thread(plugin._read_credentials)).get("token") or "")
         code, data = await plugin._wiki_request("POST", integration_video_path,
                     {"video":op["video"], "reason":op["reason"]}, token=token, idem=op["idem_key"],
                     timeout=15.0, terms=(video,))
@@ -1548,7 +1569,7 @@ async def _submit_video(
             return {"status":"ok", "request_id":rid, "short_id":short, "duplicate":bool(data.get("duplicate")),
                     "message":f"站方已受理BV解析（编号 {short}），不代表生成完成或发布。跟进：/梗投稿 状态 {short}"}, 200
         if code in (401,403):
-            plugin._mark_token_invalid()
+            await asyncio.to_thread(plugin._mark_token_invalid, token)
             message = "投稿凭证或权限失效，请管理员核查；原操作保留。"
         elif code == 429:
             message = "站方限流（429），稍后重试；原操作与额度保留。"
@@ -1730,7 +1751,7 @@ async def contribute_keyword_cmd(
     if bad:
         yield event.plain_result("关键词要 2–20 个字：" + "、".join(bad[:5]))
         return
-    blocked = plugin._require_contrib(scope)
+    blocked = await asyncio.to_thread(plugin._require_contrib, scope)
     if blocked:
         yield event.plain_result(blocked)
         return
@@ -1768,7 +1789,7 @@ async def contribute_keyword_cmd(
     idem = hashlib.sha256(
         f"{slug}|kw|{','.join(sorted(added))}".encode("utf-8")
     ).hexdigest()[:40]
-    token = str(plugin._read_credentials().get("token") or "")
+    token = str((await asyncio.to_thread(plugin._read_credentials)).get("token") or "")
     payload = {
         "kind": "edit",
         "entry_slug": slug,
@@ -1789,7 +1810,7 @@ async def contribute_keyword_cmd(
         yield event.plain_result("词条已回收或删除/同步锁忙，本次未提交关键词。")
         return
     if status in (401, 403):
-        plugin._mark_token_invalid()
+        await asyncio.to_thread(plugin._mark_token_invalid, token)
         yield event.plain_result("投稿凭证失效了，请管理员重新领取后再试。")
         return
     if status == 429:
@@ -1847,11 +1868,11 @@ async def contribute_status_cmd(
         if time.time() - float(record.get("checked_at") or 0) < 10:
             yield event.plain_result("刚查过，10 秒后再试。")
             return
-        blocked = plugin._require_contrib(scope)
+        blocked = await asyncio.to_thread(plugin._require_contrib, scope)
         if blocked:
             yield event.plain_result(blocked)
             return
-        token = str(plugin._read_credentials().get("token") or "")
+        token = str((await asyncio.to_thread(plugin._read_credentials)).get("token") or "")
         status, data = await plugin._wiki_request(
             "GET",
             integration_request_path + request_id,
@@ -1859,7 +1880,7 @@ async def contribute_status_cmd(
             timeout=10.0,
         )
         if status in (401, 403):
-            plugin._mark_token_invalid()
+            await asyncio.to_thread(plugin._mark_token_invalid, token)
             yield event.plain_result("投稿凭证失效了，请管理员重新领取后再试。")
             return
         if status == 404:
@@ -1966,7 +1987,7 @@ async def feedback_cmd(plugin, event: AstrMessageEvent, *, asyncio):
     if not data.get("slug"):
         yield event.plain_result(f"「{title}」没有 slug，改不了站上词条。")
         return
-    blocked = plugin._require_contrib(scope)
+    blocked = await asyncio.to_thread(plugin._require_contrib, scope)
     if blocked:
         yield event.plain_result(blocked)
         return
@@ -2248,7 +2269,7 @@ async def _feedback_send_core(
     logger,
 ) -> tuple[int, str, str]:
     """提交一条反馈修改，返回 (HTTP 状态, 给用户的话, request_id)。"""
-    token = str(plugin._read_credentials().get("token") or "")
+    token = str((await asyncio.to_thread(plugin._read_credentials)).get("token") or "")
     slug = record["slug"]
     terms = (record["title"], slug)
     if await asyncio.to_thread(plugin._terms_recycled, terms):
@@ -2281,7 +2302,7 @@ async def _feedback_send_core(
     if data.get("recycle_blocked"):
         return 409, "词条已回收或删除/同步锁忙，本次未提交反馈。", ""
     if status in (401, 403):
-        plugin._mark_token_invalid()
+        await asyncio.to_thread(plugin._mark_token_invalid, token)
         return status, "投稿凭证失效了，请管理员重新领取后再试。", ""
     if status == 429:
         return status, "站方限流了（429），过一会儿再试；这次没有提交。", ""
@@ -2303,8 +2324,10 @@ async def _feedback_send_core(
     return status, "提交失败（HTTP %d）%s" % (status, f"：{message}" if message else ""), ""
 
 
-async def _feedback_submit(plugin, event: AstrMessageEvent, scope: str, uid: str, record: dict):
-    blocked = plugin._require_contrib(scope)
+async def _feedback_submit(
+    plugin, event: AstrMessageEvent, scope: str, uid: str, record: dict, *, asyncio
+):
+    blocked = await asyncio.to_thread(plugin._require_contrib, scope)
     if blocked:
         yield event.plain_result(blocked)
         return

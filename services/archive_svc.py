@@ -1546,7 +1546,7 @@ async def archive_cmd(plugin, event: AstrMessageEvent, *, asyncio, logger, prune
                 for it in payload["items"]]},
                 {"type":"note", "text":"翻页：/梗档案 翻页 2；详情：/梗档案 2 或词名；数字词名：/梗档案 按名 666"},
                 {"type":"note", "text":"编号最早入库=1（并列按词键），删除后重排；管理员：/梗档案 删除 编号或词；数字名称用 删除 按名 666"}],
-            "footer":"梗百科 v2.1.0 · 梗档案"}
+            "footer":"梗百科 v2.1.1 · 梗档案"}
     plugin._metric("lookup.cmd")
     async for item in plugin._rich(event, spec, plugin._spec_to_text(spec), "archive"):
         yield item

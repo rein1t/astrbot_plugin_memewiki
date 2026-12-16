@@ -13,6 +13,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from . import lookup_svc
+
 
 def _sync_ts(value: Any) -> float:
     """兼容时间戳和旧版「YYYY-mm-dd HH:MM:SS」字符串。"""
@@ -253,12 +255,13 @@ async def _run_sync(
                     logger.warning(f"[memewiki] 投稿对账失败: {exc}")
                 path = await asyncio.to_thread(plugin._readable_db_path)
                 count = await asyncio.to_thread(plugin._db_count, path) if path else -1
-                plugin._state["last_sync_at"] = time.strftime(
-                    "%Y-%m-%d %H:%M:%S", time.localtime(finished)
-                )
-                plugin._state["last_sync_rc"] = 0
-                plugin._state["last_sync_count"] = count
-                await asyncio.to_thread(plugin._save_state)
+                with lookup_svc._state_lock(plugin):
+                    plugin._state["last_sync_at"] = time.strftime(
+                        "%Y-%m-%d %H:%M:%S", time.localtime(finished)
+                    )
+                    plugin._state["last_sync_rc"] = 0
+                    plugin._state["last_sync_count"] = count
+                await plugin._persist_state()
                 plugin._last_sync_day = time.strftime("%Y-%m-%d")
                 summary = f"成功：{count} 条，用时 {int(finished - started)}s"
                 state["log"].append(summary)
@@ -271,9 +274,10 @@ async def _run_sync(
                 state["log"].append(error)
         if rc != 0:
             summary = f"失败 rc={rc}：{error or '见日志'}"
-            plugin._state["last_sync_rc"] = rc
+            with lookup_svc._state_lock(plugin):
+                plugin._state["last_sync_rc"] = rc
             try:
-                await asyncio.to_thread(plugin._save_state)
+                await plugin._persist_state()
             except Exception:  # noqa: BLE001
                 pass
             state["log"].append(summary)

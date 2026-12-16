@@ -254,8 +254,8 @@ async def _api_terms_save(
     if not meaning or len(meaning) > 300:
         return jsonify({"status": "error", "message": "含义要 1–300 个字"}), 400
 
-    bucket = plugin._terms_bucket(scope)
     async with plugin._terms_lock:
+        bucket = plugin._terms_bucket(scope)
         existed = name in bucket
         if existed:
             entry = dict(bucket.get(name) or {})
@@ -279,8 +279,8 @@ async def _api_terms_delete(plugin, *, asyncio, json_body, jsonify, logger, requ
     data = await json_body(request)
     name = str(data.get("name") or "").strip()
     scope = valid_scope(str(data.get("scope") or ""))
-    bucket = plugin._terms_bucket(scope)
     async with plugin._terms_lock:
+        bucket = plugin._terms_bucket(scope)
         if name not in bucket:
             return jsonify({"status": "error", "message": f"没有「{name}」这条黑话"}), 404
         bucket.pop(name, None)
@@ -571,7 +571,7 @@ async def _api_style(plugin, *, asyncio, json_body, jsonify, request, valid_scop
     if style not in plugin._STYLE_LABELS:
         return jsonify({"status": "error", "message": "风格只能是 joke/meme/plain"}), 400
     plugin._set_setting(scope, "reply_style", style)
-    await asyncio.to_thread(plugin._save_state)
+    await plugin._persist_state()
     return jsonify({"status": "ok", "scope": scope, "style": style})
 
 
@@ -596,7 +596,7 @@ async def _api_group_settings(plugin, *, asyncio, json_body, jsonify, request, v
     else:
         value = plugin._truthy(value, False)
     plugin._set_setting(scope, key, value)
-    await asyncio.to_thread(plugin._save_state)
+    await plugin._persist_state()
     return jsonify({"status": "ok", "scope": scope, "key": key, "value": value})
 
 
@@ -837,7 +837,7 @@ async def _api_archive_batch_cancel(plugin, *, asyncio, jsonify, logger, time):
 
 async def _api_contrib_status(plugin, *, asyncio, jsonify, request, valid_scope):
     scope = valid_scope(str(request.args.get("scope") or ""))
-    state = plugin._credential_state()
+    state = await asyncio.to_thread(plugin._credential_state)
     pending = await asyncio.to_thread(plugin._alias_pending)
     used = await asyncio.to_thread(plugin._quota_count, 24)
     counts = await asyncio.to_thread(plugin._contrib_counts)
@@ -895,14 +895,14 @@ async def _api_contrib_request(
     checked = float(row.get("checked_at") or 0)
     if checked and time.time() - checked < 10:
         return jsonify({"status": "busy", "message": "10 秒内只查一次，稍等"}), 409
-    token = str(plugin._read_credentials().get("token") or "")
+    token = str((await asyncio.to_thread(plugin._read_credentials)).get("token") or "")
     if not token:
         return jsonify({"status": "error", "message": "缺投稿凭证"}), 400
     code, data = await plugin._wiki_request(
         "GET", integration_request_path + rid, token=token, timeout=10.0
     )
     if code in (401, 403):
-        plugin._mark_token_invalid()
+        await asyncio.to_thread(plugin._mark_token_invalid, token)
         return jsonify({"status": "error", "message": "投稿凭证失效"}), 401
     if code == 429:
         return jsonify({"status": "error", "message": "站方限流，稍后再查"}), 429
@@ -933,8 +933,8 @@ async def _api_contrib_request(
     )
 
 
-async def _api_contrib_rotate(plugin, *, jsonify):
-    data = plugin._read_credentials()
+async def _api_contrib_rotate(plugin, *, asyncio, jsonify):
+    data = await asyncio.to_thread(plugin._read_credentials)
     token = str(data.get("token") or "")
     if not token:
         return jsonify({"status": "error", "message": "还没有投稿凭证"}), 400
@@ -942,7 +942,7 @@ async def _api_contrib_rotate(plugin, *, jsonify):
         "POST", "/api/v1/integrations/credentials/rotate", {}, token=token, timeout=15.0
     )
     if code in (401, 403):
-        plugin._mark_token_invalid()
+        await asyncio.to_thread(plugin._mark_token_invalid, token)
         return jsonify({"status": "error", "message": "旧凭证已失效，需重新领取"}), 401
     if code == 429:
         return jsonify({"status": "error", "message": "站方限流（429），稍后再试"}), 429
@@ -958,17 +958,17 @@ async def _api_contrib_rotate(plugin, *, jsonify):
     data["token"] = new_token
     data["expires_at"] = str(resp.get("expires_at") or "")
     data["token_invalid"] = False
-    plugin._write_credentials(data)
+    await asyncio.to_thread(plugin._write_credentials, data)
     return jsonify(
         {
             "status": "ok",
-            "credential": plugin._credential_state(),
+            "credential": await asyncio.to_thread(plugin._credential_state),
             "message": "凭证已轮换，旧 token 立即作废。",
         }
     )
 
 
-async def _api_contrib_connect(plugin, *, json_body, jsonify, logger, request, time):
+async def _api_contrib_connect(plugin, *, asyncio, json_body, jsonify, logger, request, time):
     data = await json_body(request)
     platform = str(data.get("platform") or "QQ").strip()[:80]
     client_id = str(data.get("client_id") or "").strip()[:120]
@@ -992,7 +992,7 @@ async def _api_contrib_connect(plugin, *, json_body, jsonify, logger, request, t
         "name": name,
         "contact": contact,
         "plugin_name": "astrbot_plugin_memewiki",
-        "plugin_version": "2.1.0",
+        "plugin_version": "2.1.1",
         "homepage": homepage
         or "https://github.com/rein1t/astrbot_plugin_memewiki",
         "description": "AstrBot memewiki plugin (QQ groups, self-hosted)",
@@ -1044,14 +1044,14 @@ async def _api_contrib_connect(plugin, *, json_body, jsonify, logger, request, t
         "obtained_at": time.time(),
         "token_invalid": False,
     }
-    plugin._write_credentials(record)
+    await asyncio.to_thread(plugin._write_credentials, record)
     logger.info(
         f"[memewiki] 已领取投稿凭证 client={record['client_id']} name={name}"
     )
     return jsonify(
         {
             "status": "ok",
-            "credential": plugin._credential_state(),
+            "credential": await asyncio.to_thread(plugin._credential_state),
             "message": "已领取凭证，90 天内有效；旧 token 会被覆盖。",
         }
     )
@@ -1174,7 +1174,7 @@ async def _api_alias_upload(plugin, *, asyncio, json_body, jsonify, request, val
     pending = await asyncio.to_thread(plugin._alias_pending, targets)
     if not pending:
         return jsonify({"status": "error", "message": "没有待上传的别名"}), 400
-    blocked = plugin._require_contrib(scope)
+    blocked = await asyncio.to_thread(plugin._require_contrib, scope)
     if blocked:
         return jsonify({"status": "error", "message": blocked}), 400
     used = await asyncio.to_thread(plugin._quota_count, 24)
@@ -1196,7 +1196,7 @@ async def _api_alias_upload(plugin, *, asyncio, json_body, jsonify, request, val
             ),
             429,
         )
-    token = str(plugin._read_credentials().get("token") or "")
+    token = str((await asyncio.to_thread(plugin._read_credentials)).get("token") or "")
     if not token:
         return jsonify({"status": "error", "message": "缺投稿凭证"}), 400
     result = await plugin._alias_upload_core(scope, "webui", pending, token)

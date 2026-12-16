@@ -508,7 +508,7 @@ def _render_annual_report(
             y += line_h(font_small) + 12
 
     dashed_line(draw, PAD, total - PAD - 26, W - PAD, total - PAD - 26)
-    footer = "梗百科 v2.1.0 · 年度报告"
+    footer = "梗百科 v2.1.1 · 年度报告"
     draw_text(draw, (PAD, total - PAD - 20), footer, font_small, theme.ink_faint)
 
     plugin._cards_dir.mkdir(parents=True, exist_ok=True)
@@ -678,7 +678,7 @@ def _render_doc(plugin, kind: str, spec: dict, *, theme: RenderTheme, time, logg
             return line_h(font_small) * max(1, len(wrap(op[1], font_small, inner))) + 10
         return line_h(font_body) * max(1, len(wrap(op[1], font_body, inner))) + 8
 
-    footer = str(spec.get("footer") or "梗百科 v2.1.0")
+    footer = str(spec.get("footer") or "梗百科 v2.1.1")
     total_h = PAD + sum(measure(op) for op in ops) + 34 + PAD
     img = _paper_image(W, total_h, theme)
     draw = ImageDraw.Draw(img)
@@ -876,7 +876,7 @@ def _render_doc_columns(plugin, kind: str, spec: dict, *, theme: RenderTheme, ti
 
     title = str(spec.get("title") or "")
     subtitle = str(spec.get("subtitle") or "")
-    footer = str(spec.get("footer") or "梗百科 v2.1.0")
+    footer = str(spec.get("footer") or "梗百科 v2.1.1")
     head_h = PAD
     if title:
         head_h += line_h(font_title) + 12
@@ -984,8 +984,8 @@ def _help_spec(help_sections) -> dict:
         )
     return {
         "title": "梗百科指令帮助",
-        "subtitle": "v2.1.0 · 带「管理员」的指令受 /梗权限 控制",
+        "subtitle": "v2.1.1 · 带「管理员」的指令受 /梗权限 控制",
         "sections": sections,
-        "footer": "梗百科 v2.1.0",
+        "footer": "梗百科 v2.1.1",
         "columns": 2,
     }

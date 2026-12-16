@@ -577,7 +577,7 @@ def _retry_after(value: str | None, default: float = 3.0) -> float:
     "astrbot_plugin_memewiki",
     "in1t",
     "遇到不懂的网络梗时查本地梗字典与 cnmeme.wiki",
-    "2.1.0",
+    "2.1.1",
 )
 class MemeWiki(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -606,6 +606,7 @@ class MemeWiki(Star):
         self._recycle_index_lock = threading.RLock()
         # 4.x 投稿回流：凭证与本地投稿记录。凭证 600 权限，token 不进日志/DOM/模型。
         self._credentials_path = self._data_dir / "credentials.json"
+        self._credentials_lock = threading.RLock()
         self._submissions_path = self._data_dir / "submissions.db"
         # /梗别名 上传 的两段确认（120 秒内有效），key = scope|uid。
         self._contrib_confirm: dict[str, tuple[float, dict]] = {}
@@ -642,9 +643,15 @@ class MemeWiki(Star):
         self._trie_building: set[str] = set()
         self._stats_task: asyncio.Task | None = None
         self._stats_flushing = False
+        # 榜单缓冲满额时由 _buffer_ranking 起的后台刷盘任务：保留强引用，terminate 时收割。
+        self._bg_tasks: set[asyncio.Task] = set()
         self._summary_tasks: dict[tuple[str, str], asyncio.Task] = {}
         self._state: dict = {}
         self._state_write_lock = threading.Lock()
+        # P3：_state 的短临界区锁（只保护读写/序列化，不跨 I/O）；写盘另由 _state_write_lock 串行。
+        self._state_lock = threading.Lock()
+        self._state_seq = 0
+        self._state_seq_written = 0
         self._load_state()
         self._migrate_legacy_data()
         self._session: aiohttp.ClientSession | None = None
@@ -950,11 +957,11 @@ class MemeWiki(Star):
         )
 
     async def _api_contrib_rotate(self):
-        return await webui_svc._api_contrib_rotate(self, jsonify=jsonify)
+        return await webui_svc._api_contrib_rotate(self, asyncio=asyncio, jsonify=jsonify)
 
     async def _api_contrib_connect(self):
         return await webui_svc._api_contrib_connect(
-            self, time=time, logger=logger, request=request, jsonify=jsonify,
+            self, asyncio=asyncio, time=time, logger=logger, request=request, jsonify=jsonify,
             json_body=_json_body
         )
 
@@ -1718,30 +1725,32 @@ class MemeWiki(Star):
         return self._cfg(key, default)
 
     def _set_group_setting(self, scope: str, key: str, value: Any) -> None:
-        groups = self._state.get("groups")
-        if not isinstance(groups, dict):
-            groups = {}
-            self._state["groups"] = groups
-        entry = groups.get(scope)
-        if not isinstance(entry, dict):
-            entry = {}
-            groups[scope] = entry
-        if value is None:
-            entry.pop(key, None)
-            if not entry:
-                groups.pop(scope, None)
-        else:
-            entry[key] = value
+        with lookup_svc._state_lock(self):
+            groups = self._state.get("groups")
+            if not isinstance(groups, dict):
+                groups = {}
+                self._state["groups"] = groups
+            entry = groups.get(scope)
+            if not isinstance(entry, dict):
+                entry = {}
+                groups[scope] = entry
+            if value is None:
+                entry.pop(key, None)
+                if not entry:
+                    groups.pop(scope, None)
+            else:
+                entry[key] = value
 
     def _set_setting(self, scope: str, key: str, value: Any) -> None:
         """空 scope 写全局键；有 scope 写群覆盖。用于面板设置。"""
         if scope:
             self._set_group_setting(scope, key, value)
             return
-        if value is None:
-            self._state.pop(key, None)
-        else:
-            self._state[key] = value
+        with lookup_svc._state_lock(self):
+            if value is None:
+                self._state.pop(key, None)
+            else:
+                self._state[key] = value
 
     def _manage_only(self, scope: str = "") -> bool:
         return self._truthy(self._setting(scope, "manage_admin_only", True), True)
@@ -2006,6 +2015,18 @@ class MemeWiki(Star):
                 await asyncio.wait_for(
                     asyncio.gather(stats_task, return_exceptions=True), timeout=5
                 )
+        # P5：_buffer_ranking 满额触发的后台刷盘任务持有强引用，热重载前一并收割。
+        bg_tasks = [t for t in getattr(self, "_bg_tasks", set()) if not t.done()]
+        for bg_task in bg_tasks:
+            bg_task.cancel()
+        if bg_tasks:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(
+                    asyncio.gather(*bg_tasks, return_exceptions=True), timeout=5
+                )
+        bg_pool = getattr(self, "_bg_tasks", None)
+        if isinstance(bg_pool, set):
+            bg_pool.clear()
         # 热重载前把最后一个 5 秒窗口里的榜单/指标落盘。
         if hasattr(self, "_rank_buffer"):
             with contextlib.suppress(Exception):
@@ -2628,7 +2649,7 @@ class MemeWiki(Star):
 
     async def _feedback_submit(self, event: AstrMessageEvent, scope: str, uid: str, record: dict):
         async with contextlib.aclosing(contrib_svc._feedback_submit(
-            self, event, scope, uid, record
+            self, event, scope, uid, record, asyncio=asyncio
         )) as results:
             async for item in results:
                 yield item
@@ -2827,8 +2848,8 @@ class MemeWiki(Star):
             if scope:
                 self._set_group_setting(scope, "manage_admin_only", flag)
             else:
-                self._state["manage_admin_only"] = flag
-            await asyncio.to_thread(self._save_state)
+                self._set_setting("", "manage_admin_only", flag)
+            await self._persist_state()
             logger.info(
                 f"[memewiki] 管理权限 → {'管理员' if flag else '所有人'} "
                 f"by {self._actor_label(event)} scope={scope or '-'}"
@@ -3063,6 +3084,20 @@ class MemeWiki(Star):
     def _save_state(self) -> None:
         return lookup_svc._save_state(self, logger=logger, write_text=_write_text)
 
+    async def _persist_state(self) -> None:
+        """P3：事件循环侧持锁序列化快照，工作线程按序号加锁落盘。"""
+        try:
+            with lookup_svc._state_lock(self):
+                seq = lookup_svc._next_state_seq(self)
+                payload = json.dumps(self._state, ensure_ascii=False, indent=2)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[memewiki] 保存开关状态失败: {exc}")
+            return
+        await asyncio.to_thread(
+            lookup_svc._write_state_text, self, payload, seq, write_text=_write_text,
+            logger=logger
+        )
+
     # ---------------- 4.x 投稿回流（P4） ----------------
     # 设计稿《增补篇》第七节：/梗上传、/梗关键词、/梗别名 上传、/梗投稿。
     # 只写 cnmeme.wiki 的 integration 接口，全部人工审核；插件不做任何自动上架。
@@ -3092,8 +3127,8 @@ class MemeWiki(Star):
     def _write_credentials(self, data: dict) -> None:
         return contrib_svc._write_credentials(self, data, write_text=_write_text)
 
-    def _mark_token_invalid(self) -> None:
-        return contrib_svc._mark_token_invalid(self, logger=logger)
+    def _mark_token_invalid(self, failed_token: str = "") -> None:
+        return contrib_svc._mark_token_invalid(self, failed_token, logger=logger)
 
     def _credential_state(self) -> dict:
         return contrib_svc._credential_state(self, time=time)
@@ -3335,10 +3370,11 @@ class MemeWiki(Star):
         return mode in ("auto", "model")
 
     async def _set_search_mode(self, mode: str) -> None:
-        self._state["search_mode"] = mode
-        self._state.pop("search_enabled", None)
-        # 落盘要 fsync，别在事件循环里同步做。
-        await asyncio.to_thread(self._save_state)
+        with lookup_svc._state_lock(self):
+            self._state["search_mode"] = mode
+            self._state.pop("search_enabled", None)
+        # 落盘要 fsync，别在事件循环里同步做；序列化在事件循环侧完成。
+        await self._persist_state()
 
     @filter.command("网搜")
     async def cmd_web_search(self, event: AstrMessageEvent):
@@ -3920,7 +3956,7 @@ class MemeWiki(Star):
             yield event.plain_result(self._refuse_manage())
             return
         self._set_group_setting(scope, "reply_style", target)
-        await asyncio.to_thread(self._save_state)
+        await self._persist_state()
         yield event.plain_result(
             f"已把本群接梗风格改成「{self._STYLE_LABELS[target]}」。"
             + self._actor_suffix(event, scope)
