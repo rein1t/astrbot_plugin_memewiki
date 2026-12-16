@@ -302,7 +302,9 @@ class SyncLifecycleTests(unittest.IsolatedAsyncioTestCase):
         proc = subprocess.Popen(
             [sys.executable, '-B', "-c", child, str(pidfile)],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+            env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+            start_new_session=(os.name != "nt"),
+        )
         grandchild = 0
         try:
             await self._read_grandchild_pid(pidfile)
