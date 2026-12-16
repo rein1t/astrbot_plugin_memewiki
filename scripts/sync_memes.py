@@ -35,7 +35,7 @@ from recycle_guard import RecycleBusy, detail_permit, read_tombstones, recycle_k
 from scripts.pack_data import safe_count
 
 API_BASE = "https://cnmeme.wiki/api/v1/public/memes"
-UA = "AstrBot-memewiki/1.0 (+https://github.com/in1t1a1/astrbot_plugin_memewiki)"
+UA = "AstrBot-memewiki/1.0 (+https://github.com/rein1t/astrbot_plugin_memewiki)"
 PAGE_LIMIT = 30
 DEFAULT_SLEEP = 0.35
 MAX_RETRY = 3

@@ -2,7 +2,7 @@ name: astrbot_plugin_memewiki
 display_name: 梗百科
 version: 2.1.0
 author: in1t
-repo: https://github.com/in1t1a1/astrbot_plugin_memewiki
+repo: https://github.com/rein1t/astrbot_plugin_memewiki
 astrbot_version: ">=4.13,<5"
 support_platforms:
   - aiocqhttp

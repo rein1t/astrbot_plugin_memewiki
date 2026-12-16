@@ -994,7 +994,7 @@ async def _api_contrib_connect(plugin, *, json_body, jsonify, logger, request, t
         "plugin_name": "astrbot_plugin_memewiki",
         "plugin_version": "2.1.0",
         "homepage": homepage
-        or "https://github.com/in1t1a1/astrbot_plugin_memewiki",
+        or "https://github.com/rein1t/astrbot_plugin_memewiki",
         "description": "AstrBot memewiki plugin (QQ groups, self-hosted)",
     }
     code, resp = await plugin._wiki_request(
