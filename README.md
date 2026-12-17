@@ -78,7 +78,7 @@
 AstrBot WebUI → 插件市场 → 搜索「梗百科」→ 安装。
 
 **方式二：手动**
-把本仓库放进 `data/plugins/astrbot_plugin_memewiki/`，重载插件或重启 AstrBot。
+从 [GitHub Releases](https://github.com/rein1t/astrbot_plugin_memewiki/releases/latest) 下载 `astrbot_plugin_memewiki-<版本>.zip`，解压到 `data/plugins/`（得到 `data/plugins/astrbot_plugin_memewiki/`），重载插件或重启 AstrBot；也可以把本仓库直接放进该目录。
 
 依赖：`aiohttp`、`Pillow`（AstrBot 自带），无需额外安装。
 
